@@ -203,7 +203,7 @@ test('the route asks /api/domains once and answers small, over HTTP and through 
       headers: { 'content-type': 'application/json', 'x-domainscout-token': 'agent-token-agent-token' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'describe_api', arguments: {} } }),
     })).json();
-    assert.equal(Object.keys(JSON.parse(listed.result.content[0].text).paths)[0], PATH);
+    assert.ok(JSON.parse(listed.result.content[0].text).routes[0].startsWith(PATH + ' : '));
   } finally { close(); }
 });
 
