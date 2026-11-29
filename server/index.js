@@ -154,6 +154,7 @@ const {
   normalizeMarketSiblingDateWindow,
   marketSiblingTargetIdentity,
 } = require('./market-sibling-scan-worker');
+const { createMarketSiblingScanSupervisor } = require('./market-sibling-scan-supervisor');
 require('./provider-snapshot-registry');
 const {
   isLargeProviderStream,
@@ -1527,6 +1528,8 @@ function startMarketSiblingScan({ stream, sourceTlds, targetTlds, meta, reason =
   const key = `${stream}:${sourceTlds}:${targetIdentity}`;
   const existing = _marketSiblingScanChildren.get(key);
   if (existing) return { started: false, running: existing.status !== 'waiting', queued: existing.status === 'waiting', pid: existing.pid || null };
+  const spec = { stream, sourceTlds, targetTlds, dateWindow: normalizeMarketSiblingDateWindow(dateWindow) };
+  let failureReason = '';
   const job = startPhasedHeavyChild({
     gate: heavyJobGate,
     name: `market-sibling-scan:${key}`,
@@ -1547,6 +1550,7 @@ function startMarketSiblingScan({ stream, sourceTlds, targetTlds, meta, reason =
     onChild: child => {
       child.stdout.on('data', chunk => console.log(`[MarketSibling:${reason}] ${String(chunk).trim()}`));
       child.stderr.on('data', chunk => console.warn(`[MarketSibling:${reason}] ${String(chunk).trim()}`));
+      child.on('message', message => { if (message?.type === 'scan-failed') failureReason = String(message.error || ''); });
     },
     onPhase: message => {
       console.log(`[MarketSibling:${reason}] released provider snapshot memory; continuing ${Number(message?.candidateCount || 0).toLocaleString()} candidates`);
@@ -1559,11 +1563,39 @@ function startMarketSiblingScan({ stream, sourceTlds, targetTlds, meta, reason =
       }
       bustCache();
       if (_marketSiblingScanChildren.get(key) === job) _marketSiblingScanChildren.delete(key);
+      // The supervisor judges completion from the stored receipt and retries
+      // with backoff until this snapshot's scan is complete.
+      const terminalError = terminal.kind === 'exit'
+        ? (Number(terminal.detail) === 0 ? null : (failureReason || `worker exited ${terminal.detail}`))
+        : String(terminal.detail?.message || terminal.detail || terminal.kind);
+      marketSiblingScanSupervisor.noteTerminal(spec, { error: terminalError });
     },
   });
   _marketSiblingScanChildren.set(key, job);
+  marketSiblingScanSupervisor.noteStarted(spec, meta);
   const holder = heavyJobGate.current();
   return { started: job.status !== 'waiting', queued: job.status === 'waiting', pid: job.pid, waitingFor: holder };
+}
+
+// Owns retry and health for every sibling scan (server/market-sibling-scan-supervisor.js).
+// The standing .com -> .ai auction scan is watched: it is started for each new
+// snapshot and retried until complete without anyone opening the view.
+const marketSiblingScanSupervisor = createMarketSiblingScanSupervisor({
+  startScan: (spec, meta, reason) => startMarketSiblingScan({ ...spec, meta, reason }),
+  readState: spec => marketSiblingScanState(spec.stream, spec.sourceTlds, spec.targetTlds, spec.dateWindow),
+  getMeta: stream => getGoDaddyInventoryCacheMeta(stream),
+  isActive: spec => _marketSiblingScanChildren.has(`${spec.stream}:${spec.sourceTlds}:${marketSiblingTargetIdentity(spec.targetTlds, spec.dateWindow)}`),
+});
+
+function marketSiblingScanHealth() {
+  if (process.env.DOMAINSCOUT_MARKET_SIBLING_AUTOSCAN === '0') return { status: 'disabled', scans: [], alerts: [] };
+  try {
+    const health = marketSiblingScanSupervisor.health();
+    health.heavyJobGate = heavyJobGate.current();
+    return health;
+  } catch (error) {
+    return { status: 'failed', scans: [], alerts: [`Taken-in scan health unavailable: ${error.message}`] };
+  }
 }
 
 function requireCompleteMarketSiblingCoverage(query, stream, meta) {
@@ -7761,8 +7793,11 @@ app.get('/api/market-sibling-scan', (req, res) => {
         snapshot_sha256: state.snapshot_sha256,
         date_window: state.date_window || null,
         started_at: state.started_at,
-        updated_at: state.completed_at || state.started_at,
+        updated_at: state.updated_at || state.completed_at || state.started_at,
+        error: state.status === 'failed' ? (state.error || null) : null,
       } : null,
+      retry: marketSiblingScanSupervisor.describe({ stream, sourceTlds, targetTlds, dateWindow }),
+      waitingFor: queued ? heavyJobGate.current() : null,
     });
   } catch (err) {
     res.status(500).json({ error: String((err && err.message) || err) });
@@ -9506,7 +9541,9 @@ app.get('/api/universe/health', async (req, res) => {
     const ownerNamesHealth = await ownerNamesLane.health()
       .catch(error => ({ status: 'failed', alerts: [`My names health unavailable: ${error.message}`] }));
     value.ownerNames = ownerNamesHealth;
-    value.alerts = [...(value.alerts || []), ...(liveSites.alerts || []), ...(ctHealth.alerts || []), ...(ownerNamesHealth.alerts || [])];
+    const siblingScanHealth = marketSiblingScanHealth();
+    value.marketSiblingScan = siblingScanHealth;
+    value.alerts = [...(value.alerts || []), ...(liveSites.alerts || []), ...(ctHealth.alerts || []), ...(ownerNamesHealth.alerts || []), ...(siblingScanHealth.alerts || [])];
     res.json(value);
   } catch (error) {
     res.status(500).json({ error: error.message || 'Universe health unavailable' });
@@ -10312,7 +10349,7 @@ function saleWatchBackfillHealth() {
 }
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, service: 'domainscout', now: new Date().toISOString(), uptimeSeconds: Math.round(process.uptime()), dbMaintenance: require('./db-maintenance-child').dbMaintenanceState(), saleWatchMigration: RECON_ENABLED ? saleWatchMigration.migrationState() : { status: 'disabled' }, saleWatchBackfill: saleWatchBackfillHealth(), auctionVenues: auctionVenueHealth(), dbReadLanes: _dbReadPool.laneDepths() });
+  res.json({ ok: true, service: 'domainscout', now: new Date().toISOString(), uptimeSeconds: Math.round(process.uptime()), dbMaintenance: require('./db-maintenance-child').dbMaintenanceState(), saleWatchMigration: RECON_ENABLED ? saleWatchMigration.migrationState() : { status: 'disabled' }, saleWatchBackfill: saleWatchBackfillHealth(), auctionVenues: auctionVenueHealth(), marketSiblingScan: marketSiblingScanHealth(), dbReadLanes: _dbReadPool.laneDepths() });
 });
 
 // Unknown API paths answer JSON, never the SPA shell, so token clients can tell real endpoints from misses.
@@ -10366,6 +10403,7 @@ app.listen(PORT, () => {
   // warms; it receives a retryable 503 and the desktop remains responsive.
   setTimeout(() => startCctldIndexWorker('startup'), 2_000);
   setInterval(() => startCctldIndexWorker('scheduled'), 5 * 60_000);
+  marketSiblingScanSupervisor.watch({ stream: 'godaddy-auction', sourceTlds: '.com', targetTlds: '.ai' });
   setTimeout(() => startMarketSiblingScan({
     stream: 'godaddy-auction',
     sourceTlds: '.com',
@@ -10373,6 +10411,11 @@ app.listen(PORT, () => {
     meta: getGoDaddyInventoryCacheMeta('godaddy-auction'),
     reason: 'startup-com-ai',
   }), 10_000);
+  // Every minute: start any tracked scan that is incomplete for the current
+  // snapshot, idle and past its failure backoff. One primary-key read per scan.
+  setInterval(() => {
+    try { marketSiblingScanSupervisor.tick(); } catch (error) { console.warn(`[MarketSibling] supervisor tick failed: ${error.message}`); }
+  }, 60_000).unref();
 
   // Heuristic quality scoring was removed — it rewarded the wrong things (it
   // scored numeric junk highly) and gave a false signal of "best". Domain

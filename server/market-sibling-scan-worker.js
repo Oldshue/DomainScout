@@ -113,7 +113,55 @@ function selectCandidateBaseNames(index, { sourceTlds = null, dateWindow = null,
   return [...names].sort();
 }
 
+// -- Busy-writer tolerance. domains.db has several writers (boot maintenance, the
+// ccTLD index, the TLD backfill, FTS sync). One of them holding the write lock
+// longer than this connection's busy_timeout used to throw "database is locked"
+// out of whichever write was waiting and kill the whole scan (production
+// 2026-11-28/29: every attempt died this way, one of them two hours in). A
+// busy writer may delay the scan; it must never end it. --
+
+function isSqliteBusyError(error) {
+  const code = String(error?.code || '');
+  return code.startsWith('SQLITE_BUSY') || code.startsWith('SQLITE_LOCKED') ||
+    /database (table )?is locked/i.test(String(error?.message || ''));
+}
+
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(1, Math.floor(ms)));
+}
+
+// Runs a synchronous database call, waiting out a busy writer with capped
+// exponential backoff for up to maxWaitMs. Any other error, and a lock that
+// outlasts maxWaitMs, is thrown to the caller unchanged.
+function runWithBusyRetry(fn, { maxWaitMs = 20 * 60_000, baseDelayMs = 500, maxDelayMs = 15_000, sleep = sleepSync, now = Date.now, onWait = null } = {}) {
+  const startedAt = now();
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return fn();
+    } catch (error) {
+      if (!isSqliteBusyError(error)) throw error;
+      const waitedMs = now() - startedAt;
+      if (waitedMs >= maxWaitMs) throw error;
+      const delayMs = Math.min(maxDelayMs, baseDelayMs * 2 ** Math.min(attempt - 1, 10));
+      if (onWait) onWait({ attempt, waitedMs, delayMs, error });
+      sleep(delayMs);
+    }
+  }
+}
+
+// The registrar lookup is the fast path, but when its account cannot answer
+// (exhausted quota, rejected key, outage) every batch comes back unknown after
+// its own retries. One wholly-unanswered window is enough evidence to finish
+// the rest of the snapshot over DNS instead of spending the same wait on every
+// remaining window.
+function registrarWindowUnanswered(statuses) {
+  return statuses.length > 0 && statuses.every(status => status !== 'taken' && status !== 'not_taken');
+}
+
 module.exports = {
+  isSqliteBusyError,
+  runWithBusyRetry,
+  registrarWindowUnanswered,
   parseMarketSiblingDateWindow,
   normalizeMarketSiblingDateWindow,
   marketSiblingTargetIdentity,
@@ -158,6 +206,7 @@ if (require.main === module) {
   const evidenceTtlMs = Math.max(15 * 60_000, Math.min(24 * 60 * 60_000, Number(process.env.MARKET_SIBLING_EVIDENCE_TTL_MS) || 6 * 60 * 60_000));
   const lockKey = crypto.createHash('sha256').update(`${stream}\0${sourceKey}\0${targetIdentityKey}`).digest('hex').slice(0, 24);
   const lockPath = path.join(DATA_PATH, `market-sibling-scan-${lockKey}.lock`);
+  const busyMaxWaitMs = Math.max(30_000, Math.min(2 * 60 * 60_000, Number(process.env.MARKET_SIBLING_BUSY_MAX_WAIT_MS) || 20 * 60_000));
 
   if (!snapshotSha256 || !targetTlds.length) throw new Error('market sibling scan requires snapshot and target TLDs');
 
@@ -212,20 +261,35 @@ if (require.main === module) {
   const db = new Database(DB_PATH);
   db.pragma('busy_timeout = 30000');
 
+  let lastBusyLogAt = 0;
+  const write = (label, fn, maxWaitMs = busyMaxWaitMs) => runWithBusyRetry(fn, {
+    maxWaitMs,
+    onWait: ({ attempt, waitedMs }) => {
+      if (Date.now() - lastBusyLogAt < 60_000) return;
+      lastBusyLogAt = Date.now();
+      console.log(`[market-sibling-scan] database is busy; ${label} has waited ${Math.round(waitedMs / 1000)}s (try ${attempt}) and will keep waiting up to ${Math.round(maxWaitMs / 60_000)}m`);
+    },
+  });
+
   const siblingScanColumns = db.prepare("PRAGMA table_info(market_sibling_scan)").all().map(c => c.name);
   if (!siblingScanColumns.includes('date_window')) {
-    db.exec("ALTER TABLE market_sibling_scan ADD COLUMN date_window TEXT");
+    write('schema', () => db.exec("ALTER TABLE market_sibling_scan ADD COLUMN date_window TEXT"));
+  }
+  // Last time this row was written, so a reader can tell a scan that is making
+  // progress from one that stopped. (started_at only moves with the snapshot.)
+  if (!siblingScanColumns.includes('updated_at')) {
+    write('schema', () => db.exec("ALTER TABLE market_sibling_scan ADD COLUMN updated_at TEXT"));
   }
 
   const updateState = db.prepare(`
     INSERT INTO market_sibling_scan (
       stream, source_tlds, target_tlds, date_window, snapshot_sha256, snapshot_generated_at,
       candidate_count, pair_count, checked_count, taken_count, unknown_count,
-      status, started_at, completed_at, error
+      status, started_at, completed_at, error, updated_at
     ) VALUES (
       @stream, @sourceTlds, @targetTlds, @dateWindow, @snapshotSha256, @snapshotGeneratedAt,
       @candidateCount, @pairCount, @checkedCount, @takenCount, @unknownCount,
-      @status, datetime('now'), @completedAt, @error
+      @status, datetime('now'), @completedAt, @error, datetime('now')
     )
     ON CONFLICT(stream, source_tlds, target_tlds) DO UPDATE SET
       date_window = excluded.date_window,
@@ -239,7 +303,8 @@ if (require.main === module) {
       status = excluded.status,
       started_at = CASE WHEN excluded.status = 'running' AND market_sibling_scan.snapshot_sha256 != excluded.snapshot_sha256 THEN datetime('now') ELSE market_sibling_scan.started_at END,
       completed_at = excluded.completed_at,
-      error = excluded.error
+      error = excluded.error,
+      updated_at = excluded.updated_at
   `);
   const upsertStatus = db.prepare(`
     INSERT INTO sibling_tld_status (base_name, tld, status, source, checked_at)
@@ -251,13 +316,15 @@ if (require.main === module) {
   `);
   const insertPositive = db.prepare('INSERT OR IGNORE INTO cctld_taken_idx (tld, base_name) VALUES (@tld, @baseName)');
   const deleteNegative = db.prepare('DELETE FROM cctld_taken_idx WHERE tld = @tld AND base_name = @baseName');
-  const persist = db.transaction((rows) => {
+  const persistTransaction = db.transaction((rows) => {
     for (const row of rows) {
       upsertStatus.run(row);
       if (row.status === 'taken') insertPositive.run(row);
       else deleteNegative.run(row);
     }
   });
+  // A failed transaction rolls back whole, so retrying the batch is exact.
+  const persist = rows => { if (rows.length) write('result batch', () => persistTransaction(rows)); };
 
   const freshStatusStatements = new Map();
   function loadFreshStatuses(baseNames, cutoff) {
@@ -277,7 +344,7 @@ if (require.main === module) {
       `);
       freshStatusStatements.set(statementKey, statement);
     }
-    return statement.all(cutoff, ...baseNames, ...targetTlds);
+    return write('evidence read', () => statement.all(cutoff, ...baseNames, ...targetTlds));
   }
 
   function registrarRows(payload) {
@@ -309,6 +376,7 @@ if (require.main === module) {
     return 'unknown';
   }
 
+  let lastRegistrarError = null;
   async function checkRegistrarBatch(domains, credentials, attempt = 0) {
     try {
       const response = await axios.post(
@@ -334,6 +402,7 @@ if (require.main === module) {
         await new Promise(resolve => setTimeout(resolve, Math.max(1000, retryAfter * 1000, 1000 * (2 ** attempt))));
         return checkRegistrarBatch(domains, credentials, attempt + 1);
       }
+      lastRegistrarError = `${status || error?.code || 'error'}: ${String(error?.response?.data?.message || error?.message || error).slice(0, 200)}`;
       return domains.map(() => 'unknown');
     }
   }
@@ -395,7 +464,7 @@ if (require.main === module) {
         takenCount: counters.taken,
         unknownCount: counters.unknown,
       };
-      return updateState.run({
+      return write('scan state', () => updateState.run({
       stream,
       sourceTlds: sourceKey,
       targetTlds: targetIdentityKey,
@@ -410,7 +479,7 @@ if (require.main === module) {
       status,
       completedAt: status === 'complete' ? new Date().toISOString() : null,
         error,
-      });
+      }));
     };
     state('running');
 
@@ -437,15 +506,24 @@ if (require.main === module) {
     }
     state('running');
 
-    const windowSize = credentials ? batchSize * registrarConcurrency : batchSize * fallbackConcurrency;
-    for (let offset = 0; offset < work.length; offset += windowSize) {
+    let useRegistrar = Boolean(credentials);
+    for (let offset = 0; offset < work.length;) {
+      const windowSize = useRegistrar ? batchSize * registrarConcurrency : batchSize * fallbackConcurrency;
       const windowSlice = work.slice(offset, offset + windowSize);
+      offset += windowSlice.length;
       const groups = [];
       for (let i = 0; i < windowSlice.length; i += batchSize) groups.push(windowSlice.slice(i, i + batchSize));
       let statuses;
-      if (credentials) {
+      let usedRegistrar = useRegistrar;
+      if (useRegistrar) {
         const groupStatuses = await mapConcurrent(groups, registrarConcurrency, group => checkRegistrarBatch(group.map(item => item.domain), credentials));
         statuses = groupStatuses.flat();
+        if (registrarWindowUnanswered(statuses)) {
+          useRegistrar = false;
+          usedRegistrar = false;
+          console.log(`[market-sibling-scan] registrar answered none of ${statuses.length} names${lastRegistrarError ? ` (${lastRegistrarError})` : ''}; finishing this snapshot over DNS`);
+          statuses = await mapConcurrent(windowSlice, fallbackConcurrency, item => checkDnsRegistration(item.domain));
+        }
       } else {
         statuses = await mapConcurrent(windowSlice, fallbackConcurrency, item => checkDnsRegistration(item.domain));
       }
@@ -459,7 +537,7 @@ if (require.main === module) {
         }
         counters.checked++;
         if (status === 'taken') counters.taken++;
-        resolved.push({ ...windowSlice[index], status, source: credentials ? 'godaddy-registrar' : 'dns-ns-full-snapshot', checkedAt });
+        resolved.push({ ...windowSlice[index], status, source: usedRegistrar ? 'godaddy-registrar' : 'dns-ns-full-snapshot', checkedAt });
       }
       counters.unknown = unresolved.length;
       persist(resolved);
@@ -533,17 +611,25 @@ if (require.main === module) {
   }
 
   main().catch(error => {
+    const reason = String(error?.message || error);
+    console.error(`[market-sibling-scan] failed after ${lastProgress.checkedCount}/${lastProgress.pairCount} checked: ${reason}`);
+    // Tell the parent first: it owns the retry and must know why even when the
+    // failed-state write below cannot get the database either.
+    if (typeof process.send === 'function' && process.connected) {
+      try { process.send({ type: 'scan-failed', error: reason, checkedCount: lastProgress.checkedCount, pairCount: lastProgress.pairCount }); } catch (_) {}
+    }
     try {
-      updateState.run({
+      write('failed state', () => updateState.run({
         stream, sourceTlds: sourceKey, targetTlds: targetIdentityKey, dateWindow: dateWindowLabel, snapshotSha256,
         snapshotGeneratedAt: snapshotGeneratedAt || null,
         candidateCount: lastProgress.candidateCount, pairCount: lastProgress.pairCount,
         checkedCount: lastProgress.checkedCount, takenCount: lastProgress.takenCount,
         unknownCount: Math.max(1, lastProgress.unknownCount), status: 'failed',
-        completedAt: null, error: String(error?.message || error),
-      });
-    } catch (_) {}
-    console.error(`[market-sibling-scan] ${String(error?.message || error)}`);
+        completedAt: null, error: reason,
+      }), 2 * 60_000);
+    } catch (stateError) {
+      console.error(`[market-sibling-scan] could not record the failure: ${String(stateError?.message || stateError)}`);
+    }
     process.exitCode = 1;
   });
 }
