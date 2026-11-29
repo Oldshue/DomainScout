@@ -1098,9 +1098,11 @@ async function readCtHealth({ dataDir, env = process.env, now = Date.now, superv
   if (record.index?.error) alerts.push(`CT launch zone index refresh failed: ${record.index.error}`);
   if (record.firstSeen?.recording === false) alerts.push(`CT first-seen evidence recording is paused: ${record.firstSeen.pauseReason || 'storage unavailable'}; other launch rules continue`);
   if (record.firstSeen?.trimmedThroughAt && !record.firstSeen.active) {
-    alerts.push(record.firstSeen.max
-      ? `CT first-seen store hit its cap (${record.firstSeen.max} rows); history is ${record.firstSeen.coveredDays} of ${record.firstSeen.historyDays} days, so the ct-first-seen rule is off`
-      : `CT first-seen history is recovering automatically (${record.firstSeen.coveredDays} of ${record.firstSeen.historyDays} days); the ct-first-seen rule remains off until evidence is complete`);
+    // A store that hit its cap needs someone; that is an alert. History that is
+    // simply filling back up needs only time (months), and an alert that cannot
+    // clear for months hides the ones that matter: it is a note.
+    if (record.firstSeen.max) alerts.push(`CT first-seen store hit its cap (${record.firstSeen.max} rows); history is ${record.firstSeen.coveredDays} of ${record.firstSeen.historyDays} days, so the ct-first-seen rule is off`);
+    else catchUpNotes.push(`CT first-seen history is recovering automatically (${record.firstSeen.coveredDays} of ${record.firstSeen.historyDays} days); the ct-first-seen rule remains off until evidence is complete`);
   }
   const status = !(age <= staleMs) ? 'stale' : alerts.length ? 'degraded' : catchingUp ? 'catching-up' : 'ok';
   return { ...record, status, enabled: true, worker, alerts, catchUpNotes };
