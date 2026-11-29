@@ -11,7 +11,7 @@ const AUTH_NOTE = 'Authenticate with header `x-domainscout-token: <token>` or `?
 const ENDPOINTS = [
   {
     path: '/api/domains',
-    summary: 'Paged, filterable, sortable domain search across all streams (the core research grid). Example, GoDaddy auction .com names also registered in .ai, most extensions taken first, top 10: stream=godaddy-auction&tld=.com&takenIn=.ai&sortField=tlds_taken&sortDir=DESC&limit=10',
+    summary: 'Paged, filterable, sortable domain search across all streams (the core research grid). Example, GoDaddy auction .com names also registered in .ai, most extensions taken first, top 10: stream=godaddy-auction&tld=.com&takenIn=.ai&sortField=tlds_taken&sortDir=DESC&limit=10&fields=domain,tlds_taken,auction_price,bid_count,auction_end (fields works through api_get and keeps only those row keys). When takenIn is used, read `siblingCoverage` in the answer: complete=false means the list is only a lower bound',
     params: [
       { name: 'stream', type: 'string', required: false, description: 'Restrict results to a named inventory stream (e.g. godaddy-auction, godaddy-closeout, namecheap-auction, dynadot-auction, or a virtual _expiringNN/_expiredNN stream).' },
       { name: 'tld', type: 'string', required: false, description: 'Keep only names whose own extension is in this comma-separated list (leading dot optional). `tld=.com` returns .com names only; `tld=.com,.ai` returns both. Omit or `all` for every extension.' },
