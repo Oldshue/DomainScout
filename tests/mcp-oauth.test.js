@@ -136,6 +136,11 @@ test('an app connects by sign-in, reads through tools, and renews its token', as
     assert.equal((await rpc(tokens.access_token, { id: 31, method: 'tools/call', params: { name: 'flagged_names', arguments: {} } })).result.content[0].text, JSON.stringify(flagged));
     const read = await rpc(tokens.access_token, { id: 4, method: 'tools/call', params: { name: 'api_get', arguments: { path: '/api/domains', query: { saved: 1, token: 'x' } } } });
     assert.equal(JSON.parse(read.result.content[0].text).saved, '1');
+    // The parameters may ride on the end of the path, or arrive as text.
+    const onPath = await rpc(tokens.access_token, { id: 41, method: 'tools/call', params: { name: 'api_get', arguments: { path: '/api/domains?saved=2&token=x' } } });
+    assert.equal(JSON.parse(onPath.result.content[0].text).saved, '2');
+    const asText = await rpc(tokens.access_token, { id: 42, method: 'tools/call', params: { name: 'api_get', arguments: { path: '/api/domains', query: '?saved=3' } } });
+    assert.equal(JSON.parse(asText.result.content[0].text).saved, '3');
     // Only data routes can be read.
     for (const bad of ['/oauth/token', '/api/../oauth/token', 'http://evil.example/api/x', '/api/login']) {
       const out = await rpc(tokens.access_token, { id: 5, method: 'tools/call', params: { name: 'api_get', arguments: { path: bad } } });
