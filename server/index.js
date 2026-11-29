@@ -3516,6 +3516,15 @@ function parseDomainDateWindow(value) {
   if (raw === 'today') return localDateWindow(0);
   if (raw === 'tomorrow') return localDateWindow(1);
   if (raw === 'next24h' || raw === 'next24' || raw === '24h') return rollingDateWindow(24);
+  // One calendar day, read in the same reference timezone as today/tomorrow.
+  const dayMatch = raw.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (dayMatch) {
+    const tz = process.env.DOMAINSCOUT_TZ || 'America/Los_Angeles';
+    const y = Number(dayMatch[1]), mo = Number(dayMatch[2]), d = Number(dayMatch[3]);
+    const start = tzMidnightUtc(y, mo, d, tz);
+    if (!Number.isFinite(start.getTime())) return null;
+    return { start: start.toISOString(), end: tzMidnightUtc(y, mo, d + 1, tz).toISOString(), label: raw };
+  }
   const nextMatch = raw.match(/^next(\d+)$/);
   if (nextMatch) {
     const days = parseBoundedPositiveInt(nextMatch[1], 0, 1, 31);
@@ -9461,6 +9470,13 @@ require('./live-sites-feed').registerLiveSitesFeedRoutes(app, liveSitesFeed);
 {
   const liveSitesKeywordsModule = require('./live-sites-keywords');
   liveSitesKeywordsModule.registerLiveSitesKeywordsRoutes(app, liveSitesKeywordsModule.createLiveSitesKeywords({ feed: liveSitesFeed }));
+}
+// "Top names at auction by extensions taken" in one plain-worded call: a thin
+// layer that asks /api/domains over the loopback (server/auction-top.js).
+// Signed-in and agent access only.
+{
+  const auctionTopModule = require('./auction-top');
+  auctionTopModule.registerAuctionTopRoutes(app, auctionTopModule.createAuctionTop({ port: PORT }));
 }
 setTimeout(() => repairLiveFeedStore({ reason: 'boot' }), 10_000).unref();
 // Start the reader now and have it load the widest window while this process
