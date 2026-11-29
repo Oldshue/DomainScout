@@ -10,6 +10,18 @@ const AUTH_NOTE = 'Authenticate with header `x-domainscout-token: <token>` or `?
 
 const ENDPOINTS = [
   {
+    path: '/api/auction-top',
+    summary: 'Top names at auction ranked by how many extensions the same name is registered in. Example: venue=namecheap&tld=ai&when=tomorrow',
+    params: [
+      { name: 'venue', type: 'string', required: true, description: 'godaddy, namecheap or dynadot.' },
+      { name: 'tld', type: 'string', required: false, description: 'The names\' own extension (ai, com). Default: all.' },
+      { name: 'when', type: 'string', required: false, description: 'Auctions ending today, tomorrow, next24h or on a YYYY-MM-DD date. Default: every open auction.' },
+      { name: 'takenIn', type: 'string', required: false, description: 'Another extension the same name must also be registered in (com).' },
+      { name: 'limit', type: 'integer', required: false, description: 'Names to return, 1-50. Default 10.' },
+    ],
+    response: 'JSON { venue, tld, when, total, ranking, names: [{ domain, extensionsTaken, verified, price, bids, ends }], coverage }. verified=false means extensionsTaken is not an exact count. coverage appears only with takenIn; complete=false means the list is a lower bound.',
+  },
+  {
     path: '/api/domains',
     summary: 'Paged, filterable, sortable domain search across all streams (the core research grid). Example, GoDaddy auction .com names also registered in .ai, most extensions taken first, top 10: stream=godaddy-auction&tld=.com&takenIn=.ai&sortField=tlds_taken&sortDir=DESC&limit=10&fields=domain,tlds_taken,auction_price,bid_count,auction_end (fields works through api_get and keeps only those row keys). When takenIn is used, read `siblingCoverage` in the answer: complete=false means the list is only a lower bound',
     params: [
@@ -21,7 +33,7 @@ const ENDPOINTS = [
       { name: 'limit', type: 'integer', required: false, description: 'Rows per page. Default 100.' },
       { name: 'sortField', type: 'string', required: false, description: 'Column to sort by. `tlds_taken` = number of extensions the name is registered in. Auction snapshot streams (godaddy-auction, godaddy-closeout, namecheap-auction, dynadot-auction) accept: tlds_taken, auction_end, expiring_at, auction_price, bid_count, age_years, length, domain, taken_in_status; anything else (including the default) is replaced by auction_end ASC and reported in `sortApplied`. Other streams accept: discovered_at (default), tlds_taken, auction_end, expiring_at, auction_price, bid_count, age_years, length, domain, taken_in_status, wayback_snapshots, expiry_date, drop_date, first_available_at, quality_score; anything else answers 400. `taken_in_status` needs takenIn.' },
       { name: 'sortDir', type: 'string', required: false, description: '`ASC` or `DESC` (case-insensitive). Default DESC.' },
-      { name: 'dateWindow', type: 'string', required: false, description: 'Bounds results to a recent date window; ignored for the godaddy-closeout snapshot.' },
+      { name: 'dateWindow', type: 'string', required: false, description: 'Keeps auctions ending in a window: today, tomorrow, next24h, nextN (N days, 1-31) or a YYYY-MM-DD date; any other value is ignored. Ignored for the godaddy-closeout snapshot.' },
       { name: 'takenIn', type: 'string', required: false, description: 'Comma-separated list of OTHER extensions (up to 8, e.g. .ai or .ai,.io) the same base name must be registered in. This is not the name\'s own extension: use `tld` for that.' },
       { name: 'takenInMode', type: 'string', required: false, description: 'One of `taken`, `not_taken`, or `any`. Default taken.' },
       { name: 'includeUnavailable', type: 'string', required: false, description: 'Value `1` includes unavailable/dropped rows in a virtual expiring/expired stream.' },

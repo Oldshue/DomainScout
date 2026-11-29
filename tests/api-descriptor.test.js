@@ -66,8 +66,17 @@ test('the public live-sites feed is documented as unauthenticated with the exact
   assert.ok(!/live-sites[^\n]*token=/.test(text), 'public feed example must not carry a token');
 });
 
-test('/api/domains leads the list and names its sort fields and own-extension filter', () => {
+test('the one-call auction ranking leads the list, short, with the question it answers', () => {
   const [first] = ENDPOINTS;
+  assert.equal(first.path, '/api/auction-top');
+  assert.match(first.summary, /^Top names at auction ranked by how many extensions/);
+  assert.match(first.summary, /Example: venue=namecheap&tld=ai&when=tomorrow$/);
+  assert.deepEqual(first.params.filter(p => p.required).map(p => p.name), ['venue']);
+  assert.ok(JSON.stringify(first).length < 1200, 'the entry stays short');
+});
+
+test('/api/domains follows and names its sort fields and own-extension filter', () => {
+  const first = ENDPOINTS[1];
   assert.equal(first.path, '/api/domains');
   const param = name => first.params.find(p => p.name === name);
   assert.match(param('tld').description, /tld=\.com/);
