@@ -68,7 +68,7 @@ const TOOLS = [
   },
   {
     name: 'api_get',
-    description: 'Reads one DomainScout data route. path is a route from describe_api (for example /api/domains or /api/public/live-sites); query holds its parameters. A query string on the end of path (/api/domains?stream=godaddy-auction&limit=10) works too.',
+    description: 'Reads one DomainScout data route. path is a route from describe_api (for example /api/domains or /api/public/live-sites); query holds its parameters. A query string on the end of path (/api/domains?stream=godaddy-auction&limit=10) works too. Answers are large; add fields (a comma-separated list of the row keys you want, for example fields=domain,tlds_taken,auction_price) to get only those keys in each row and a short envelope.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -261,14 +261,39 @@ function installMcp(app, options) {
     if (!/^\/api\/[A-Za-z0-9/_.:-]*$/.test(route) || route.includes('..') || route === '/api/login') {
       throw new Error('path must be a data route beginning with /api/. Use describe_api to see them.');
     }
+    // fields: the row keys the agent wants. It is not sent on; it trims the
+    // answer (see only()).
+    const fields = String(query.fields || '').split(',').map(f => f.trim()).filter(Boolean);
+    delete query.fields;
     const url = new URL('http://127.0.0.1:' + options.port + route);
-    for (const [k, v] of Object.entries(query && typeof query === 'object' ? query : {})) {
+    for (const [k, v] of Object.entries(query)) {
       if (v !== null && v !== undefined && k !== 'token') url.searchParams.set(k, String(v));
     }
     const r = await fetch(url, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(90000) });
     const text = await r.text();
     if (!r.ok) throw new Error('DomainScout answered ' + r.status + ': ' + text.slice(0, 300));
-    return text;
+    return fields.length ? only(text, fields) : text;
+  }
+  // A route's full answer can be tens of thousands of characters: forty-odd
+  // keys a row and long health reports beside them. An agent with little room
+  // names the row keys it wants and gets those, the plain values (total, page)
+  // and any short report such as coverage; what was left out is named.
+  function only(text, fields) {
+    let d;
+    try { d = JSON.parse(text); } catch { return text; }
+    if (!d || typeof d !== 'object' || Array.isArray(d)) return text;
+    const out = {}, leftOut = [];
+    for (const [k, v] of Object.entries(d)) {
+      if (Array.isArray(v) && v.every(row => row && typeof row === 'object' && !Array.isArray(row))) {
+        out[k] = v.map(row => Object.fromEntries(fields.filter(f => f in row).map(f => [f, row[f]])));
+      } else if (v === null || typeof v !== 'object' || JSON.stringify(v).length <= 600) {
+        out[k] = v;
+      } else {
+        leftOut.push(k);
+      }
+    }
+    if (leftOut.length) out.leftOut = leftOut;
+    return JSON.stringify(out);
   }
   async function callTool(name, input) {
     if (name === 'describe_api') return JSON.stringify(describeApi());

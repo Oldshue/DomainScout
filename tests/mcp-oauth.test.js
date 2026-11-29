@@ -37,6 +37,9 @@ async function start() {
   app.get('/api/domains', (req, res) => res.json({
     total: 1,
     saved: req.query.saved,
+    gotFields: req.query.fields || null,
+    health: { report: 'x'.repeat(700) },
+    coverage: { complete: false },
     domains: [{ domain: 'example.ai', source: 'Namecheap', stream: 'namecheap-auction', auction_end: '2099-01-01T00:00:00Z', auction_price: 25, bid_count: 2, auction_url: 'https://x/example.ai' }],
   }));
   return { base: 'http://127.0.0.1:' + port, state, dataDir, close: () => server.close() };
@@ -141,6 +144,9 @@ test('an app connects by sign-in, reads through tools, and renews its token', as
     assert.equal(JSON.parse(onPath.result.content[0].text).saved, '2');
     const asText = await rpc(tokens.access_token, { id: 42, method: 'tools/call', params: { name: 'api_get', arguments: { path: '/api/domains', query: '?saved=3' } } });
     assert.equal(JSON.parse(asText.result.content[0].text).saved, '3');
+    // fields trims the answer and is not passed on to the route.
+    const trimmed = JSON.parse((await rpc(tokens.access_token, { id: 43, method: 'tools/call', params: { name: 'api_get', arguments: { path: '/api/domains?saved=4&fields=domain,tlds_taken' } } })).result.content[0].text);
+    assert.deepEqual(trimmed, { total: 1, saved: '4', gotFields: null, coverage: { complete: false }, domains: [{ domain: 'example.ai' }], leftOut: ['health'] });
     // Only data routes can be read.
     for (const bad of ['/oauth/token', '/api/../oauth/token', 'http://evil.example/api/x', '/api/login']) {
       const out = await rpc(tokens.access_token, { id: 5, method: 'tools/call', params: { name: 'api_get', arguments: { path: bad } } });
