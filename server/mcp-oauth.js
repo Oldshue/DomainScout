@@ -68,7 +68,7 @@ const TOOLS = [
   },
   {
     name: 'api_get',
-    description: 'Reads one DomainScout data route. path is a route from describe_api (for example /api/domains or /api/public/live-sites); query holds its parameters.',
+    description: 'Reads one DomainScout data route. path is a route from describe_api (for example /api/domains or /api/public/live-sites); query holds its parameters. A query string on the end of path (/api/domains?stream=godaddy-auction&limit=10) works too.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -244,7 +244,20 @@ function installMcp(app, options) {
 
   // ── The tools ──────────────────────────────────────────────────────────────
   async function read(pathname, query) {
-    const route = String(pathname || '');
+    // Agents write the route two ways: parameters in query, or on the end of
+    // the path as a query string. Both mean the same request.
+    let route = String(pathname || '').trim();
+    const given = {};
+    const mark = route.indexOf('?');
+    if (mark >= 0) {
+      for (const [k, v] of new URLSearchParams(route.slice(mark + 1))) given[k] = v;
+      route = route.slice(0, mark);
+    }
+    if (typeof query === 'string') {
+      for (const [k, v] of new URLSearchParams(query.replace(/^\?/, ''))) given[k] = v;
+      query = {};
+    }
+    query = { ...given, ...(query && typeof query === 'object' ? query : {}) };
     if (!/^\/api\/[A-Za-z0-9/_.:-]*$/.test(route) || route.includes('..') || route === '/api/login') {
       throw new Error('path must be a data route beginning with /api/. Use describe_api to see them.');
     }
