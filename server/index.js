@@ -4520,6 +4520,11 @@ async function buildSelectedTldBaseMetadata(bases, universe, tlds) {
   return baseMetadata;
 }
 
+// This read walks every registered name in the selected extensions (about a
+// million rows for .ai). Warm it takes a second; right after a restart, or
+// while other lanes are reading the same disk, it has taken over 15 s, and at
+// 15 s every such request failed as "could not be indexed".
+const TAKEN_PROJECTION_READ_MS = Math.max(15_000, Number(process.env.DOMAINSCOUT_TAKEN_PROJECTION_READ_MS) || 75_000);
 async function loadTakenInEvidenceProjection(query, { stream, meta } = {}) {
   if (!query?.takenIn) return null;
   const tlds = normalizeTakenInTlds(query.takenIn);
@@ -4564,7 +4569,7 @@ async function loadTakenInEvidenceProjection(query, { stream, meta } = {}) {
     ) evidence
     GROUP BY evidence.tld, evidence.base_name
     ORDER BY evidence.tld, evidence.base_name
-  `, params, 15_000, 'interactive');
+  `, params, TAKEN_PROJECTION_READ_MS, 'interactive');
   const baseNamesByTld = Object.fromEntries(tlds.map(tld => [tld, []]));
   for (const row of rows) {
     if (baseNamesByTld[row.tld]) baseNamesByTld[row.tld].push(row.base_name);
@@ -4713,10 +4718,15 @@ async function serveGoDaddyViaWorker(req, res, opts) {
     // distinction so clients cannot turn a deterministic failure into an endless
     // two-second "warming" loop.
     const detail = String((err && err.message) || err);
+    // A database read that ran out of time is the disk being busy, not a broken
+    // snapshot: the same request succeeds once the read is warm, so it is said
+    // to be retryable instead of a failure nobody should retry.
     const lifecycleFailure = new Set([
       'godaddy-worker-timeout',
       'godaddy-worker-exit',
       'godaddy-worker-refresh-recycle',
+      'db-read-worker-timeout',
+      'db-read-worker-retired',
     ]).has(detail);
     console.error(`[provider-worker] snapshot ${lifecycleFailure ? 'temporarily unavailable' : 'index failed'}:`, detail);
     const common = {
