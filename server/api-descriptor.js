@@ -349,13 +349,14 @@ const ENDPOINTS = [
   {
     path: '/api/public/live-sites',
     public: true,
-    summary: 'PUBLIC (no authentication, CORS `Access-Control-Allow-Origin: *`, `Cache-Control: public, max-age=60`, rate-limited per client with 429 + Retry-After). Stream of newly live websites: names from the daily went-live nameserver-movement tape whose site observation classified them as a built, distinct (non-kit) site with a real title. Newest day first. This is the only /api path that bypasses the token gate.',
+    summary: 'Sites that went live recently (newly launched websites), newest first: search them by any text or by name only. Example, sites with compute in the name over the last 2 days: q=compute&in=name&window=2d. PUBLIC (no authentication, CORS `Access-Control-Allow-Origin: *`, `Cache-Control: public, max-age=60`, rate-limited per client with 429 + Retry-After). Stream of newly live websites: names from the daily went-live nameserver-movement tape whose site observation classified them as a built, distinct (non-kit) site with a real title. Newest day first. This is the only /api path that bypasses the token gate.',
     params: [
       { name: 'limit', type: 'integer', required: false, description: 'Items per page, 1-1000. Default 50.' },
       { name: 'cursor', type: 'string', required: false, description: 'Opaque nextCursor from a previous response with the same q/in/zone. Invalid or mismatched cursors answer 400 {error}.' },
       { name: 'q', type: 'string', required: false, description: 'Case-insensitive text matched against domain or title.' },
       { name: 'in', type: 'string', required: false, description: 'Where q is matched: all (default) matches the domain, title, description and page text; name matches the domain name only (e.g. q=inference&in=name returns only sites with inference in the domain). Any other value answers 400 {error}. A cursor belongs to the mode that issued it.' },
       { name: 'zone', type: 'string', required: false, description: 'Extension without the dot (e.g. com, io, co.uk).' },
+      { name: 'window', type: 'string', required: false, description: 'How far back: 1d, 2d or 7d.' },
     ],
     response: 'JSON { items: [{ domain, zone, day: "YYYY-MM-DD", title, description: string|null, url, observedAt }], nextCursor: string|null, days: ["YYYY-MM-DD", ...], progress: [{ day, status: "queued"|"running"|"complete"|"failed", checked, total, kept, updatedAt: string|null }] }. progress (newest day first) lets consumers tell "still checking" from "broken" while items is empty; checked/total/kept are plain counts. Errors are non-200 JSON { error }.',
     responseSchema: {

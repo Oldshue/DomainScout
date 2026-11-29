@@ -15,7 +15,7 @@
 const crypto = require('node:crypto');
 const path = require('node:path');
 const Database = require('better-sqlite3');
-const { describeApi } = require('./api-descriptor');
+const { describeApi, ENDPOINTS } = require('./api-descriptor');
 
 const ACCESS_MS = 60 * 60 * 1000;
 const REFRESH_MS = 180 * 24 * 60 * 60 * 1000;
@@ -63,8 +63,8 @@ const TOOLS = [
   },
   {
     name: 'describe_api',
-    description: 'Lists every read-only DomainScout data route with its parameters: auction and expiring inventory search, the live feed of newly launched sites, registration universe, sale watch, trends, extension counts and more. Read this before using api_get.',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    description: 'Lists every read-only DomainScout data route in one line each: auctions ranked by extensions taken, newly live sites and their keywords, registrations, sales, trends and more. Pass route to get one route in full. Read this before using api_get.',
+    inputSchema: { type: 'object', properties: { route: { type: 'string', description: 'Optional. One route, such as /api/auction-top, to describe in full.' } }, additionalProperties: false },
   },
   {
     name: 'api_get',
@@ -295,8 +295,29 @@ function installMcp(app, options) {
     if (leftOut.length) out.leftOut = leftOut;
     return JSON.stringify(out);
   }
+  // The full description of every route is tens of thousands of characters,
+  // more than a small model can read: it saw the first few routes and never
+  // learned the rest existed. Asked plainly, this lists every route in a line
+  // each; asked about one route, it gives that route in full.
+  function describeFor(route) {
+    const wanted = String(route || '').trim().split('?')[0];
+    if (wanted) {
+      const paths = describeApi().paths || {};
+      const hit = paths[wanted] || paths[wanted.replace(/\/+$/, '')];
+      if (!hit) throw new Error('No such route. Call describe_api with no route to see every route.');
+      return JSON.stringify({ route: wanted, ...hit });
+    }
+    const brief = text => {
+      const first = String(text || '').replace(/\s+/g, ' ').split(/(?<=[.:])\s/)[0];
+      return first.length > 110 ? first.slice(0, 107) + '...' : first;
+    };
+    return JSON.stringify({
+      how: 'Every route, one line each. Read it with api_get. For one route in full: describe_api {"route": "/api/..."}.',
+      routes: ENDPOINTS.map(e => `${e.path} : ${brief(e.summary)}${(e.params || []).length ? ' Parameters: ' + e.params.map(p => p.name).join(', ') + '.' : ''}`),
+    });
+  }
   async function callTool(name, input) {
-    if (name === 'describe_api') return JSON.stringify(describeApi());
+    if (name === 'describe_api') return describeFor(input?.route);
     if (name === 'api_get') return read(input?.path, input?.query);
     if (name === 'flagged_names') {
       // Two ways the owner flags a name: the eye (the watchlist, by name) and

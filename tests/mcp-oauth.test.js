@@ -153,6 +153,14 @@ test('an app connects by sign-in, reads through tools, and renews its token', as
       assert.equal(out.result.isError, true, bad);
     }
     assert.match(JSON.stringify(await rpc(tokens.access_token, { id: 6, method: 'tools/call', params: { name: 'describe_api', arguments: {} } })), /\/api\/domains/);
+    // Asked plainly it lists every route, briefly enough for a small model to read whole; asked about one, it gives that one in full.
+    const index = JSON.parse((await rpc(tokens.access_token, { id: 61, method: 'tools/call', params: { name: 'describe_api', arguments: {} } })).result.content[0].text);
+    assert.ok(index.routes.some(line => line.startsWith('/api/public/live-sites : Sites that went live recently')));
+    assert.ok(index.routes.length >= 30 && JSON.stringify(index).length < 7000);
+    const one = JSON.parse((await rpc(tokens.access_token, { id: 62, method: 'tools/call', params: { name: 'describe_api', arguments: { route: '/api/auction-top' } } })).result.content[0].text);
+    assert.equal(one.route, '/api/auction-top');
+    assert.ok(one.get.parameters.some(p => p.name === 'venue'));
+    assert.equal((await rpc(tokens.access_token, { id: 63, method: 'tools/call', params: { name: 'describe_api', arguments: { route: '/api/nope' } } })).result.isError, true);
     assert.equal((await rpc(tokens.access_token, { id: 7, method: 'nope' })).error.code, -32601);
 
     // Renewal replaces the token it was made with.
