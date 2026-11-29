@@ -9456,6 +9456,12 @@ const liveSitesFeedModule = require('./live-sites-feed');
 const liveSitesPublicStore = liveSitesFeedModule.createPublicStoreReader({ universeDir: universeLane.directory });
 const liveSitesFeed = liveSitesFeedModule.createLiveSitesFeed({ universeDir: universeLane.directory, healthPath: liveSitesStage.healthPath, liveStatus: ctLiveStatus, publicStore: liveSitesPublicStore, projectionRepair: repairLiveFeedStore });
 require('./live-sites-feed').registerLiveSitesFeedRoutes(app, liveSitesFeed);
+// The day's keyword breakdown for one extension, counted on request from the
+// same feed (server/live-sites-keywords.js). Signed-in and agent access only.
+{
+  const liveSitesKeywordsModule = require('./live-sites-keywords');
+  liveSitesKeywordsModule.registerLiveSitesKeywordsRoutes(app, liveSitesKeywordsModule.createLiveSitesKeywords({ feed: liveSitesFeed }));
+}
 setTimeout(() => repairLiveFeedStore({ reason: 'boot' }), 10_000).unref();
 // Start the reader now and have it load the widest window while this process
 // finishes booting, so the first visitor finds the days already in memory.

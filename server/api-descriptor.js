@@ -29,6 +29,16 @@ const ENDPOINTS = [
     response: 'JSON page: { total, page, limit, domains }. Each row carries `tlds_taken`. Auction snapshot streams additionally echo `sortApplied`, describing the sort actually used.',
   },
   {
+    path: '/api/live-keywords',
+    summary: 'Keyword breakdown of the sites that went live on one day in one extension, already counted: use this for "what are today\'s new .ai sites about". Example: zone=ai (today) or zone=ai&day=2026-11-29.',
+    params: [
+      { name: 'zone', type: 'string', required: true, description: 'Extension without the dot (ai, com, io).' },
+      { name: 'day', type: 'string', required: false, description: 'YYYY-MM-DD. Default: the newest day the feed holds for that extension.' },
+      { name: 'limit', type: 'integer', required: false, description: 'Words per list, 1-200. Default 30.' },
+    ],
+    response: 'JSON { zone, day, complete, sites, coinedNames, wordsInNames: [{ word, sites, examples }], wordsOnPages: [{ word, sites }], phrasesOnPages: [{ word, sites }], counting }. Each word counts once per site.',
+  },
+  {
     path: '/api/stats',
     summary: 'Cached dashboard stats snapshot (counts by stream, saved/seen/skipped, provider overlays).',
     params: [],
