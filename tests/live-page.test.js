@@ -84,6 +84,18 @@ test('live page has an extension dropdown that round-trips through &ext= and the
   assert.ok(html.indexOf("get('ext')") < html.indexOf('\n  more();'));
 });
 
+test('live page has an Everything / Name only switch that round-trips through &in= and the feed', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'live.html'), 'utf8');
+  assert.match(html, /<div id="in" role="group" aria-label="Search in">/);
+  assert.match(html, /data-in="all" aria-pressed="true">Everything</);
+  assert.match(html, /data-in="name" aria-pressed="false">Name only</);
+  assert.match(html, /params\.get\('in'\) === 'name'/);
+  assert.match(html, /\(searchIn === 'name' \? '&in=name' : ''\)/);
+  assert.match(html, /if \(v && searchIn === 'name'\) url \+= '&in=name'/);
+  assert.match(html, /if \(q\.value\.trim\(\)\) reset\(\); else syncUrl\(\)/);
+  assert.ok(html.indexOf("get('in')") < html.indexOf('\n  more();'));
+});
+
 test('live page poll prepends only unseen rows from the newest-first first page', () => {
   const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'live.html'), 'utf8');
   const poll = html.slice(html.indexOf('function poll()'), html.indexOf('function reset()'));

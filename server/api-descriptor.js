@@ -340,8 +340,9 @@ const ENDPOINTS = [
     summary: 'PUBLIC (no authentication, CORS `Access-Control-Allow-Origin: *`, `Cache-Control: public, max-age=60`, rate-limited per client with 429 + Retry-After). Stream of newly live websites: names from the daily went-live nameserver-movement tape whose site observation classified them as a built, distinct (non-kit) site with a real title. Newest day first. This is the only /api path that bypasses the token gate.',
     params: [
       { name: 'limit', type: 'integer', required: false, description: 'Items per page, 1-1000. Default 50.' },
-      { name: 'cursor', type: 'string', required: false, description: 'Opaque nextCursor from a previous response with the same q/zone. Invalid or mismatched cursors answer 400 {error}.' },
+      { name: 'cursor', type: 'string', required: false, description: 'Opaque nextCursor from a previous response with the same q/in/zone. Invalid or mismatched cursors answer 400 {error}.' },
       { name: 'q', type: 'string', required: false, description: 'Case-insensitive text matched against domain or title.' },
+      { name: 'in', type: 'string', required: false, description: 'Where q is matched: all (default) matches the domain, title, description and page text; name matches the domain name only (e.g. q=inference&in=name returns only sites with inference in the domain). Any other value answers 400 {error}. A cursor belongs to the mode that issued it.' },
       { name: 'zone', type: 'string', required: false, description: 'Extension without the dot (e.g. com, io, co.uk).' },
     ],
     response: 'JSON { items: [{ domain, zone, day: "YYYY-MM-DD", title, description: string|null, url, observedAt }], nextCursor: string|null, days: ["YYYY-MM-DD", ...], progress: [{ day, status: "queued"|"running"|"complete"|"failed", checked, total, kept, updatedAt: string|null }] }. progress (newest day first) lets consumers tell "still checking" from "broken" while items is empty; checked/total/kept are plain counts. Errors are non-200 JSON { error }.',
@@ -484,7 +485,7 @@ function llmsText(baseUrl) {
   lines.push('curl -H "x-domainscout-token: YOUR_TOKEN" "' + base + '/api/universe/ns-movement?day=2026-09-04&selection=departures&from=seller,parking&state=built&limit=100&token=YOUR_TOKEN"');
   lines.push('');
   lines.push('## Public feed: newly live websites');
-  lines.push('GET /api/public/live-sites is the single unauthenticated route. It returns only { items: [{ domain, zone, day, title, description, url, observedAt }], nextCursor, days, progress }: built, non-kit sites with a real title from the went-live movement tape, newest day first. progress is an array (newest day first) of { day, status: queued|running|complete|failed, checked, total, kept, updatedAt } plain counts for recent tape days, so an empty items list can be told apart from a stage that is still checking or has failed. Page by passing nextCursor back as cursor (keep q and zone unchanged); nextCursor null means the end. Responses are CORS-open, cacheable for 60s and rate-limited per client (429 with Retry-After).');
+  lines.push('GET /api/public/live-sites is the single unauthenticated route. It returns only { items: [{ domain, zone, day, title, description, url, observedAt }], nextCursor, days, progress }: built, non-kit sites with a real title from the went-live movement tape, newest day first. progress is an array (newest day first) of { day, status: queued|running|complete|failed, checked, total, kept, updatedAt } plain counts for recent tape days, so an empty items list can be told apart from a stage that is still checking or has failed. Page by passing nextCursor back as cursor (keep q, in and zone unchanged); nextCursor null means the end. Responses are CORS-open, cacheable for 60s and rate-limited per client (429 with Retry-After).');
   lines.push('curl "' + base + '/api/public/live-sites?limit=50"');
   lines.push('');
   return lines.join('\n');

@@ -49,7 +49,7 @@ test('the public live-sites feed is documented as unauthenticated with the exact
   const publicEndpoints = ENDPOINTS.filter(endpoint => endpoint.public);
   assert.deepEqual(publicEndpoints.map(endpoint => endpoint.path), ['/api/public/live-sites']);
   const [endpoint] = publicEndpoints;
-  assert.deepEqual(endpoint.params.map(p => p.name), ['limit', 'cursor', 'q', 'zone']);
+  assert.deepEqual(endpoint.params.map(p => p.name), ['limit', 'cursor', 'q', 'in', 'zone']);
   const op = describeApi().paths['/api/public/live-sites'].get;
   assert.deepEqual(op.security, []);
   const schema = op.responses[200].content['application/json'].schema;
