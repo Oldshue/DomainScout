@@ -10,6 +10,7 @@ const os = require('node:os');
 const path = require('node:path');
 const express = require('express');
 const { installMcp, validRedirect } = require('../server/mcp-oauth');
+const Database = require('better-sqlite3');
 const { openWatchlist } = require('../server/watchlist');
 
 async function start() {
@@ -38,7 +39,7 @@ async function start() {
     saved: req.query.saved,
     domains: [{ domain: 'example.ai', source: 'Namecheap', stream: 'namecheap-auction', auction_end: '2099-01-01T00:00:00Z', auction_price: 25, bid_count: 2, auction_url: 'https://x/example.ai' }],
   }));
-  return { base: 'http://127.0.0.1:' + port, state, close: () => server.close() };
+  return { base: 'http://127.0.0.1:' + port, state, dataDir, close: () => server.close() };
 }
 const post = (url, body, headers = {}, form = false) => fetch(url, {
   method: 'POST',
@@ -56,7 +57,7 @@ test('redirect addresses must be https, or http on the machine itself', () => {
 });
 
 test('an app connects by sign-in, reads through tools, and renews its token', async () => {
-  const { base, state, close } = await start();
+  const { base, state, dataDir, close } = await start();
   try {
     // With no token the server says where sign-in lives.
     const refused = await post(base + '/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/list' });
@@ -144,10 +145,30 @@ test('an app connects by sign-in, reads through tools, and renews its token', as
     assert.equal((await rpc(tokens.access_token, { id: 7, method: 'nope' })).error.code, -32601);
 
     // Renewal replaces the token it was made with.
-    const renewed = await (await post(meta.token_endpoint, { grant_type: 'refresh_token', refresh_token: tokens.refresh_token, client_id: client.client_id }, {}, true)).json();
+    const renew = refresh_token => post(meta.token_endpoint, { grant_type: 'refresh_token', refresh_token, client_id: client.client_id }, {}, true);
+    const renewed = await (await renew(tokens.refresh_token)).json();
     assert.ok(renewed.access_token && renewed.access_token !== tokens.access_token);
-    assert.equal((await post(meta.token_endpoint, { grant_type: 'refresh_token', refresh_token: tokens.refresh_token, client_id: client.client_id }, {}, true)).status, 400);
     assert.equal((await rpc(renewed.access_token, { id: 8, method: 'ping' })).id, 8);
+    // The answer may never arrive: the same token renews again for ten minutes.
+    const store = new Database(path.join(dataDir, 'mcp-oauth.db'));
+    const oldHash = crypto.createHash('sha256').update(tokens.refresh_token).digest('hex');
+    const oldRow = () => store.prepare('SELECT expires FROM tokens WHERE hash = ?').get(oldHash);
+    const graceLeft = oldRow().expires - Date.now();
+    assert.ok(graceLeft > 9 * 60 * 1000 && graceLeft <= 10 * 60 * 1000, 'used token expires in ten minutes, got ' + graceLeft);
+    const retried = await renew(tokens.refresh_token);
+    assert.equal(retried.status, 200);
+    const retriedTokens = await retried.json();
+    assert.ok(retriedTokens.refresh_token && retriedTokens.refresh_token !== renewed.refresh_token);
+    assert.equal((await rpc(retriedTokens.access_token, { id: 81, method: 'ping' })).id, 81);
+    // A retry never lengthens the window, and another app cannot use it.
+    assert.ok(oldRow().expires - Date.now() <= graceLeft);
+    assert.equal((await post(meta.token_endpoint, { grant_type: 'refresh_token', refresh_token: tokens.refresh_token, client_id: 'someone-else' }, {}, true)).status, 400);
+    // After the window the old token is dead; the newer ones still renew.
+    store.prepare('UPDATE tokens SET expires = ? WHERE hash = ?').run(Date.now() - 1, oldHash);
+    assert.equal((await renew(tokens.refresh_token)).status, 400);
+    assert.equal(oldRow(), undefined);
+    assert.equal((await renew(renewed.refresh_token)).status, 200);
+    store.close();
 
     // A made-up token is refused; the existing agent token still works.
     assert.equal((await post(base + '/mcp', { jsonrpc: '2.0', id: 9, method: 'ping' }, { authorization: 'Bearer nope' })).status, 401);

@@ -10,28 +10,29 @@ const AUTH_NOTE = 'Authenticate with header `x-domainscout-token: <token>` or `?
 
 const ENDPOINTS = [
   {
-    path: '/api/stats',
-    summary: 'Cached dashboard stats snapshot (counts by stream, saved/seen/skipped, provider overlays).',
-    params: [],
-    response: 'JSON stats object; includes cached/stale/statsUpdatedAt metadata and a live saved count.',
-  },
-  {
     path: '/api/domains',
-    summary: 'Paged, filterable, sortable domain search across all streams (the core research grid).',
+    summary: 'Paged, filterable, sortable domain search across all streams (the core research grid). Example, GoDaddy auction .com names also registered in .ai, most extensions taken first, top 10: stream=godaddy-auction&tld=.com&takenIn=.ai&sortField=tlds_taken&sortDir=DESC&limit=10',
     params: [
-      { name: 'stream', type: 'string', required: false, description: 'Restrict results to a named inventory stream (e.g. godaddy-auction, godaddy-closeout, or a virtual _expiringNN/_expiredNN stream).' },
+      { name: 'stream', type: 'string', required: false, description: 'Restrict results to a named inventory stream (e.g. godaddy-auction, godaddy-closeout, namecheap-auction, dynadot-auction, or a virtual _expiringNN/_expiredNN stream).' },
+      { name: 'tld', type: 'string', required: false, description: 'Keep only names whose own extension is in this comma-separated list (leading dot optional). `tld=.com` returns .com names only; `tld=.com,.ai` returns both. Omit or `all` for every extension.' },
       { name: 'q', type: 'string', required: false, description: 'Base-name text search term.' },
       { name: 'searchMode', type: 'string', required: false, description: 'How q matches the base name: `contains`, `prefix`, or `suffix`.' },
       { name: 'page', type: 'integer', required: false, description: 'Page number, 1-based. Default 1.' },
       { name: 'limit', type: 'integer', required: false, description: 'Rows per page. Default 100.' },
-      { name: 'sortField', type: 'string', required: false, description: 'Column to sort by (e.g. discovered_at). Default discovered_at.' },
+      { name: 'sortField', type: 'string', required: false, description: 'Column to sort by. `tlds_taken` = number of extensions the name is registered in. Auction snapshot streams (godaddy-auction, godaddy-closeout, namecheap-auction, dynadot-auction) accept: tlds_taken, auction_end, expiring_at, auction_price, bid_count, age_years, length, domain, taken_in_status; anything else (including the default) is replaced by auction_end ASC and reported in `sortApplied`. Other streams accept: discovered_at (default), tlds_taken, auction_end, expiring_at, auction_price, bid_count, age_years, length, domain, taken_in_status, wayback_snapshots, expiry_date, drop_date, first_available_at, quality_score; anything else answers 400. `taken_in_status` needs takenIn.' },
       { name: 'sortDir', type: 'string', required: false, description: '`ASC` or `DESC` (case-insensitive). Default DESC.' },
       { name: 'dateWindow', type: 'string', required: false, description: 'Bounds results to a recent date window; ignored for the godaddy-closeout snapshot.' },
-      { name: 'takenIn', type: 'string', required: false, description: 'Comma-separated TLD list (e.g. .com,.ai) used for the correlated taken-in-other-TLD evidence check.' },
+      { name: 'takenIn', type: 'string', required: false, description: 'Comma-separated list of OTHER extensions (up to 8, e.g. .ai or .ai,.io) the same base name must be registered in. This is not the name\'s own extension: use `tld` for that.' },
       { name: 'takenInMode', type: 'string', required: false, description: 'One of `taken`, `not_taken`, or `any`. Default taken.' },
       { name: 'includeUnavailable', type: 'string', required: false, description: 'Value `1` includes unavailable/dropped rows in a virtual expiring/expired stream.' },
     ],
-    response: 'JSON page: { total, page, limit, domains }. Provider-snapshot streams (godaddy-auction/closeout) additionally echo `sortApplied`, describing the sort actually used, and coerce any unsupported sortField to a supported one instead of erroring.',
+    response: 'JSON page: { total, page, limit, domains }. Each row carries `tlds_taken`. Auction snapshot streams additionally echo `sortApplied`, describing the sort actually used.',
+  },
+  {
+    path: '/api/stats',
+    summary: 'Cached dashboard stats snapshot (counts by stream, saved/seen/skipped, provider overlays).',
+    params: [],
+    response: 'JSON stats object; includes cached/stale/statsUpdatedAt metadata and a live saved count.',
   },
   {
     path: '/api/name-research',

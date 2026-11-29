@@ -65,3 +65,18 @@ test('the public live-sites feed is documented as unauthenticated with the exact
   assert.ok(text.includes('curl "https://x/api/public/live-sites?limit=50"'));
   assert.ok(!/live-sites[^\n]*token=/.test(text), 'public feed example must not carry a token');
 });
+
+test('/api/domains leads the list and names its sort fields and own-extension filter', () => {
+  const [first] = ENDPOINTS;
+  assert.equal(first.path, '/api/domains');
+  const param = name => first.params.find(p => p.name === name);
+  assert.match(param('tld').description, /tld=\.com/);
+  const source = require('node:fs').readFileSync(require('node:path').join(__dirname, '../server/index.js'), 'utf8');
+  const snapshotFields = source.match(/const GODADDY_CACHE_DOMAIN_SORT_FIELDS = new Set\(\[([^\]]+)\]/)[1].match(/[a-z_]+/g);
+  const otherFields = source.match(/const allowedFields = \[([^\]]+)\];/)[1].match(/[a-z_]+/g);
+  const [snapshotText, otherText] = param('sortField').description.split('Other streams accept:');
+  for (const field of snapshotFields) assert.ok(snapshotText.includes(field), 'snapshot sort ' + field);
+  for (const field of otherFields) assert.ok(otherText.includes(field), 'sort ' + field);
+  assert.ok(snapshotFields.includes('tlds_taken') && otherFields.includes('tlds_taken'));
+  assert.match(first.summary, /stream=godaddy-auction&tld=\.com&takenIn=\.ai&sortField=tlds_taken&sortDir=DESC&limit=10/);
+});

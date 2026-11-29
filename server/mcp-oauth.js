@@ -20,6 +20,9 @@ const { describeApi } = require('./api-descriptor');
 const ACCESS_MS = 60 * 60 * 1000;
 const REFRESH_MS = 180 * 24 * 60 * 60 * 1000;
 const CODE_MS = 5 * 60 * 1000;
+// A used renewal token keeps working this long, so an app that never received
+// the answer (timeout, restart, two renewals racing) can ask again.
+const REFRESH_GRACE_MS = 10 * 60 * 1000;
 const MAX_CLIENTS = 500;
 const MAX_RESULT_CHARS = 120000;
 const PROTOCOL = '2025-06-18';
@@ -231,8 +234,9 @@ function installMcp(app, options) {
     if (b.grant_type === 'refresh_token') {
       const row = db.prepare("SELECT * FROM tokens WHERE hash = ? AND kind = 'refresh'").get(hash(b.refresh_token || ''));
       if (!row || row.expires < Date.now() || row.client_id !== b.client_id) return refuse('invalid_grant', 'Sign in again.');
-      // Each renewal replaces the token it was made with.
-      db.prepare('DELETE FROM tokens WHERE hash = ?').run(row.hash);
+      // Each renewal replaces the token it was made with. The old one stays good
+      // for a short grace window so a lost answer can be retried, then expires.
+      db.prepare('UPDATE tokens SET expires = ? WHERE hash = ?').run(Math.min(row.expires, Date.now() + REFRESH_GRACE_MS), row.hash);
       return res.json(issue(row.client_id));
     }
     refuse('unsupported_grant_type', 'Use authorization_code or refresh_token.');
