@@ -11,10 +11,11 @@ main{max-width:640px;margin:0 auto;padding:12px}
 .bar{display:flex;gap:8px;align-items:stretch;margin-bottom:6px}
 #q{flex:1;min-width:0;padding:12px;font-size:16px;border:1px solid #ccc;border-radius:8px}
 #ext{flex:none;max-width:140px;border:1px solid #ccc;border-radius:8px;background:#fff;font:inherit;font-size:13px;padding:0 6px}
-#win{display:flex;border:1px solid #ccc;border-radius:8px;overflow:hidden;flex:none}
-#win button{border:0;background:#fff;color:#333;font:inherit;font-size:13px;padding:0 10px;cursor:pointer}
-#win button+button{border-left:1px solid #ccc}
-#win button[aria-pressed="true"]{background:#0645ad;color:#fff}
+#win,#in{display:flex;border:1px solid #ccc;border-radius:8px;overflow:hidden;flex:none}
+#win button,#in button{border:0;background:#fff;color:#333;font:inherit;font-size:13px;padding:0 10px;cursor:pointer;white-space:nowrap}
+#win button+button,#in button+button{border-left:1px solid #ccc}
+#win button[aria-pressed="true"],#in button[aria-pressed="true"]{background:#0645ad;color:#fff}
+.find{display:flex;gap:8px;align-items:stretch;flex:1 1 100%;min-width:0}
 #count{color:#555;font-size:13px;margin:0 2px 8px;min-height:18px}
 ul{list-style:none;margin:0;padding:0}
 li{padding:10px 8px;border-bottom:1px solid #eee;transition:background 3s}
@@ -26,14 +27,22 @@ a{color:#0645ad;font-weight:600;text-decoration:none;word-break:break-all}
 .m{color:#888;font-size:12px;margin-top:2px}
 #exclude{width:100%;padding:9px 12px;margin:0 0 8px;font:inherit;font-size:14px;border:1px solid #ccc;border-radius:8px}
 #empty{color:#666;padding:24px 8px;text-align:center}
-@media(max-width:520px){.bar{flex-wrap:wrap}#q{flex-basis:100%}#ext{flex:1;max-width:none;min-height:42px}}
+.bar{flex-wrap:wrap}
+#ext,#win{min-height:42px}
+@media(max-width:520px){#ext{flex:1;max-width:none}}
 </style>
 </head>
 <body>
 <main>
 <section id="sites-view">
 <div class="bar">
+<div class="find">
 <input id="q" type="search" placeholder="Search" autocomplete="off" aria-label="Search">
+<div id="in" role="group" aria-label="Search in">
+<button type="button" data-in="all" aria-pressed="true">Everything</button>
+<button type="button" data-in="name" aria-pressed="false">Name only</button>
+</div>
+</div>
 <select id="ext" aria-label="Extension"><option value="">All extensions</option></select>
 <div id="win" role="group" aria-label="Time window">
 <button type="button" data-w="1d" aria-pressed="false">Past day</button>
@@ -72,22 +81,27 @@ a{color:#0645ad;font-weight:600;text-decoration:none;word-break:break-all}
   var viewController = new AbortController();
   var searchTimer = null;
   var win = '2d';
+  var inButtons = Array.prototype.slice.call(document.querySelectorAll('#in button'));
+  var searchIn = 'all';
   try {
     var params = new URLSearchParams(location.search);
     q.value = new URLSearchParams(location.search).get('q') || '';
     exclude.value = params.get('exclude') || '';
     var w = params.get('window');
     if (WINDOWS.indexOf(w) !== -1) win = w;
+    if (params.get('in') === 'name') searchIn = 'name';
     var e = (params.get('ext') || '').toLowerCase().replace(/^\./, '');
     if (/^[a-z0-9-]{1,63}$/.test(e)) ext = e;
   } catch (e) {}
 
   function syncButtons() {
     buttons.forEach(function (b) { b.setAttribute('aria-pressed', b.getAttribute('data-w') === win ? 'true' : 'false'); });
+    inButtons.forEach(function (b) { b.setAttribute('aria-pressed', b.getAttribute('data-in') === searchIn ? 'true' : 'false'); });
+    q.placeholder = searchIn === 'name' ? 'Search names' : 'Search';
   }
   function syncUrl() {
     var v = q.value.trim();
-    try { history.replaceState(null, '', '/live?' + (v ? 'q=' + encodeURIComponent(v) + '&' : '') + 'window=' + win + (ext ? '&ext=' + encodeURIComponent(ext) : '') + (exclude.value.trim() ? '&exclude=' + encodeURIComponent(exclude.value.trim()) : '')); } catch (e) {}
+    try { history.replaceState(null, '', '/live?' + (v ? 'q=' + encodeURIComponent(v) + '&' : '') + 'window=' + win + (searchIn === 'name' ? '&in=name' : '') + (ext ? '&ext=' + encodeURIComponent(ext) : '') + (exclude.value.trim() ? '&exclude=' + encodeURIComponent(exclude.value.trim()) : '')); } catch (e) {}
   }
   function setZones(zones) {
     if (!Array.isArray(zones)) return;
@@ -171,6 +185,7 @@ a{color:#0645ad;font-weight:600;text-decoration:none;word-break:break-all}
     var url = API + '?limit=50&window=' + encodeURIComponent(win);
     var v = q.value.trim();
     if (v) url += '&q=' + encodeURIComponent(v);
+    if (v && searchIn === 'name') url += '&in=name';
     if (exclude.value.trim()) url += '&exclude=' + encodeURIComponent(exclude.value.trim());
     if (ext) url += '&zone=' + encodeURIComponent(ext);
     if (c) url += '&cursor=' + encodeURIComponent(c);
@@ -305,6 +320,15 @@ a{color:#0645ad;font-weight:600;text-decoration:none;word-break:break-all}
       if (next === win) return;
       var keepRows = WINDOW_DAYS[next] > WINDOW_DAYS[win] && list.children.length > 0;
       win = next; syncButtons(); reset({ keepRows: keepRows });
+    });
+  });
+  inButtons.forEach(function (b) {
+    b.addEventListener('click', function () {
+      var next = b.getAttribute('data-in');
+      if (next === searchIn) return;
+      searchIn = next; syncButtons();
+      // Without a term both modes list the same sites: remember the choice, keep the rows.
+      if (q.value.trim()) reset(); else syncUrl();
     });
   });
   window.addEventListener('scroll', check, { passive: true });

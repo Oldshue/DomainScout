@@ -809,3 +809,76 @@ test('days are searched and paged from the reader snapshot in memory, and fall b
   await same({ window: '7d', q: 'compute', limit: '1000' });
   assert.equal(reader.status().workerPid, pid, 'one reader process throughout');
 });
+
+test('in=name matches q against the domain name only, on the direct path and through the reader, with its own cursors', async t => {
+  const store = require('../server/live-sites-public-store');
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'domainscout-live-feed-name-only-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  // The older day is read from the store, the newer one from the reader snapshot in memory.
+  const days = ['2026-11-20', '2026-11-21'];
+  for (const day of days) {
+    const tag = day.slice(8);
+    await writeDay(directory, day, [
+      rec(day, `inference-${tag}.com`, { title: 'Plain shop', description: null, observedAt: `${day}T12:00:00.000Z` }),
+      rec(day, `fastinference${tag}.ai`, { title: 'GPU cloud', description: null, observedAt: `${day}T11:00:00.000Z` }),
+      rec(day, `title-${tag}.io`, { title: 'Inference for teams', description: null }),
+      rec(day, `description-${tag}.net`, { title: 'Hosting', description: 'Managed inference endpoints' }),
+      rec(day, `body-${tag}.org`, { title: 'Blog', description: null, text: 'notes on inference at scale' }),
+      rec(day, `inferencebody-${tag}.dev`, { title: 'Docs', description: null, text: 'legacy computer manuals', observedAt: `${day}T10:00:00.000Z` }),
+      rec(day, `other-${tag}.com`, { title: 'Bakery', description: null, text: 'bread' }),
+    ]);
+    await store.advanceDay({ universeDir: directory, day });
+  }
+  const reader = feedModule.createPublicStoreReader({ universeDir: directory, memoryDays: 1 });
+  t.after(() => reader.close());
+  const stored = createLiveSitesFeed({ universeDir: directory, publicStore: reader, projectionRepair: () => {} });
+  const direct = createLiveSitesFeed({ universeDir: directory });
+  const names = ['inference-21.com', 'fastinference21.ai', 'inferencebody-21.dev', 'inference-20.com', 'fastinference20.ai', 'inferencebody-20.dev'];
+  for (const feed of [direct, stored]) {
+    // Default mode is unchanged: domain, title, description and page text all match.
+    for (const query of [{ window: '7d', q: 'inference' }, { window: '7d', q: 'inference', in: 'all' }, { window: '7d', q: 'inference', in: '' }]) {
+      const everything = await feed.query(query);
+      assert.equal(everything.total, 12);
+      assert.ok(everything.items.some(item => item.domain === 'body-21.org' && /inference/.test(item.snippet)));
+    }
+    const named = await feed.query({ window: '7d', q: ' Inference ', in: 'name' });
+    assert.deepEqual(named.items.map(item => item.domain), names);
+    assert.equal(named.total, 6);
+    assert.deepEqual(named.zones, [{ zone: 'ai', count: 2 }, { zone: 'com', count: 2 }, { zone: 'dev', count: 2 }]);
+    assert.ok(named.items.every(item => item.snippet === undefined), 'a name match carries no page-text snippet');
+    assert.equal((await feed.query({ window: '7d', q: 'inference', in: 'name', zone: 'ai' })).total, 2);
+    // Exclude still looks at everything a site says.
+    assert.deepEqual((await feed.query({ window: '7d', q: 'inference', in: 'name', exclude: 'computer' })).items.map(item => item.domain), names.filter(name => !name.startsWith('inferencebody')));
+    assert.equal((await feed.query({ window: '7d', q: 'bakery', in: 'name' })).total, 0);
+    // Without a term the mode narrows nothing.
+    assert.deepEqual((await feed.query({ window: '7d', in: 'name' })).items, (await feed.query({ window: '7d' })).items);
+
+    const paged = [];
+    const first = await feed.query({ window: '7d', q: 'inference', in: 'name', limit: '4' });
+    paged.push(...first.items.map(item => item.domain));
+    const second = await feed.query({ window: '7d', q: 'inference', in: 'name', limit: '4', cursor: first.nextCursor });
+    paged.push(...second.items.map(item => item.domain));
+    assert.equal(second.nextCursor, null);
+    assert.deepEqual(paged, names);
+    // A cursor belongs to the mode that issued it, in both directions.
+    await assert.rejects(feed.query({ window: '7d', q: 'inference', limit: '4', cursor: first.nextCursor }), /cursor does not belong/);
+    await assert.rejects(feed.query({ window: '7d', q: 'inference', in: 'all', limit: '4', cursor: first.nextCursor }), /cursor does not belong/);
+    const everythingPage = await feed.query({ window: '7d', q: 'inference', limit: '4' });
+    await assert.rejects(feed.query({ window: '7d', q: 'inference', in: 'name', limit: '4', cursor: everythingPage.nextCursor }), /cursor does not belong/);
+    await assert.rejects(feed.query({ q: 'inference', in: 'title' }), /in must be all or name/);
+  }
+  assert.equal((await stored.query({ window: '7d', q: 'inference', in: 'name' })).projection.status, 'verified');
+  // Name-only reads no page text: the direct path builds no lowercase body for it.
+  const untouched = createLiveSitesFeed({ universeDir: directory });
+  await untouched.query({ window: '7d', q: 'inference', in: 'name' });
+  assert.equal(untouched.cacheStats().haystacks, 0);
+
+  const app = fakeApp();
+  registerLiveSitesFeedRoutes(app, direct, { limiter: createRateLimiter({ max: 1000 }) });
+  const bad = await call(app, { q: 'inference', in: 'url' });
+  assert.equal(bad.statusCode, 400);
+  assert.deepEqual(bad.body, { error: 'in must be all or name' });
+  const good = await call(app, { window: '7d', q: 'inference', in: 'name' });
+  assert.equal(good.statusCode, 200);
+  assert.equal(good.body.total, 6);
+});

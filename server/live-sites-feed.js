@@ -12,6 +12,7 @@
  *
  * Contract (FrontierUpdate builds against it):
  *   ?limit=1..1000 (default 50) &cursor=<opaque> &q=<text> &zone=<tld>
+ *   &in=all|name (default all; name matches q against the domain name only)
  *   200 { items, nextCursor|null, days }
  *   errors: non-200 { error }
  *
@@ -95,8 +96,12 @@ function itemKey(item) { return { o: observedMs(item), k: item.domain }; }
 const WINDOWS = { '1d': 1, '2d': 2, '7d': 7 };
 const DEFAULT_WINDOW = '2d';
 
-function queryDigest(q, zone, windowDays, exclude = '') {
-  return crypto.createHash('sha1').update(`${q}\u0000${zone}\u0000${windowDays}${exclude ? `\u0000${exclude}` : ''}`).digest('hex').slice(0, 12);
+const SEARCH_IN = ['all', 'name'];
+
+// Name-only search is a different result list, so its cursors carry a different
+// digest. The default mode adds nothing, so cursors issued before `in` existed stay valid.
+function queryDigest(q, zone, windowDays, exclude = '', nameOnly = false) {
+  return crypto.createHash('sha1').update(`${q}\u0000${zone}\u0000${windowDays}${exclude ? `\u0000${exclude}` : ''}${nameOnly ? '\u0001in=name' : ''}`).digest('hex').slice(0, 12);
 }
 
 function parseQuery(query = {}) {
@@ -117,11 +122,15 @@ function parseQuery(query = {}) {
   const windowKey = String(one(query.window) ?? '').trim().toLowerCase() || DEFAULT_WINDOW;
   if (!Object.prototype.hasOwnProperty.call(WINDOWS, windowKey)) throw requestError('window must be 1d, 2d or 7d');
   const windowDays = WINDOWS[windowKey];
+  const searchIn = String(one(query.in) ?? '').trim().toLowerCase() || 'all';
+  if (!SEARCH_IN.includes(searchIn)) throw requestError('in must be all or name');
+  // Where q is looked for. Without a q there is nothing to narrow, so the mode is moot.
+  const nameOnly = searchIn === 'name' && !!q;
   const rawCursor = one(query.cursor);
   const cursor = rawCursor !== undefined && rawCursor !== '' ? decodeCursor(rawCursor) : null;
-  const digest = queryDigest(q, zone, windowDays, exclude);
+  const digest = queryDigest(q, zone, windowDays, exclude, nameOnly);
   if (cursor && cursor.h !== digest) throw requestError('cursor does not belong to this query');
-  return { limit, q, exclude, zone, cursor, digest, windowDays };
+  return { limit, q, exclude, zone, cursor, digest, windowDays, nameOnly };
 }
 
 function count(value) {
@@ -425,11 +434,11 @@ function createLiveSitesFeed({ universeDir, healthPath = null, maxDays = 14, cac
   }
 
   async function query(rawQuery = {}, { signal = null } = {}) {
-    const { limit, q, exclude, zone, cursor, digest, windowDays } = parseQuery(rawQuery);
+    const { limit, q, exclude, zone, cursor, digest, windowDays, nameOnly } = parseQuery(rawQuery);
     const days = await listDays();
     const windowed = days.slice(0, windowDays);
     if (publicStore) {
-      const value = await publicStore.query({ days: windowed, q, exclude, zone, cursor, limit }, signal);
+      const value = await publicStore.query({ days: windowed, q, exclude, zone, cursor, limit, ...(nameOnly ? { nameOnly } : {}) }, signal);
       if (value.missing && !value.sourceStatus.length) {
         projectionRepair?.({ reason: 'missing' });
         throw requestError('public feed projection is preparing', 503);
@@ -454,7 +463,9 @@ function createLiveSitesFeed({ universeDir, healthPath = null, maxDays = 14, cac
     };
     const matchQ = entry => {
       let at = -1;
-      if (q && !entry.base.includes(q)) {
+      // Name-only looks at the domain alone and never builds or reads page text for q.
+      if (nameOnly) { if (!entry.item.domain.toLowerCase().includes(q)) return null; }
+      else if (q && !entry.base.includes(q)) {
         const body = textLower(entry);
         at = body ? body.indexOf(q) : -1;
         if (at === -1) return null;
@@ -475,7 +486,7 @@ function createLiveSitesFeed({ universeDir, healthPath = null, maxDays = 14, cac
     // an older name/description cannot resurface or inflate totals on later pages.
     const seenDomains = new Set();
     for (const day of windowed) {
-      const dayEntries = (await loadDay(day, !!(q || exclude))) || [];
+      const dayEntries = (await loadDay(day, !!((q && !nameOnly) || exclude))) || [];
       const dayQ = [];
       for (const entry of dayEntries) {
         if (seenDomains.has(entry.item.domain)) continue;

@@ -286,21 +286,23 @@ function viewFor(opened) {
   return remember(views, key, { key, days }, MAX_VIEWS);
 }
 
-async function resultFor(opened, view, q, exclude, onProgress = null) {
-  const key = `${view.key}\u0000${q}\u0000${exclude}`;
+async function resultFor(opened, view, q, exclude, onProgress = null, nameOnly = false) {
+  const key = `${view.key}\u0000${q}\u0000${exclude}${nameOnly ? '\u0001name' : ''}`;
   const cached = recall(results, key);
   if (cached) { stats.resultHits += 1; return cached; }
   stats.resultBuilds += 1;
   const zones = new Map(), days = [];
   let shortSearchReady = true;
   // Every day's lookups are started before any is awaited, so in-memory days share the scan threads.
-  const found = opened.map(value => [q ? matchingRows(value, q, onProgress) : null, exclude ? matchingRows(value, exclude, onProgress) : null]);
+  // Name-only never looks q up in the text: each row's domain is already held
+  // in memory, so the term is tested against it below and nothing else is read.
+  const found = opened.map(value => [q && !nameOnly ? matchingRows(value, q, onProgress) : null, exclude ? matchingRows(value, exclude, onProgress) : null]);
   for (const [index, value] of opened.entries()) {
     let matches = view.days[index];
     if (q || exclude) {
       const [wanted, unwanted] = await Promise.all(found[index]);
       shortSearchReady = shortSearchReady && (wanted?.ready ?? true) && (unwanted?.ready ?? true);
-      matches = matches.filter(entry => (!wanted || wanted.rows.has(entry.rid)) && !(unwanted && unwanted.rows.has(entry.rid)));
+      matches = matches.filter(entry => (nameOnly ? entry.domain.toLowerCase().includes(q) : (!wanted || wanted.rows.has(entry.rid))) && !(unwanted && unwanted.rows.has(entry.rid)));
     }
     const dayZones = new Map();
     for (const entry of matches) dayZones.set(entry.zone, (dayZones.get(entry.zone) || 0) + 1);
@@ -483,7 +485,7 @@ async function readBodies(wanted) {
   return bodies;
 }
 
-async function run({ universeDir, days, q = '', exclude = '', zone = '', cursor = null, limit = 50 }, { onProgress = null } = {}) {
+async function run({ universeDir, days, q = '', exclude = '', zone = '', cursor = null, limit = 50, nameOnly = false }, { onProgress = null } = {}) {
   const opened = [], stores = [];
   let missing = 0;
   try {
@@ -496,7 +498,7 @@ async function run({ universeDir, days, q = '', exclude = '', zone = '', cursor 
       return value;
     })));
     for (const value of prepared) { if (value) opened.push(value); else missing += 1; }
-    const result = await resultFor(opened, viewFor(opened), q, exclude, onProgress);
+    const result = await resultFor(opened, viewFor(opened), q, exclude, onProgress, nameOnly && !!q);
     const page = [], sourceStatus = [];
     let total = 0, more = false;
     const cursorKey = cursor ? { domain: cursor.k, o: cursor.o === null ? null : Number(cursor.o) } : null;
@@ -505,7 +507,7 @@ async function run({ universeDir, days, q = '', exclude = '', zone = '', cursor 
       sourceStatus.push({ day, sources: value.sources, freshness: freshnessFor(value, result.shortSearchReady) });
       total += zone ? (zones.get(zone) || 0) : matches.length;
       if (more || (cursor && day > cursor.d)) return;
-      const hydrate = value.memory ? null : value.db.prepare(`SELECT domain,zone,day,title,description,url,observed_at AS observedAt,${q ? 'body' : 'NULL AS body'}
+      const hydrate = value.memory ? null : value.db.prepare(`SELECT domain,zone,day,title,description,url,observed_at AS observedAt,${q && !nameOnly ? 'body' : 'NULL AS body'}
         FROM projection_rows WHERE rowid=?`);
       for (let at = cursor && day === cursor.d ? firstAfter(matches, cursorKey) : 0; at < matches.length; at += 1) {
         const entry = matches[at];
