@@ -43,8 +43,12 @@ test('one job never runs twice at once; a job that dies or hangs resolves as a f
   assert.equal(died.ok, false);
   assert.match(died.error, /exited 1 without a result/);
 
+  // The job's own timer never holds a process open, so this test holds the
+  // loop open itself while the hung job runs out its time.
   const hung = fakeFork(() => {});
+  const holdOpen = setInterval(() => {}, 10);
   const timedOut = await runDbJob('fts-sync', { fork: hung.fork, timeoutMs: 30 });
+  clearInterval(holdOpen);
   assert.equal(timedOut.ok, false);
   assert.match(timedOut.error, /timed out/);
   assert.equal(hung.calls[0].child.killed, true);
