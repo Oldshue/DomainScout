@@ -34,6 +34,7 @@ async function start() {
     sessionAuthed: () => state.authed,
     agentTokenOk: req => req.headers['x-domainscout-token'] === 'agent-token-agent-token',
   });
+  app.get('/api/fits', (req, res) => res.json({ names: Array.from({ length: 30 }, (_, i) => ({ word: 'w' + i, sites: i })), pages: Array.from({ length: 30 }, (_, i) => ({ word: 'p' + i, sites: i })), total: 60 }));
   app.get('/api/big', (req, res) => res.json({
     items: Array.from({ length: 100 }, (_, i) => ({ domain: `site${i}.ai`, text: 'x'.repeat(500), empty: null })),
     health: { report: 'y'.repeat(900) },
@@ -160,9 +161,14 @@ test('an app connects by sign-in, reads through tools, and renews its token', as
     assert.match(long.itemsNote, /Rows 1 to \d+ of 100 are below\. This is NOT the whole list/);
     assert.equal(long.items[0].empty, undefined);
     assert.ok(long.items[0].text.length <= 140);
-    assert.deepEqual(long.leftOut.sort(), ['health', 'progress']);
-    assert.equal(long.progressCount, undefined);
+    // A short second list rides along whole; it never gets a read-on note of its own.
+    assert.deepEqual(long.leftOut, ['health']);
+    assert.match(long.leftOutNote, /Left out to fit: health/);
+    assert.equal(long.progress.length, 14);
     assert.equal(long.progressNote, undefined);
+    // An answer that already fits comes back exactly as the route gave it.
+    const small = (await rpc(tokens.access_token, { id: 47, method: 'tools/call', params: { name: 'api_get', arguments: { path: '/api/fits' } } })).result.content[0].text;
+    assert.equal(small, JSON.stringify({ names: Array.from({ length: 30 }, (_, i) => ({ word: 'w' + i, sites: i })), pages: Array.from({ length: 30 }, (_, i) => ({ word: 'p' + i, sites: i })), total: 60 }));
     assert.ok(JSON.stringify(long).length < 7000);
     // The rest is read with skip, to the end, and every row is seen exactly once.
     assert.match(long.itemsNote, new RegExp('skip=' + long.items.length + ' '));

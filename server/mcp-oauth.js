@@ -289,7 +289,8 @@ function installMcp(app, options) {
   // how many more there are. full=1 gives the answer untouched.
   const COMPACT_CHARS = 6000;
   function compact(text, skip = 0) {
-    if (text.length <= 1500 && !skip) return text;
+    // An answer that already fits is the route's own answer, untouched.
+    if (text.length <= COMPACT_CHARS && !skip) return text;
     let d;
     try { d = JSON.parse(text); } catch { return text; }
     if (!d || typeof d !== 'object' || Array.isArray(d)) return text;
@@ -297,21 +298,26 @@ function installMcp(app, options) {
     const row = r => Object.fromEntries(Object.entries(r)
       .filter(([, v]) => v !== null && v !== '' && !(Array.isArray(v) && !v.length) && (typeof v !== 'object' || JSON.stringify(v).length <= 200))
       .map(([k, v]) => [k, short(v)]));
-    const out = {}, lists = [], leftOut = [];
+    const out = {}, lists = [], leftOut = [], small = [];
     for (const [k, v] of Object.entries(d)) {
       // The first list of rows is the answer. Any other list beside it
       // (pipeline progress, per-zone counts) is named and left out: given
       // rows and a "there are more" note of its own, it was read as part of
       // the answer and chased.
       if (Array.isArray(v) && v.length && v.every(x => x && typeof x === 'object' && !Array.isArray(x))) {
-        if (lists.length) leftOut.push(k);
-        else lists.push([k, v]);
+        if (!lists.length) lists.push([k, v]);
+        else if (JSON.stringify(v).length <= 1200) small.push([k, v]);
+        else leftOut.push(k);
       }
       else if (v === null || typeof v !== 'object') out[k] = short(v);
       else if (JSON.stringify(v).length <= 400) out[k] = v;
       else leftOut.push(k);
     }
-    if (leftOut.length) out.leftOut = leftOut;
+    for (const [k, v] of small) out[k] = v;
+    if (leftOut.length) {
+      out.leftOut = leftOut;
+      out.leftOutNote = 'Left out to fit: ' + leftOut.join(', ') + '. Ask again with a smaller limit to get the whole answer at once.';
+    }
     for (const [k, rows] of lists) {
       const room = Math.max(600, Math.floor((COMPACT_CHARS - JSON.stringify(out).length) / lists.length));
       const kept = [];
