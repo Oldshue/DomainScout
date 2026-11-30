@@ -118,5 +118,5 @@ test('list routes await the read lane; only the bulk export iterator reads in pl
   ]);
   assert.match(source, /async function serveDomainsPage\(req, res\)/);
   assert.match(source, /await enrichPageTldCountsOffMain\(domains\);/);
-  assert.match(source, /'page-evidence', 'tld\.page-evidence'\)/);
+  assert.match(source, /PAGE_EVIDENCE_READ_MS, 'page-evidence', 'tld\.page-evidence'\)/);
 });

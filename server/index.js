@@ -116,7 +116,12 @@ const { getCheckTlds, getTldSource, refreshLogicalTlds } = require('./tlds-list'
 const { getSupportedTldUniverse } = require('./tld-universe');
 const { getZoneTruth } = require('./zone-truth');
 const { readPageExtensionEvidence } = require('./page-extension-evidence');
-const PAGE_EVIDENCE_READ_BASES = 1000;
+// Measured on production with every file cold: 250 names took 9.4s (3.5s receipt
+// candidates, 2.5s focused checks, 3.4s zone summary). One read is one such page, with
+// room to spare before its time limit, so a cold 1000-row page never times out into
+// the in-place read.
+const PAGE_EVIDENCE_READ_BASES = 250;
+const PAGE_EVIDENCE_READ_MS = 45000;
 const { parseResearchQuery } = require('./research-query');
 const { enqueueNameverseRefresh, projectCoverageReceipt, readPositiveProgress, readPositiveProgressReceipts } = require('./nameverse-coverage');
 const { buildTldAccuracyStatus } = require('./tld-accuracy-status');
@@ -1868,7 +1873,7 @@ async function enrichPageTldCountsOffMain(domains) {
   let indexedPending = false;
   try {
     for (let i = 0; i < params.bases.length; i += PAGE_EVIDENCE_READ_BASES) {
-      const part = await dbReadQuery(null, { bases: params.bases.slice(i, i + PAGE_EVIDENCE_READ_BASES), universe: params.universe, zone: params.zone }, 15000, 'page-evidence', 'tld.page-evidence');
+      const part = await dbReadQuery(null, { bases: params.bases.slice(i, i + PAGE_EVIDENCE_READ_BASES), universe: params.universe, zone: params.zone }, PAGE_EVIDENCE_READ_MS, 'page-evidence', 'tld.page-evidence');
       Object.assign(evidence.receipts, part.receipts);
       Object.assign(evidence.supplemental, part.supplemental);
       Object.assign(evidence.indexed, part.indexed);
