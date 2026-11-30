@@ -97,5 +97,8 @@ test('it runs as a database job in a child process, started only where the recon
   const server = fs.readFileSync(path.join(__dirname, '../server/index.js'), 'utf8');
   assert.match(server, /runDbJob\('sale-watch-site-sweep'/);
   assert.match(server, /const SITE_SWEEP_ENABLED = RECON_ENABLED &&/);
+  // The job answers { ok, result }; a run that checked names is followed at once by the next.
+  assert.match(server, /const counts = result && result\.result \? result\.result : result;/);
+  assert.match(server, /if \(!counts \|\| !counts\.checked\) pauseMs = 10 \* 60_000;/);
   assert.ok(Object.keys(require('../server/db-jobs').JOBS).includes('sale-watch-site-sweep'));
 });

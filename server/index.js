@@ -9268,7 +9268,7 @@ function getRegClustersZoneDb() {
 // newly gone up goes to the front of the probe queue. Lookups use the libuv
 // pool, so the child gets a pool sized to its concurrency.
 const SITE_SWEEP_ENABLED = RECON_ENABLED && process.env.DOMAINSCOUT_SALE_WATCH_SITE_SWEEP !== '0';
-const SITE_SWEEP_CONCURRENCY = Math.max(1, Math.min(256, parseInt(process.env.DOMAINSCOUT_SALE_WATCH_SITE_SWEEP_CONCURRENCY || '96', 10) || 96));
+const SITE_SWEEP_CONCURRENCY = Math.max(1, Math.min(256, parseInt(process.env.DOMAINSCOUT_SALE_WATCH_SITE_SWEEP_CONCURRENCY || '128', 10) || 128));
 async function runSiteSweepLoop() {
   for (;;) {
     let pauseMs = 5000;
@@ -9279,8 +9279,10 @@ async function runSiteSweepLoop() {
         timeoutMs: 12 * 60_000,
         env: { ...process.env, UV_THREADPOOL_SIZE: String(Math.min(128, SITE_SWEEP_CONCURRENCY)) },
       });
-      console.log(`[SaleWatchSiteSweep] ${JSON.stringify(result)}`);
-      if (!result || !result.checked) pauseMs = 10 * 60_000; // every name is current: look again in ten minutes
+      // runDbJob answers { ok, result }: the sweep's counts are in result.
+      const counts = result && result.result ? result.result : result;
+      console.log(`[SaleWatchSiteSweep] ${JSON.stringify(counts)}`);
+      if (!counts || !counts.checked) pauseMs = 10 * 60_000; // every name is current: look again in ten minutes
     } catch (err) {
       console.warn('[SaleWatchSiteSweep] run failed:', err.message);
       pauseMs = 60_000;
