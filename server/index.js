@@ -9262,6 +9262,34 @@ function getRegClustersZoneDb() {
   _regClustersZoneDb.pragma('busy_timeout = 30000');
   return _regClustersZoneDb;
 }
+// ── Sale Watch site sweep ──
+// One page load a day for every name that left a seller, in a child process
+// (server/sale-watch-site-sweep.js), run back to back. A name whose site has
+// newly gone up goes to the front of the probe queue. Lookups use the libuv
+// pool, so the child gets a pool sized to its concurrency.
+const SITE_SWEEP_ENABLED = RECON_ENABLED && process.env.DOMAINSCOUT_SALE_WATCH_SITE_SWEEP !== '0';
+const SITE_SWEEP_CONCURRENCY = Math.max(1, Math.min(256, parseInt(process.env.DOMAINSCOUT_SALE_WATCH_SITE_SWEEP_CONCURRENCY || '96', 10) || 96));
+async function runSiteSweepLoop() {
+  for (;;) {
+    let pauseMs = 5000;
+    try {
+      saleWatchMigration.assertMigrationReady();
+      const result = await require('./db-jobs').runDbJob('sale-watch-site-sweep', {
+        args: { saleWatchDbPath: path.join(DATA_BASE_PATH, 'sale_watch.db'), budgetMs: 8 * 60_000, concurrency: SITE_SWEEP_CONCURRENCY },
+        timeoutMs: 12 * 60_000,
+        env: { ...process.env, UV_THREADPOOL_SIZE: String(Math.min(128, SITE_SWEEP_CONCURRENCY)) },
+      });
+      console.log(`[SaleWatchSiteSweep] ${JSON.stringify(result)}`);
+      if (!result || !result.checked) pauseMs = 10 * 60_000; // every name is current: look again in ten minutes
+    } catch (err) {
+      console.warn('[SaleWatchSiteSweep] run failed:', err.message);
+      pauseMs = 60_000;
+    }
+    await new Promise(resolve => { const timer = setTimeout(resolve, pauseMs); timer.unref?.(); });
+  }
+}
+if (SITE_SWEEP_ENABLED) { const timer = setTimeout(() => { runSiteSweepLoop(); }, 4 * 60_000); timer.unref?.(); }
+
 async function runRegClustersSequence(reason) {
   // In a child process: both steps walk sale_watch.db and zone_index.db with
   // synchronous statements (the stall watch saw the join hold the site for
