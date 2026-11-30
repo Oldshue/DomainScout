@@ -299,7 +299,14 @@ function installMcp(app, options) {
       .map(([k, v]) => [k, short(v)]));
     const out = {}, lists = [], leftOut = [];
     for (const [k, v] of Object.entries(d)) {
-      if (Array.isArray(v) && v.length && v.every(x => x && typeof x === 'object' && !Array.isArray(x))) lists.push([k, v]);
+      // The first list of rows is the answer. Any other list beside it
+      // (pipeline progress, per-zone counts) is named and left out: given
+      // rows and a "there are more" note of its own, it was read as part of
+      // the answer and chased.
+      if (Array.isArray(v) && v.length && v.every(x => x && typeof x === 'object' && !Array.isArray(x))) {
+        if (lists.length) leftOut.push(k);
+        else lists.push([k, v]);
+      }
       else if (v === null || typeof v !== 'object') out[k] = short(v);
       else if (JSON.stringify(v).length <= 400) out[k] = v;
       else leftOut.push(k);

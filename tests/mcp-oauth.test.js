@@ -37,6 +37,7 @@ async function start() {
   app.get('/api/big', (req, res) => res.json({
     items: Array.from({ length: 100 }, (_, i) => ({ domain: `site${i}.ai`, text: 'x'.repeat(500), empty: null })),
     health: { report: 'y'.repeat(900) },
+    progress: Array.from({ length: 14 }, (_, i) => ({ day: 'd' + i, status: 'complete' })),
     total: 100,
     full: req.query.full || null,
   }));
@@ -159,7 +160,9 @@ test('an app connects by sign-in, reads through tools, and renews its token', as
     assert.match(long.itemsNote, /Rows 1 to \d+ of 100 are below\. This is NOT the whole list/);
     assert.equal(long.items[0].empty, undefined);
     assert.ok(long.items[0].text.length <= 140);
-    assert.deepEqual(long.leftOut, ['health']);
+    assert.deepEqual(long.leftOut.sort(), ['health', 'progress']);
+    assert.equal(long.progressCount, undefined);
+    assert.equal(long.progressNote, undefined);
     assert.ok(JSON.stringify(long).length < 7000);
     // The rest is read with skip, to the end, and every row is seen exactly once.
     assert.match(long.itemsNote, new RegExp('skip=' + long.items.length + ' '));
