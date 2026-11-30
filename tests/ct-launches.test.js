@@ -370,3 +370,44 @@ test('a log that never tailed and keeps failing is degraded even during boot cat
     assert.equal((await ct.readCtHealth({ dataDir: dir, env, now: () => NOW + 2 * 3600000 })).status, 'degraded');
   } finally { await fs.rm(dir, { recursive: true, force: true }); }
 });
+
+test('a log that cannot be caught up is skipped to the head; one that can is replayed', async t => {
+  const { dataDir, universeDir } = await tmp(t);
+  let now = NOW;
+  let headSize = 1_000_000;
+  const reads = [];
+  // Each read hands back `gain` entries; the log itself grows by `growth` between checks.
+  let gain = 256;
+  const clientFactory = () => ({
+    api: 'rfc6962',
+    async head() { return { treeSize: headSize }; },
+    async read(start) { reads.push(start); return Array.from({ length: gain }, (_, i) => ({ index: start + i, domains: [] })); },
+  });
+  const d = ct.createCtLaunchDetector({ dataDir, universeDir, env: {}, clock: () => now, log: quiet, clientFactory, storeCounts: false,
+    config: { paceWindowMs: 60_000, maxCatchUpMs: 30 * 60_000, batch: 256 } });
+
+  // 400,000 behind, gaining 256 a minute while the log adds 1,000: never.
+  const slow = d.newTail({ id: 'slow', name: 'Slow', api: 'rfc6962', url: 'https://slow/' });
+  slow.position = 600_000; slow.treeSize = 1_000_000;
+  d.tails.set('slow', slow);
+  await d.stepTail(slow);
+  assert.equal(slow.position, 600_256, 'the first window only measures');
+  now += 61_000; headSize += 1_000;
+  await d.stepTail(slow);
+  assert.equal(slow.position, 1_001_000, 'skipped to the true head');
+  assert.equal(slow.skipped, 400_744);
+  assert.ok(slow.lastSkippedAt);
+  assert.ok(d.health().errors.some(e => /Slow/.test(e.where) && /not gaining; skipped to head/.test(e.message)));
+
+  // 20,000 behind and gaining 5,000 a minute: four minutes away, so it is read on.
+  const fast = d.newTail({ id: 'fast', name: 'Fast', api: 'rfc6962', url: 'https://fast/' });
+  fast.position = 981_000; fast.treeSize = 1_001_000;
+  d.tails.set('fast', fast);
+  gain = 5_000;
+  await d.stepTail(fast);
+  now += 61_000;
+  await d.stepTail(fast);
+  assert.equal(fast.skipped, 0);
+  assert.equal(fast.position, 991_000);
+  await d.stop();
+});
