@@ -99,6 +99,7 @@ function createLiveSitesKeywords({ feed, now = () => Date.now() } = {}) {
     let day = wanted;
     let cursor;
     let complete = false;
+    let oldest = null;
     // The feed is newest first. With no day named, the newest day it holds for
     // this extension is the day; reading stops at the first older site.
     for (let page = 0; page < MAX_PAGES; page++) {
@@ -107,11 +108,19 @@ function createLiveSitesKeywords({ feed, now = () => Date.now() } = {}) {
       if (!day && rows.length) day = rows[0].day;
       let older = false;
       for (const row of rows) {
+        if (row.day && (!oldest || row.day < oldest)) oldest = row.day;
         if (row.day === day) items.push(row);
         else if (row.day < day) older = true;
       }
       cursor = body.nextCursor;
       if (older || !cursor || !rows.length) { complete = true; break; }
+    }
+    // A named day the pages never reached is not a day with no sites: say how
+    // far back this did read instead of answering with a count of zero.
+    if (wanted && !complete && !items.length) {
+      const error = new Error(`.${zone} has more sites than one answer reads back to ${wanted}; the oldest day read was ${oldest || 'none'}. Ask for that day or a later one.`);
+      error.statusCode = 400;
+      throw error;
     }
     const body = {
       zone,

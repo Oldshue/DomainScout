@@ -65,3 +65,16 @@ test('the whole day is read across pages, the newest day by default, and the ans
   const earlier = await keywords.query({ zone: 'ai', day: '2026-11-28' });
   assert.equal(earlier.sites, 1);
 });
+
+test('a named day further back than the pages reach is refused, never answered as zero sites', async () => {
+  const row = (domain, day) => ({ domain, day, title: 'A page', description: null });
+  let n = 0;
+  const keywords = createLiveSitesKeywords({
+    feed: { query: async () => ({ items: [row(`site${n}.com`, '2026-11-29')], nextCursor: `c${++n}` }) },
+  });
+  await assert.rejects(keywords.query({ zone: 'com', day: '2026-11-25' }), error => {
+    assert.equal(error.statusCode, 400);
+    assert.match(error.message, /oldest day read was 2026-11-29/);
+    return true;
+  });
+});
