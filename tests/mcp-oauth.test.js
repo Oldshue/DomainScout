@@ -34,6 +34,12 @@ async function start() {
     sessionAuthed: () => state.authed,
     agentTokenOk: req => req.headers['x-domainscout-token'] === 'agent-token-agent-token',
   });
+  app.get('/api/big', (req, res) => res.json({
+    items: Array.from({ length: 100 }, (_, i) => ({ domain: `site${i}.ai`, text: 'x'.repeat(500), empty: null })),
+    health: { report: 'y'.repeat(900) },
+    total: 100,
+    full: req.query.full || null,
+  }));
   app.get('/api/domains', (req, res) => res.json({
     total: 1,
     saved: req.query.saved,
@@ -144,6 +150,20 @@ test('an app connects by sign-in, reads through tools, and renews its token', as
     assert.equal(JSON.parse(onPath.result.content[0].text).saved, '2');
     const asText = await rpc(tokens.access_token, { id: 42, method: 'tools/call', params: { name: 'api_get', arguments: { path: '/api/domains', query: '?saved=3' } } });
     assert.equal(JSON.parse(asText.result.content[0].text).saved, '3');
+    // A long answer comes compact: the count first, whole rows that fit, a note for the rest; full=1 leaves it alone.
+    const long = JSON.parse((await rpc(tokens.access_token, { id: 44, method: 'tools/call', params: { name: 'api_get', arguments: { path: '/api/big' } } })).result.content[0].text);
+    assert.equal(Object.keys(long)[0], 'total');
+    assert.equal(long.total, 100);
+    assert.equal(long.itemsCount, 100);
+    assert.ok(long.items.length > 5 && long.items.length < 100);
+    assert.match(long.itemsNote, /of the 100 rows/);
+    assert.equal(long.items[0].empty, undefined);
+    assert.ok(long.items[0].text.length <= 140);
+    assert.deepEqual(long.leftOut, ['health']);
+    assert.ok(JSON.stringify(long).length < 7000);
+    const whole = (await rpc(tokens.access_token, { id: 45, method: 'tools/call', params: { name: 'api_get', arguments: { path: '/api/big?full=1' } } })).result.content[0].text;
+    assert.equal(JSON.parse(whole).items.length, 100);
+    assert.equal(JSON.parse(whole).items[0].text.length, 500);
     // fields trims the answer and is not passed on to the route.
     const trimmed = JSON.parse((await rpc(tokens.access_token, { id: 43, method: 'tools/call', params: { name: 'api_get', arguments: { path: '/api/domains?saved=4&fields=domain,tlds_taken' } } })).result.content[0].text);
     assert.deepEqual(trimmed, { total: 1, saved: '4', gotFields: null, coverage: { complete: false }, domains: [{ domain: 'example.ai' }], leftOut: ['health'] });
