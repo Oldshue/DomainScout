@@ -547,4 +547,14 @@ const ASKS = {
 };
 for (const endpoint of ENDPOINTS) if (ASKS[endpoint.path]) endpoint.ask = ASKS[endpoint.path];
 
+// A list route whose rows people usually want counted, and the route that
+// already holds the count. An agent given part of a long list is pointed
+// there in the answer itself, at the moment it would otherwise start reading
+// hundreds of rows to tally them by hand. `carry` names the parameters the
+// two routes share.
+const COUNTED_BY = {
+  "/api/public/live-sites": { path: "/api/live-keywords", carry: ["zone"], needs: "zone", what: "which words these sites use in their names and on their pages, counted across the whole day" },
+};
+for (const endpoint of ENDPOINTS) if (COUNTED_BY[endpoint.path]) endpoint.countedBy = COUNTED_BY[endpoint.path];
+
 module.exports = { ENDPOINTS, describeApi, llmsText };

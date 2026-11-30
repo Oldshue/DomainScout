@@ -35,6 +35,7 @@ async function start() {
     agentTokenOk: req => req.headers['x-domainscout-token'] === 'agent-token-agent-token',
   });
   app.get('/api/fits', (req, res) => res.json({ names: Array.from({ length: 30 }, (_, i) => ({ word: 'w' + i, sites: i })), pages: Array.from({ length: 30 }, (_, i) => ({ word: 'p' + i, sites: i })), total: 60 }));
+  app.get('/api/public/live-sites', (req, res) => res.json({ items: Array.from({ length: Number(req.query.limit) || 200 }, (_, i) => ({ domain: `site${i}.${req.query.zone || 'com'}`, title: 'A page about things '.repeat(4) })), total: 200 }));
   app.get('/api/big', (req, res) => res.json({
     items: Array.from({ length: 100 }, (_, i) => ({ domain: `site${i}.ai`, text: 'x'.repeat(500), empty: null })),
     health: { report: 'y'.repeat(900) },
@@ -166,6 +167,16 @@ test('an app connects by sign-in, reads through tools, and renews its token', as
     assert.match(long.leftOutNote, /Left out to fit: health/);
     assert.equal(long.progress.length, 14);
     assert.equal(long.progressNote, undefined);
+    // A long list that is already counted elsewhere says so first, naming the call; a list that fits does not.
+    const sites = JSON.parse((await rpc(tokens.access_token, { id: 48, method: 'tools/call', params: { name: 'api_get', arguments: { path: '/api/public/live-sites', query: { zone: 'io' } } } })).result.content[0].text);
+    assert.equal(Object.keys(sites)[0], 'countedElsewhere');
+    assert.match(sites.countedElsewhere, /call api_get with path \/api\/live-keywords\?zone=io\./);
+    assert.match(sites.itemsNote, /NOT the whole list/);
+    const noZone = JSON.parse((await rpc(tokens.access_token, { id: 49, method: 'tools/call', params: { name: 'api_get', arguments: { path: '/api/public/live-sites' } } })).result.content[0].text);
+    assert.match(noZone.countedElsewhere, /\/api\/live-keywords \(give it zone\)/);
+    const fewSites = JSON.parse((await rpc(tokens.access_token, { id: 50, method: 'tools/call', params: { name: 'api_get', arguments: { path: '/api/public/live-sites', query: { zone: 'io', limit: 3 } } } })).result.content[0].text);
+    assert.equal(fewSites.countedElsewhere, undefined);
+    assert.equal(long.countedElsewhere, undefined);
     // An answer that already fits comes back exactly as the route gave it.
     const small = (await rpc(tokens.access_token, { id: 47, method: 'tools/call', params: { name: 'api_get', arguments: { path: '/api/fits' } } })).result.content[0].text;
     assert.equal(small, JSON.stringify({ names: Array.from({ length: 30 }, (_, i) => ({ word: 'w' + i, sites: i })), pages: Array.from({ length: 30 }, (_, i) => ({ word: 'p' + i, sites: i })), total: 60 }));
