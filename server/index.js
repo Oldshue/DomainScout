@@ -9221,11 +9221,21 @@ function getRegClustersZoneDb() {
   return _regClustersZoneDb;
 }
 async function runRegClustersSequence(reason) {
-  const clusterDb = getSaleWatchReconDb();
-  ensureClusterSchema(clusterDb);
-  const pass = await runDailyClusterPass(clusterDb, getRegClustersZoneDb(), {});
+  // In a child process: both steps walk sale_watch.db and zone_index.db with
+  // synchronous statements (the stall watch saw the join hold the site for
+  // 11 s). The migration gate still applies before the child opens the file.
+  saleWatchMigration.assertMigrationReady();
+  const done = await require('./db-jobs').runDbJob('registration-clusters', {
+    args: {
+      saleWatchDbPath: path.join(DATA_BASE_PATH, 'sale_watch.db'),
+      zoneDbPath: path.join(DATA_BASE_PATH, 'zone_index.db'),
+      universeDir: SALE_WATCH_RECON_UNIVERSE_DIR,
+    },
+    timeoutMs: 2 * 60 * 60_000,
+  });
+  if (!done.ok) throw new Error(done.error);
+  const { pass, join } = done.result;
   console.log(`[RegClusters] ${reason} pass: ${pass.ran ? `day ${pass.day} (${pass.kits} kits, ${pass.families} families, ${pass.sweeps} sweeps, ${pass.newMembers} new members)` : `skipped (${pass.reason})`}`);
-  const join = await runForwardJoinPass(clusterDb, { universeDir: SALE_WATCH_RECON_UNIVERSE_DIR });
   console.log(`[RegClusters] ${reason} join: ${join.ran ? `${join.checked} checked, ${join.listed} newly listed, ${join.sold} newly sold` : `skipped (${join.reason || 'unknown'})`}`);
 }
 cron.schedule('45 5 * * *', () => {

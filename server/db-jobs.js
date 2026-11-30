@@ -18,27 +18,52 @@
 
 const child_process = require('node:child_process');
 
+// A job gets `domainsDb()` (opens domains.db the way the server does, on first
+// call) and its arguments, and may be async. A job on another database opens
+// that database itself and closes it before it returns.
 const JOBS = {
   // New scraped rows into the substring-search index.
-  'fts-sync': db => ({ indexed: db.syncDomainFts() }),
+  'fts-sync': domainsDb => ({ indexed: domainsDb().syncDomainFts() }),
   // Rows whose name is not a domain, out of the discovered stream.
-  'discovered-hygiene': db => require('./discovered-row-hygiene').purgeMalformedDiscoveredRows(db),
+  'discovered-hygiene': domainsDb => require('./discovered-row-hygiene').purgeMalformedDiscoveredRows(domainsDb()),
   // The next expired names due an availability check, for the status report.
-  'availability-candidates': (_db, args) => require('./expired-availability').selectAvailabilityCandidates({ limit: Math.max(1, Math.min(5000, Number(args.limit) || 1000)) }),
+  'availability-candidates': (_domainsDb, args) => require('./expired-availability').selectAvailabilityCandidates({ limit: Math.max(1, Math.min(5000, Number(args.limit) || 1000)) }),
   // How many expired names are waiting for an availability check, by extension.
-  'availability-backlog': (_db, args) => require('./expired-availability').estimateAvailabilityBacklog(Array.isArray(args.tlds) ? { tlds: args.tlds } : {}),
+  'availability-backlog': (_domainsDb, args) => require('./expired-availability').estimateAvailabilityBacklog(Array.isArray(args.tlds) ? { tlds: args.tlds } : {}),
+  // Registration clusters: the day's cluster pass, then the join of cluster
+  // members against listings and sales. Both walk sale_watch.db and
+  // zone_index.db with synchronous statements.
+  'registration-clusters': async (_domainsDb, args) => {
+    const Database = require('better-sqlite3');
+    const { ensureClusterSchema, runDailyClusterPass, runForwardJoinPass } = require('./registration-clusters');
+    const clusterDb = new Database(args.saleWatchDbPath);
+    const zoneDb = new Database(args.zoneDbPath);
+    try {
+      clusterDb.pragma('busy_timeout = 30000');
+      zoneDb.pragma('busy_timeout = 30000');
+      require('./sale-watch-reconstruction').configureSaleWatchDb(clusterDb);
+      ensureClusterSchema(clusterDb);
+      const pass = await runDailyClusterPass(clusterDb, zoneDb, {});
+      const join = await runForwardJoinPass(clusterDb, { universeDir: args.universeDir });
+      return { pass, join };
+    } finally {
+      try { clusterDb.close(); } catch { /* advisory */ }
+      try { zoneDb.close(); } catch { /* advisory */ }
+    }
+  },
 };
 const DEFAULT_TIMEOUT_MS = 30 * 60_000;
 
-function runChild(name, rawArgs) {
+async function runChild(name, rawArgs) {
   let result;
   try {
     const job = JOBS[name];
     if (!job) throw new Error(`unknown job ${name}`);
     const args = rawArgs ? JSON.parse(rawArgs) : {};
-    const db = require('./db');
-    result = { ok: true, result: job(db, args) };
-    try { db.close(); } catch { /* advisory */ }
+    let db = null;
+    const domainsDb = () => (db ||= require('./db'));
+    result = { ok: true, result: await job(domainsDb, args) };
+    try { db && db.close(); } catch { /* advisory */ }
   } catch (error) {
     result = { ok: false, error: String((error && error.message) || error) };
   }
