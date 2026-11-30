@@ -23,8 +23,8 @@ test('health counts only the pending rows, through their own index; jobs come ba
   const { store } = seeded();
   assert.deepEqual({ ...store.counts() }, { pending: 30, driver: store.driver });
   const plan = sql => store.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map(row => row.detail).join(' | ');
-  const pendingPlan = plan("SELECT domain, job FROM emitted INDEXED BY emitted_pending_at WHERE state = 'pending' ORDER BY at LIMIT 20000");
-  assert.match(pendingPlan, /emitted_pending_at/);
+  const pendingPlan = plan("SELECT domain, job FROM emitted INDEXED BY emitted_pending_job WHERE state = 'pending' ORDER BY at LIMIT 20000");
+  assert.match(pendingPlan, /COVERING INDEX emitted_pending_job/, 'answered from the index alone, never the table');
   assert.doesNotMatch(pendingPlan, /TEMP B-TREE/, 'already in order: no sort over the backlog');
   const jobs = store.pending(20000);
   assert.equal(jobs.length, 30);
