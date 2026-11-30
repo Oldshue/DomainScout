@@ -54,10 +54,19 @@ test('one job never runs twice at once; a job that dies or hangs resolves as a f
   assert.equal(hung.calls[0].child.killed, true);
 
   assert.equal((await runDbJob('no-such-job')).ok, false);
-  assert.deepEqual(Object.keys(JOBS).sort(), ['availability-backlog', 'availability-candidates', 'discovered-hygiene', 'fts-sync', 'registration-clusters']);
+  assert.deepEqual(Object.keys(JOBS).sort(), ['availability-backlog', 'availability-candidates', 'availability-preview', 'discovered-hygiene', 'fts-sync', 'registration-clusters']);
 
   // Different arguments are different work and do not share a run.
   const two = fakeFork(child => setImmediate(() => { child.emit('message', { ok: true, result: {} }); child.emit('exit', 0, null); }));
   await Promise.all([runDbJob('availability-backlog', { fork: two.fork, args: { tlds: ['.ai'] } }), runDbJob('availability-backlog', { fork: two.fork })]);
   assert.deepEqual(two.calls.map(call => call.args), [{ tlds: ['.ai'] }, {}]);
+});
+
+test('the refresh route previews due names in a database job, never on the request thread', () => {
+  const source = require('node:fs').readFileSync(require('node:path').join(__dirname, '../server/index.js'), 'utf8');
+  const start = source.indexOf('async function refreshExpiredAvailability(req, res)');
+  assert.ok(start > 0);
+  const body = source.slice(start, source.indexOf('\n}\n', start));
+  assert.match(body, /runDbJob\('availability-preview', \{ args: options/);
+  assert.doesNotMatch(body, /[^.]selectAvailabilityCandidates\(/);
 });

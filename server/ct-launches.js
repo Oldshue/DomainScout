@@ -112,7 +112,9 @@ function resolveCtConfig(env = process.env) {
     // What was read is applied this many entries at a time, each slice one
     // transaction, with the thread released between slices so health and the
     // other logs are never waiting behind a whole read.
-    applySlice: Math.trunc(num(env, 'DOMAINSCOUT_CT_APPLY_SLICE', 64, 1, 4096)),
+    // 16: in production a 64-entry slice over cold first-seen pages still held the
+    // thread 5 to 7 seconds.
+    applySlice: Math.trunc(num(env, 'DOMAINSCOUT_CT_APPLY_SLICE', 16, 1, 4096)),
     pollMs: num(env, 'DOMAINSCOUT_CT_POLL_MS', 10000, 10, 600000),
     maxEntriesPerSec: num(env, 'DOMAINSCOUT_CT_MAX_ENTRIES_PER_SEC', 1500, 1, 100000),
     maxLag: Math.trunc(num(env, 'DOMAINSCOUT_CT_MAX_LAG', 1000000, 256, 1e12)),
@@ -357,7 +359,8 @@ function openLaunchStore(file) {
       return out;
     },
     /** Walks `recent` once, a page at a time with the loop free in between, and switches the filter on. */
-    buildRecentFilter: async ({ pageRows = 20000, pause = () => new Promise(resolve => setImmediate(resolve)) } = {}) => {
+    // 2,000 rows a page: in production a 20,000-row page read from a cold disk held the thread 6 to 11 seconds.
+    buildRecentFilter: async ({ pageRows = 2000, pause = () => new Promise(resolve => setImmediate(resolve)) } = {}) => {
       if (filter.ready || filter.building) return filter.building || true;
       filter.building = (async () => {
         let after = '';

@@ -28,6 +28,8 @@ const JOBS = {
   'discovered-hygiene': domainsDb => require('./discovered-row-hygiene').purgeMalformedDiscoveredRows(domainsDb()),
   // The next expired names due an availability check, for the status report.
   'availability-candidates': (_domainsDb, args) => require('./expired-availability').selectAvailabilityCandidates({ limit: Math.max(1, Math.min(5000, Number(args.limit) || 1000)) }),
+  // The names a refresh would check now, for the same scope and limit the refresh itself uses.
+  'availability-preview': (_domainsDb, args) => require('./expired-availability').selectAvailabilityCandidates({ ...(args.tlds != null ? { tlds: args.tlds } : {}), ...(args.limit ? { limit: args.limit } : {}) }),
   // How many expired names are waiting for an availability check, by extension.
   'availability-backlog': (_domainsDb, args) => require('./expired-availability').estimateAvailabilityBacklog(Array.isArray(args.tlds) ? { tlds: args.tlds } : {}),
   // Registration clusters: the day's cluster pass, then the join of cluster
