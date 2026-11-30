@@ -1212,12 +1212,20 @@ const GODADDY_BACKGROUND_REFRESH_MAX_AGE_MS = Math.min(
 const { heavyJobGate, runWithHeavyJobGate, runWithMaintenanceJobGate, containerMemoryLimitBytes, childHeapCeilingMb, failureBackoffMs } = require('./heavy-job-gate');
 const { startFileCacheBudget, cleanupAfterResponse } = require('./file-cache-budget');
 const { startPhasedHeavyChild } = require('./phased-heavy-child');
+const CT_LAUNCH_STORE_FILES = new Set(['launches.db', 'launches.db-wal'].map(name => path.join(DATA_BASE_PATH, 'universe', 'ct', name)));
 const fileCacheBudget = process.env.RAILWAY_VOLUME_MOUNT_PATH ? startFileCacheBudget({
   dataDir: DATA_BASE_PATH,
   // DONTNEED drops only clean pages, but do not make the current owner refetch
   // its own working set. Unrelated databases are safe to release during a long
   // network/SQLite job, keeping one 55-minute wave from pinning every prior job.
   protectedFile: file => {
+    // The launch detector never stops working on its store: every certificate
+    // it reads is a handful of lookups and one insert there. Released with the
+    // rest every two minutes, each lookup went back to disk and the detector
+    // read about 160 entries a second against the thousands the logs add, so
+    // the live feed fell hours behind after every restart. Its working set
+    // stays cached; the kernel still reclaims it under real memory pressure.
+    if (CT_LAUNCH_STORE_FILES.has(file)) return true;
     const names = [heavyJobGate.current()?.name, heavyJobGate.maintenanceCurrent()?.name].filter(Boolean);
     if (names.some(name => name.startsWith('sale-watch'))) {
       if (file === path.join(DATA_BASE_PATH, 'sale_watch.db') || file === path.join(DATA_BASE_PATH, 'sale_watch.db-wal') || file === path.join(DATA_BASE_PATH, 'sale-watch-discovery.json')) return true;
