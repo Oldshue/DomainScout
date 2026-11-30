@@ -44,27 +44,3 @@ test('longer term: whole word in the label or its segments, then site title, the
   assert.equal(serve(s, '').matchCounts, undefined, 'no counts without a search');
   assert.equal(s.rows[0].matchedOn, undefined, 'snapshot rows are never mutated');
 });
-
-test('screen: each search row shows its matched tag and the count line splits name versus site', () => {
-  const source = fs.readFileSync(path.join(__dirname, '../public/js/app.js'), 'utf8');
-  const els = {}; const el = id => els[id] || (els[id] = { id, textContent: '', innerHTML: '', style: {}, dataset: {}, focus() {} });
-  const kv = { saleWatchIncludeCandidates: '1' };
-  const ctx = { URLSearchParams, AbortController, console,
-    document: { body: {}, addEventListener() {}, getElementById: el, querySelector: () => ({ style: {}, contains: () => false }), querySelectorAll: () => [] },
-    localStorage: { getItem: k => (k in kv ? kv[k] : (k === 'saleWatchScope' ? 'leads' : null)), setItem: (k, v) => { kv[k] = String(v); } },
-    window: { location: { protocol: 'http:', search: '', pathname: '/' }, history: { pushState() {}, replaceState() {} } },
-    setTimeout() { return 0; }, clearTimeout() {}, setInterval() { return 0; }, clearInterval() {}, requestAnimationFrame() { return 0; },
-    fetch: async () => ({ ok: true, status: 200, json: async () => ({ days: [] }) }) };
-  vm.runInNewContext(`${source}\n;globalThis.__app = app; globalThis.__state = state;`, ctx);
-  const app = ctx.__app;
-  const s = snapshot([row('oakdesk.com', ['oak', 'desk'], { textSample: 'built with ai tools' }), row('getai.com', ['get', 'ai'], {}, 5)]);
-  app._saleWatchQuery = 'ai';
-  app._saleWatchDaily = serve(s, 'ai');
-  app.renderSaleWatchDaily();
-  const html = el('sale-watch-daily').innerHTML;
-  assert.match(html, /matched: name/);
-  assert.match(html, /matched: site text/);
-  assert.ok(html.indexOf('getai.com') < html.indexOf('oakdesk.com'), 'name match first on screen');
-  assert.match(html, /id="sale-watch-match-count">1 matched in the name · 1 in site wording \(0 title, 0 description\/headings, 1 site text\)</);
-  assert.match(html, /matched: site text: "built with <mark>ai<\/mark> tools"/, 'excerpt with the term highlighted');
-});

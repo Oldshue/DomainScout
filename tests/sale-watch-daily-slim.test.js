@@ -184,45 +184,6 @@ test('GET /api/sale-watch/daily/evidence: one read per domain (LRU), 400 bad nam
   assert.equal(calls, before + 1, 'the LRU is bounded: the oldest entry was evicted');
 });
 
-test('screen: evidence is fetched when a row is opened, never for the page; loading line, retry line on failure, kept for the session', async () => {
-  const source = fs.readFileSync(path.join(__dirname, '../public/js/app.js'), 'utf8');
-  const els = {}; const el = id => els[id] || (els[id] = { id, textContent: '', innerHTML: '', style: {}, dataset: {}, focus() {} });
-  const kv = { saleWatchIncludeCandidates: '1' };
-  const urls = []; let mode = 'fail';
-  const ctx = { URLSearchParams, AbortController, console,
-    document: { body: {}, addEventListener() {}, getElementById: el, querySelector: () => ({ style: {}, contains: () => false }), querySelectorAll: () => [] },
-    localStorage: { getItem: k => (k in kv ? kv[k] : (k === 'saleWatchScope' ? 'leads' : null)), setItem: (k, v) => { kv[k] = String(v); } },
-    window: { location: { protocol: 'http:', search: '', pathname: '/' }, history: { pushState() {}, replaceState() {} } },
-    setTimeout() { return 0; }, clearTimeout() {}, setInterval() { return 0; }, clearInterval() {}, requestAnimationFrame() { return 0; },
-    fetch: async url => { urls.push(String(url)); if (mode === 'fail') return { ok: false, status: 503, json: async () => ({ error: 'busy' }) };
-      return { ok: true, status: 200, json: async () => ({ evidence: { rationale: 'Left Dan.com and changed registrar', assessment: { signals: ['sig-one'], counterEvidence: ['ce-one'] }, sellerNameservers: ['ns1.dan.com'], buyerNameservers: ['ns1.host.example'], discovery: { rdap: { registrar: 'RegX', statuses: [] } } } }) }; } };
-  vm.runInNewContext(`${source}\n;globalThis.__app = app; globalThis.__state = state;`, ctx);
-  const app = ctx.__app;
-  const row = { domain: 'regd0n0.com', reportDate: '2026-11-12', classification: 'likely-sale', evidenceRank: 0, derived: { tape: 'aftermarket', sold: true, soldReason: 'registrar transfer', words: [], wordPairs: [] } };
-  app._saleWatchDaily = { window: null, days: [{ day: '2026-11-12', counts: { aftermarket: 1, builder: 0, noise: 0 }, rows: [row] }], pagination: { nextCursor: null } };
-  app.renderSaleWatchDaily();
-  assert.equal(urls.filter(u => u.includes('/daily/evidence')).length, 0, 'no evidence prefetch for the page');
-  assert.match(el('sale-watch-daily').innerHTML, /ontoggle="app.openSaleWatchEvidence\(this\)"/);
-  const slot = { innerHTML: '' };
-  const details = { open: true, dataset: { domain: 'regd0n0.com' }, querySelector: () => slot };
-  const p = app.openSaleWatchEvidence(details);
-  assert.match(slot.innerHTML, /loading evidence…/);
-  await p;
-  assert.match(slot.innerHTML, /sale-watch-evidence-error/);
-  assert.match(slot.innerHTML, /Retry/);
-  assert.doesNotMatch(el('sale-watch-daily').innerHTML, /could not load/i, 'never an error for the feed');
-  mode = 'ok';
-  await app.openSaleWatchEvidence(details);
-  for (const t of ['Left Dan.com and changed registrar', 'sig-one', 'ce-one', 'ns1.dan.com', 'RegX']) assert.ok(slot.innerHTML.includes(t), t);
-  const n = urls.length;
-  slot.innerHTML = '';
-  await app.openSaleWatchEvidence(details);
-  assert.equal(urls.length, n, 'opened evidence is kept for the session');
-  assert.ok(slot.innerHTML.includes('RegX'));
-  app.renderSaleWatchDaily();
-  assert.ok(el('sale-watch-daily').innerHTML.includes('RegX'), 'a re-render keeps opened evidence');
-});
-
 test('a snapshot file written before slim rows is slimmed on load', () => {
   const snap = require('../server/sale-watch-daily-snapshot');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sw-fat-'));

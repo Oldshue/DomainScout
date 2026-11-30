@@ -90,28 +90,3 @@ test('enricher: a busy reader leaves rows without a count, never an estimate', a
   const out = await enricher.enrich(page());
   for (const r of out.days.flatMap(d => d.rows)) assert.equal(r.derived.otherExtensions, null);
 });
-
-test('row: "taken in N extensions" only for a verified count', () => {
-  const source = fs.readFileSync(path.join(__dirname, '../public/js/app.js'), 'utf8');
-  const elements = {};
-  const el = id => elements[id] || (elements[id] = { id, textContent: '', innerHTML: '', value: '', hidden: false, style: {}, dataset: {}, focus() {} });
-  const context = {
-    URLSearchParams, AbortController, console,
-    document: { body: {}, addEventListener() {}, getElementById: el, querySelector: () => ({ style: {}, contains: () => false }), querySelectorAll: () => [] },
-    localStorage: { getItem: k => (k === 'saleWatchIncludeCandidates' ? '1' : k === 'saleWatchScope' ? 'leads' : null), setItem() {} },
-    window: { location: { protocol: 'http:', search: '', pathname: '/' }, history: { pushState() {}, replaceState() {} } },
-    setTimeout() { return 0; }, clearTimeout() {}, setInterval() { return 0; }, clearInterval() {}, requestAnimationFrame() { return 0; },
-    fetch: async () => ({ ok: true, status: 200, json: async () => ({ days: [] }) }),
-  };
-  vm.runInNewContext(`${source}\n;globalThis.__app = app;`, context);
-  const app = context.__app;
-  app._saleWatchDaily = { days: [{ day: '2026-11-12', rows: [
-    { domain: 'brightpath.com', derived: { tape: 'aftermarket', otherExtensions: 12, otherExtensionsVerified: true } },
-    { domain: 'rivo.com', derived: { tape: 'aftermarket', otherExtensions: null } },
-  ] }], pagination: { nextCursor: null } };
-  app.renderSaleWatchDaily();
-  const html = el('sale-watch-daily').innerHTML;
-  const rowOf = d => html.slice(html.indexOf(`data-domain="${d}"`), html.indexOf('</summary>', html.indexOf(`data-domain="${d}"`)));
-  assert.match(rowOf('brightpath.com'), /<span data-fact="extensions">taken in 12 extensions<\/span>/);
-  assert.doesNotMatch(rowOf('rivo.com'), /data-fact="extensions"|taken in|at least|≥|~/i);
-});
