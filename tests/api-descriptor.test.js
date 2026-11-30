@@ -89,3 +89,10 @@ test('/api/domains follows and names its sort fields and own-extension filter', 
   assert.ok(snapshotFields.includes('tlds_taken') && otherFields.includes('tlds_taken'));
   assert.match(first.summary, /stream=godaddy-auction&tld=\.com&takenIn=\.ai&sortField=tlds_taken&sortDir=DESC&limit=10/);
 });
+
+test('every route says what it answers in plain words, briefly', () => {
+  for (const endpoint of ENDPOINTS) {
+    assert.ok(typeof endpoint.ask === 'string' && endpoint.ask.length >= 20 && endpoint.ask.length <= 240, endpoint.path + ' needs a plain line');
+  }
+  assert.match(ENDPOINTS.find(e => e.path === '/api/universe/search').ask, /New domain registrations on one day/);
+});

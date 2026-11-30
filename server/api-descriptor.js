@@ -504,4 +504,47 @@ function llmsText(baseUrl) {
   return lines.join('\n');
 }
 
+// What each route answers, in the words someone would ask it in. The route
+// list an agent reads first is built from these: a line of internal terms
+// ("universe-lane day snapshot") told an agent nothing, and it concluded the
+// data did not exist.
+const ASKS = {
+  "/api/auction-top": "Top names at auction by extensions taken. Example: venue=namecheap&tld=ai&when=tomorrow",
+  "/api/domains": "Everything listed at auction, in closeouts or expiring (GoDaddy, Namecheap, Dynadot), searched, filtered and sorted. Not for new registrations (use /api/universe/search) or sites that went live (use /api/public/live-sites).",
+  "/api/live-keywords": "What the sites that went live on one day in one extension are about, keywords already counted. Example: zone=ai",
+  "/api/stats": "How many names each inventory stream holds right now.",
+  "/api/name-research": "Names containing a word, ranked by how many extensions each is registered in. Example: term=inference",
+  "/api/tlds-check": "Which extensions one name is registered in. Example: baseName=openinference",
+  "/api/tlds-lookup-full": "Which of every extension that exists one name is registered in (slower; may answer queued).",
+  "/api/lander-check": "Whether one domain shows a for-sale page right now. Example: domain=example.com",
+  "/api/universe/days": "Which days of new domain registrations are held.",
+  "/api/universe/search": "New domain registrations on one day: search the names registered that day. Example: day=2026-11-29&q=inference",
+  "/api/universe/sample": "A random sample of the names registered on one day.",
+  "/api/universe/ns-movement": "Names whose nameservers changed on one day, a sign a name was sold or put to use.",
+  "/api/universe/ns-movement/summary": "Totals of nameserver changes for one day.",
+  "/api/universe/ns-movement/import": "Operator write. Not for reading.",
+  "/api/universe/observed/run": "Operator trigger. Not for reading.",
+  "/api/universe/observed/status": "Operator status of one observed extension.",
+  "/api/universe/themes": "Themes many independent people are registering or building names around, rising against the span before.",
+  "/api/domainlab/daily": "Words counted in each day's new registrations.",
+  "/api/domainlab/trending": "Words trending in newly registered names right now.",
+  "/api/domainlab/term/:term": "Registration history of one exact word across extensions.",
+  "/api/zone-intelligence": "Names that appeared or disappeared between two days of zone files.",
+  "/api/sale-watch/freshness": "Whether the sold-names data is current.",
+  "/api/sale-watch": "Names that look sold to an end user recently.",
+  "/api/sale-watch/candidates": "This week's candidates for names that were sold, with the evidence for each.",
+  "/api/site-evidence": "What is on the websites of given domains: a built site, a parked page, a for-sale page.",
+  "/api/sales-comps": "Past end-user sales comparable to a kind of name.",
+  "/api/trends": "Extension and keyword trends in registrations.",
+  "/api/keyword-trends": "Keyword trends in registrations.",
+  "/api/config-status": "Health of DomainScout's data sources.",
+  "/api/agentforge/streams": "Each inventory stream with its counts, price range and dates.",
+  "/api/market-sibling-scan": "Progress of the check for which auction names are also registered in another extension.",
+  "/api/health": "Whether DomainScout is up.",
+  "/api/zone-tlds-batch": "Which extensions up to 500 names are registered in, in one request.",
+  "/api/dns-taken-batch": "Live check of whether given domains are registered.",
+  "/api/public/live-sites": "Sites that went live recently (newly launched websites), newest first; search by any text or by name only. Example: q=compute&in=name&window=2d"
+};
+for (const endpoint of ENDPOINTS) if (ASKS[endpoint.path]) endpoint.ask = ASKS[endpoint.path];
+
 module.exports = { ENDPOINTS, describeApi, llmsText };
