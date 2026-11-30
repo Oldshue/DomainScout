@@ -384,7 +384,8 @@ test('a log that cannot be caught up is skipped to the head; one that can is rep
     async read(start) { reads.push(start); return Array.from({ length: gain }, (_, i) => ({ index: start + i, domains: [] })); },
   });
   const d = ct.createCtLaunchDetector({ dataDir, universeDir, env: {}, clock: () => now, log: quiet, clientFactory, storeCounts: false,
-    config: { paceWindowMs: 60_000, maxCatchUpMs: 30 * 60_000, batch: 256 } });
+    // One read per step: this test is about the skip decision, and its numbers count single batches.
+    config: { paceWindowMs: 60_000, maxCatchUpMs: 30 * 60_000, batch: 256, readAhead: 1 } });
 
   // 400,000 behind, gaining 256 a minute while the log adds 1,000: never.
   const slow = d.newTail({ id: 'slow', name: 'Slow', api: 'rfc6962', url: 'https://slow/' });
