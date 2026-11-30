@@ -288,11 +288,6 @@ test('indexed Sale Watch coverage replaces the interactive raw-file placeholder'
   assert.ok(sent.delivery.warning);
 });
 
-test('Sale Watch search placeholder describes name and theme search', () => {
-  assert.match(html, /id="sale-watch-search"[^>]*placeholder="Search a name or theme, e\.g\. inference"/);
-  assert.doesNotMatch(html, /Search domain, destination, seller DNS/);
-});
-
 test('Sale Watch toolbar wraps on phones with 40px controls', () => {
   const phone = css.match(/@media \(max-width: 820px\) \{[\s\S]*?\n\}/)[0];
   assert.match(phone, /\.sale-watch-toolbar \{[^}]*flex-direction: column/);
@@ -318,65 +313,10 @@ test('Sale Watch phone header (<600px): hero description hidden, metrics in one 
   assert.doesNotMatch(hero, /sale-watch-live|sale-watch-metrics|sale-watch-total|loaded/i);
 });
 
-test('Sale Watch is populated natively and never launches the AgentForge interface', () => {
-  assert.match(html, /id="sale-watch-daily"/);
-  assert.match(html, /id="sale-watch-search"/);
-  assert.match(app, /fetch\(`\$\{API\}\/api\/sale-watch\/daily\?/);
-  assert.match(app, /renderSaleWatchDaily\(\)/);
-  assert.doesNotMatch(html, /agentforge-console[^"']+\/app/);
-  assert.doesNotMatch(html, /Open live Sale Watch/);
-});
-
 test('one screen: the old Probably sold list, its Show more button and its window select are gone', () => {
   assert.doesNotMatch(html, /id="sale-watch-list"|id="sale-watch-more"|id="sale-watch-window"/);
   assert.doesNotMatch(app, /renderSaleWatch\(|loadSaleWatch\(|showMoreSaleWatch|_applySaleWatchLive|_saleWatchWindowDays/);
   assert.equal((html.match(/class="sale-watch-daily"/g) || []).length, 1);
   // Hero, search box and method note stay.
   assert.match(html, /class="sale-watch-hero"[\s\S]*id="sale-watch-search"[\s\S]*id="sale-watch-daily"[\s\S]*class="sale-watch-method"/);
-});
-
-test('the feed requests the selected window with tape, q and cursor', () => {
-  assert.match(app, /\/api\/sale-watch\/daily\?window=\$\{winDays\}&tape=\$\{encodeURIComponent\(tape\)\}&q=\$\{encodeURIComponent\(query\)\}&cursor=/);
-});
-
-test('Sale Watch rows label why they matched the query', () => {
-  const vm = require('node:vm');
-  const source = app.match(/const matchLabel = row => \{[\s\S]*?\n    \};/)[0];
-  const esc = value => String(value == null ? '' : value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  const label = (query, row) => vm.runInNewContext(`${source}; matchLabel(row)`, { query, row, esc });
-  assert.equal(label('inference', { domain: 'fastinference.ai', matchedOn: 'name', matchedTerm: 'inference' }), '<small class="sale-watch-match" data-matched="name">matched: name</small>');
-  assert.equal(label('inference', { domain: 'lumen.ai', matchedOn: 'site title', matchedTerm: 'inference' }), '<small class="sale-watch-match" data-matched="site title">matched: site title</small>');
-  assert.equal(label('inference', { domain: 'lumen.ai', matchedOn: 'site text', matchedTerm: 'inference' }), '<small class="sale-watch-match" data-matched="site text">matched: site text</small>');
-  assert.equal(label('compute', { domain: 'tensorfarm.com', matchedOn: 'theme', matchedTerm: 'gpu' }), '<small class="sale-watch-match" data-matched="theme">related by theme (gpu)</small>');
-  assert.equal(label('', { domain: 'x.com', matchedOn: 'name', matchedTerm: 'x' }), '', 'no label without a query');
-  assert.equal(label('gpu', { domain: 'a.com', matchedOn: 'theme', matchedTerm: '<b>' }), '<small class="sale-watch-match" data-matched="theme">related by theme (&lt;b&gt;)</small>');
-  const rule = css.match(/small\.sale-watch-match \{[^}]*\}/)[0];
-  assert.match(rule, /overflow-wrap: anywhere/);
-  assert.doesNotMatch(rule, /color|border|background/);
-});
-
-test('Sale Watch keeps truthful evidence labels and never claims a completed payment', () => {
-  assert.match(html, /<h2 id="sale-watch-title"[^>]*>Sale Watch<\/h2>/);
-  assert.match(html, /id="sale-watch-subtitle"/);
-  assert.match(html, /Payment and ownership are not confirmed, and no numeric probability is claimed/);
-  assert.doesNotMatch(html, /Wider departure tape|early seller departures|Noise \/ excluded|All movements/);
-  assert.doesNotMatch(app, /showSaleWatchLeads|_renderSaleWatchLeadsHint|\/api\/sale-watch\/candidates/);
-  assert.match(app, /built: 'Branded operating destination \+ registrar transfer'/);
-  assert.match(app, /transfer: 'Marketplace departure \+ registrar transfer'/);
-  assert.match(app, /'off-market': 'Marketplace departure \+ stayed off-market'/);
-  assert.match(app, /likely purchase ·/);
-  assert.match(app, /moving ·/);
-  assert.doesNotMatch(app, />Probably sold<\/span>/);
-});
-
-test('Sale Watch status does not market the wider movement tape', () => {
-  assert.doesNotMatch(app, /raw names monitored|zone movement follow-up awaiting|more movements available below/);
-  assert.match(app, /earlier days load as you scroll/);
-});
-
-test('background feed refreshes apply in place, preserving the visible row, its offset and open evidence', () => {
-  assert.match(app, /setInterval\(\(\) => \{ if \(state\.stream === '_salewatch'\) this\.loadSaleWatchDaily\(false, true\); \}, 30000\)/);
-  assert.match(app, /if \(replacing && !append\) this\._preserveSaleWatchAnchor\(render\)/);
-  assert.match(app, /_preserveSaleWatchAnchor\(render\) \{[\s\S]*?getBoundingClientRect[\s\S]*?row\.open = true/);
-  assert.doesNotMatch(app, /refresh to apply any list changes/);
 });

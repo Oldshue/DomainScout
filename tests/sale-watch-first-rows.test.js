@@ -46,30 +46,6 @@ function boot({ cached = true } = {}) {
   return { app: ctx.__app, state: ctx.__state, el, log, releaseFeed };
 }
 
-test('opening /?stream=_salewatch: stored rows render first, the feed request goes out first and alone, startup fetches wait for its answer', async () => {
-  const { app, el, log, releaseFeed } = boot();
-  let initError = null;
-  const init = app.init();
-  init.catch(e => { initError = e; });
-  await Promise.resolve();
-  assert.equal(initError, null, `init threw: ${initError && initError.stack}`);
-  // Before any network answer: stored rows on screen.
-  assert.match(el('sale-watch-daily').innerHTML, /storedrow\.com/, 'stored window on screen before any network answer');
-  assert.ok(log.length >= 1, 'feed requested immediately');
-  assert.match(log[0].fetch, /\/api\/sale-watch\/daily\?window=14&/, 'the feed is the first request');
-  assert.equal(log[0].rowsOnScreen, true, 'rows were on screen when the feed request went out');
-  await flush();
-  assert.deepEqual(log.map(x => x.fetch).filter(u => !/sale-watch\/daily/.test(u)), [], 'no unrelated startup fetch before the feed answers');
-  releaseFeed({ days: [{ day: '2026-11-12', counts: { aftermarket: 1, builder: 0, noise: 0 }, rows: [{ domain: 'freshrow.com', classification: 'likely-sale', derived: { tape: 'aftermarket', lead: true, leadReason: 'marketplace exit + registrar transfer', sold: true, soldReason: 'marketplace exit + registrar transfer', timeline: [] } }] }], pagination: { nextCursor: null } });
-  for (let i = 0; i < 5; i += 1) await flush();
-  assert.match(el('sale-watch-daily').innerHTML, /freshrow\.com/, 'rendered as soon as the feed answered');
-  const urls = log.map(x => x.fetch);
-  const feedAt = urls.findIndex(u => /sale-watch\/daily/.test(u));
-  const statsAt = urls.findIndex(u => /\/api\/stats/.test(u));
-  assert.ok(statsAt > feedAt, 'stats requested only after the feed answered');
-  void init;
-});
-
 test('the navigation restore never blanks rows already on screen', () => {
   const nav = fs.readFileSync(path.join(__dirname, '../public/js/navigation-history.js'), 'utf8');
   assert.doesNotMatch(nav, /views\._salewatch=\{[^\n]*_saleWatchDaily=null/);

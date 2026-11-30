@@ -1337,6 +1337,32 @@ button.sale-watch-chip { background: none; font-family: inherit; cursor: pointer
   .sale-watch-ledger-row button.sale-watch-ledger-evidence { min-height: 40px; margin-top: -6px; margin-bottom: -6px; }
 }
 
+/* Sale Watch: one list of sales. Name, length, date, what happened, evidence. */
+.sale-watch-toolbar .sale-watch-windows { padding: 0; }
+.sale-watch-leads { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font: 13px var(--font-sans); min-height: 36px; cursor: pointer; white-space: nowrap; }
+.sale-watch-leads input { min-width: 0; flex: none; width: 16px; height: 16px; }
+.sale-watch-sales-head, .sale-watch-ledger-row.sale-watch-sale { display: grid; grid-template-columns: minmax(0, 2.2fr) 64px 72px minmax(0, 3fr) 92px; align-items: baseline; gap: 2px 12px; padding: 8px 14px; }
+.sale-watch-sales-head { position: sticky; top: 0; z-index: 2; background: var(--bg); border-bottom: 1px solid var(--border); color: var(--muted); font: 600 11px var(--font-sans); letter-spacing: .06em; text-transform: uppercase; }
+.sale-watch-sort { background: none; border: 0; padding: 0; color: inherit; font: inherit; letter-spacing: inherit; text-transform: inherit; text-align: left; cursor: pointer; min-height: 28px; }
+.sale-watch-sort[aria-pressed="true"] { color: var(--text); }
+.sale-watch-sale .sale-watch-sale-name { min-width: 0; overflow-wrap: anywhere; }
+.sale-watch-sale .sale-watch-sale-length, .sale-watch-sale .sale-watch-sale-date { color: var(--text); font: 13px var(--font-mono); white-space: nowrap; }
+.sale-watch-sale .sale-watch-ledger-evidence { justify-self: end; margin-left: 0; }
+.sale-watch-sale .sale-watch-evidence { grid-column: 1 / -1; }
+.sale-watch-lead-tag { color: #f0c36d; font: 600 11px var(--font-sans); font-style: normal; }
+.sale-watch-sales-note { color: var(--muted); font: 12px var(--font-sans); padding: 8px 14px; }
+@media (max-width: 640px) {
+  .sale-watch-leads { min-height: 44px; }
+  .sale-watch-sales-head { grid-template-columns: minmax(0, 1fr) auto auto; padding: 8px 10px; }
+  .sale-watch-sales-head span { display: none; }
+  .sale-watch-ledger-row.sale-watch-sale { grid-template-columns: minmax(0, 1fr) auto; padding: 10px; }
+  .sale-watch-sale .sale-watch-sale-name { grid-column: 1; }
+  .sale-watch-sale .sale-watch-sale-date { grid-column: 2; grid-row: 1; text-align: right; }
+  .sale-watch-sale .sale-watch-sale-length { display: none; }
+  .sale-watch-sale .sale-watch-ledger-why { grid-column: 1; }
+  .sale-watch-sale .sale-watch-ledger-evidence { grid-column: 2; grid-row: 2; min-height: 40px; margin: 0; }
+}
+
 /* ── My names: new extensions of the owner's own labels (existing palette only) ── */
 .my-names-heading { width: 100%; max-width: 1220px; margin: 18px 0 8px; color: var(--muted); font: 700 10px var(--font-mono); letter-spacing: .08em; text-transform: uppercase; }
 /* Panel headings receive programmatic focus (tabindex=-1) for screen readers; they are not controls, so no outline. Controls keep :focus-visible outlines. */

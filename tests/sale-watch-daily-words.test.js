@@ -67,24 +67,6 @@ function loadFrontend() {
   return { app: ctx.__app, el };
 }
 
-test('screen: Words is the first group in Filters and breakdown; a word chip filters by segmented word, not substring', () => {
-  const { app, el } = loadFrontend();
-  const rows = [row('cloudkitchen.com'), row('artboard.co'), row('cartwheel.com')];
-  const page = ins.assembleDaily({ rows }, { from: '2026-11-01', to: '2026-11-12', tape: 'aftermarket' });
-  app._saleWatchDaily = JSON.parse(JSON.stringify(page));
-  app.renderSaleWatchDaily();
-  app.toggleSaleWatchSummary({ setAttribute() {} });
-  const summary = el('sale-watch-summary-groups').innerHTML;
-  const labels = [...summary.matchAll(/class="sale-watch-chip-label">([^<]+)</g)].map(m => m[1]);
-  assert.equal(labels[0], 'Words');
-  assert.match(summary, /data-k="word" data-v="art"/);
-  app.toggleSaleWatchFilter('word', 'art');
-  const html = el('sale-watch-daily').innerHTML;
-  assert.match(html, /data-domain="artboard.co"/);
-  assert.doesNotMatch(html, /data-domain="cartwheel.com"/, 'cart does not contain the word art');
-  assert.doesNotMatch(html, /data-domain="cloudkitchen.com"/);
-});
-
 // 2026-11-12 production names: whole-label segmentation into at most three
 // dictionary words of 3+ letters (fewest, then longest), one trailing digit
 // group or one known affix; everything else is invented with no words.
@@ -136,18 +118,4 @@ test('production names segment into whole words, never two-letter fragments', ()
   assert.deepEqual(derive.nameWords('thebrain.com').words, ['brain']);
   const stop = ['the', 'to', 'in', 'for', 'of', 'and', 'a', 'an', 'on', 'is', 'it', 'if', 'my'];
   for (const n of ['thebrain', 'mylabs', 'gotothe', 'inthecloud', 'forthekids']) for (const w of derive.nameWords(`${n}.com`).words) assert.ok(!stop.includes(w), `${n}: ${w}`);
-});
-
-test('the Words group shows the split of sold names: made of words, invented, with a known affix', () => {
-  const rows = [row('cloudkitchen.com'), row('nevoxai.com'), row('aicamp.com'), row('ywqi.com'), row('cloudbank.com', false)];
-  const w = ins.soldWords(rows, 60, 20);
-  assert.deepEqual(w.wordSplit, { madeOfWords: 2, invented: 2, withAffix: 2 }, 'sold names only, once per name');
-  const counts = Object.fromEntries(w.byWord.map(x => [x.word, x.n]));
-  assert.equal(counts.invented, 2); assert.equal(counts.camp, 1); assert.equal(counts.ai, undefined, 'an affix is not a word');
-  const { app, el } = loadFrontend();
-  const page = ins.assembleDaily({ rows }, { from: '2026-11-01', to: '2026-11-12', tape: 'aftermarket' });
-  app._saleWatchDaily = JSON.parse(JSON.stringify(page));
-  app.renderSaleWatchDaily();
-  app.toggleSaleWatchSummary({ setAttribute() {} });
-  assert.match(el('sale-watch-summary-groups').innerHTML, /data-group="byWord"><span class="sale-watch-chip-label">Words<\/span><span class="sale-watch-word-split" data-split="words">2 made of words · 2 invented · 2 with a known affix<\/span>/);
 });

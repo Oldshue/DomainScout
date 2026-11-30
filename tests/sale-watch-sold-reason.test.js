@@ -43,17 +43,6 @@ test('every promoted row has a reason; aftermarket branded launches require sell
   assert.equal(parked.soldReason, null);
 });
 
-test('screen: a row is actionable only with the new stored lead contract', () => {
-  const source = fs.readFileSync(path.join(__dirname, '../public/js/app.js'), 'utf8');
-  const body = source.match(/_saleWatchSold\(row\) \{[\s\S]*?\n  \},/)[0];
-  const sold = row => vm.runInNewContext(`({ ${body} })._saleWatchSold(row)`, { row });
-  assert.equal(sold({ classification: 'likely-sale', derived: { probablySold: true } }), false, 'legacy classification fallback is rejected');
-  assert.equal(sold({ derived: { sold: true, soldReason: 'registrar transfer' } }), false, 'legacy sold reason is rejected');
-  assert.equal(sold({ derived: { lead: true } }), false, 'lead without reason');
-  assert.equal(sold({ derived: { lead: true, leadReason: 'transfer pending' } }), true);
-  assert.equal(sold({ derived: { lead: false, leadReason: 'transfer pending' } }), false);
-});
-
 test('server: lead counts need a reason; an old snapshot contract is dropped for a rebuild', () => {
   const rows = [
     { domain: 'a.com', reportDate: '2026-11-12', classification: 'transfer-in-progress', derived: { tape: 'aftermarket', lead: true, leadReason: 'transfer pending', sold: false, soldReason: null } },

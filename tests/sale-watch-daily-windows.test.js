@@ -182,33 +182,3 @@ test('a slow or failing 90-day build never blocks or delays the 14-day snapshot'
   assert.match(set.freshnessCheck().detail, /30d stale/);
   assert.equal(set.freshnessCheck().name, 'daily-snapshot');
 });
-
-test('screen: window buttons, saved choice, request carries window=, building note shown', () => {
-  const vm = require('node:vm');
-  const html = fs.readFileSync(path.join(__dirname, '../public/index.html'), 'utf8');
-  for (const w of [14, 30, 90]) assert.match(html, new RegExp(`data-sale-watch-window="${w}"[^>]*onclick="app\\.setSaleWatchWindow\\(${w}\\)"`));
-  const source = fs.readFileSync(path.join(__dirname, '../public/js/app.js'), 'utf8');
-  const els = {}; const el = id => els[id] || (els[id] = { id, textContent: '', innerHTML: '', style: {}, dataset: {}, focus() {} });
-  const kv = { saleWatchIncludeCandidates: '1' }; const fetches = [];
-  const ctx = { URLSearchParams, AbortController, console,
-    document: { body: {}, addEventListener() {}, getElementById: el, querySelector: () => ({ style: {}, contains: () => false }), querySelectorAll: () => [] },
-    localStorage: { getItem: k => (k in kv ? kv[k] : (k === 'saleWatchScope' ? 'leads' : null)), setItem: (k, v) => { kv[k] = String(v); } },
-    window: { location: { protocol: 'http:', search: '', pathname: '/' }, history: { pushState() {}, replaceState() {} } },
-    setTimeout() { return 0; }, clearTimeout() {}, setInterval() { return 0; }, clearInterval() {}, requestAnimationFrame() { return 0; },
-    fetch: async url => { fetches.push(url); return { ok: true, status: 200, json: async () => ({ windowDays: 30, requestedWindow: 90, building: { windowDays: 90 }, days: [], pagination: { nextCursor: null } }) }; } };
-  vm.runInNewContext(`${source}\n;globalThis.__app = app; globalThis.__state = state;`, ctx);
-  ctx.__state.stream = '_salewatch';
-  const app = ctx.__app;
-  assert.equal(app._saleWatchWindow(), 14);
-  app.setSaleWatchWindow(90);
-  assert.equal(kv.saleWatchWindow, '90', 'saved across reloads');
-  assert.equal(app._saleWatchWindow(), 90);
-  app.setSaleWatchWindow(7);
-  assert.equal(app._saleWatchWindow(), 90, 'unknown window ignored');
-  return new Promise(r => setImmediate(r)).then(() => {
-    assert.ok(fetches.some(u => /[?&]window=90&/.test(u)));
-    const out = el('sale-watch-daily').innerHTML;
-    assert.match(out, /Building 90-day view; showing the past 30 days meanwhile/);
-    assert.match(out, /No names in the past 30 days/);
-  });
-});

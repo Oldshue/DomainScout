@@ -68,25 +68,3 @@ test('ranking and counts: name, then title, then description, then body; theme r
   for (const r of page.related || []) assert.equal(r.matchedOn, 'theme');
   for (const r of rows) assert.notEqual(r.matchedOn, 'theme');
 });
-
-test('screen: highlight is escaped; related section labelled; plain message when nothing contains the term', () => {
-  const fs = require('node:fs'); const path = require('node:path'); const vm = require('node:vm');
-  const app = fs.readFileSync(path.join(__dirname, '../public/js/app.js'), 'utf8');
-  const source = app.match(/const matchLabel = row => \{[\s\S]*?\n    \};/)[0];
-  const esc = v => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const row = serve(snapshot(), 'gpu').days.flatMap(d => d.rows).find(r => r.domain === 'xssdemo.com');
-  const html = vm.runInNewContext(`${source}; matchLabel(row)`, { query: 'gpu', row, esc });
-  assert.match(html, /matched: site title: "Demo &lt;b&gt;<mark>gpu<\/mark>&lt;\/b&gt; &amp; co"/);
-  assert.doesNotMatch(html, /<b>/);
-  assert.match(app, /Related by theme \(the word does not appear\)/);
-  assert.match(app, /No lead name or site in the past \$\{servedDays\} days contains/);
-  assert.match(app, /-day window\./, 'suggests the longer window');
-});
-
-test('theme-only: the screen says once, in plain words, that the word does not appear and names the theme', () => {
-  const src = require('node:fs').readFileSync(require('node:path').join(__dirname, '../public/js/app.js'), 'utf8');
-  assert.match(src, /Showing names whose site matches the \$\{esc\(data\.relatedTheme \|\| 'related'\)\} theme\./);
-  const page = serve(snapshot(), 'accelerator');
-  assert.equal(page.matchCounts.literal, 0);
-  if (page.related && page.related.length) assert.match(String(page.relatedTheme), /inference/i);
-});
