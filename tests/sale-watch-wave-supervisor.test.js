@@ -163,8 +163,13 @@ test('the -wal file shrinks after an off-main wave on a file-backed database, an
   assert.ok(summary.wal && summary.wal.mode === 'TRUNCATE');
   const after = recon.walFileBytes(db);
   assert.ok(after < 1024 * 1024, `wal shrank from ${before} to ${after}`);
+  // The wave's child may still be writing its last record when this reads:
+  // health must report the file's size as it is at that moment (somewhere
+  // between a read just before and a read just after), and still small.
   const health = recon.waveHealth(db);
-  assert.equal(health.walBytes, after);
+  const later = recon.walFileBytes(db);
+  assert.ok(health.walBytes >= Math.min(after, later) && health.walBytes <= Math.max(after, later), `health read ${health.walBytes}, file was ${after} then ${later}`);
+  assert.ok(health.walBytes < 1024 * 1024, `health read ${health.walBytes}`);
   assert.equal(health.walOverLimit, false);
   db.close();
 });
