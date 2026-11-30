@@ -100,3 +100,14 @@ test('the scheduled budget is enforced within seconds, with releases kept apart'
   assert.equal(releases.length, before, 'no scheduled release right after another one');
   budget.stop();
 });
+
+test('the launch detector\'s store is never released from under it', () => {
+  const src = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'server', 'index.js'), 'utf8');
+  assert.match(src, /CT_LAUNCH_STORE_FILES = new Set\(\['launches\.db', 'launches\.db-wal'\]/);
+  assert.match(src, /protectedFile: file => \{[\s\S]{0,900}if \(CT_LAUNCH_STORE_FILES\.has\(file\)\) return true;/);
+  // The names match what the budget itself lists for release.
+  const { ownedCacheFiles } = require('../server/file-cache-budget');
+  const listed = ownedCacheFiles('/data', { readdirSync: () => [], statSync: () => ({ isFile: () => true }) });
+  assert.ok(listed.includes(require('node:path').join('/data', 'universe', 'ct', 'launches.db')));
+  assert.ok(listed.includes(require('node:path').join('/data', 'universe', 'ct', 'launches.db-wal')));
+});
