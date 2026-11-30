@@ -107,6 +107,11 @@ function resolveCtConfig(env = process.env) {
     pollMs: num(env, 'DOMAINSCOUT_CT_POLL_MS', 10000, 10, 600000),
     maxEntriesPerSec: num(env, 'DOMAINSCOUT_CT_MAX_ENTRIES_PER_SEC', 1500, 1, 100000),
     maxLag: Math.trunc(num(env, 'DOMAINSCOUT_CT_MAX_LAG', 1000000, 256, 1e12)),
+    // A log is replayed only while it can be caught up: its pace is measured
+    // every paceWindowMs, and a backlog that would take longer than
+    // maxCatchUpMs to clear at that pace is skipped to the head (below).
+    paceWindowMs: num(env, 'DOMAINSCOUT_CT_PACE_WINDOW_MS', 5 * 60000, 100, DAY_MS),
+    maxCatchUpMs: num(env, 'DOMAINSCOUT_CT_MAX_CATCH_UP_MS', 45 * 60000, 1000, 30 * DAY_MS),
     // Boot catch-up: domains read before the recent-add index finished loading
     // are parked durably (launches.db `deferred`) and evaluated once it is
     // ready. Reading pauses (never drops) while this many are parked.
@@ -847,12 +852,47 @@ function createCtLaunchDetector(options = {}) {
       // out (a big answer over a slow path never completes), grown back as
       // reads succeed.
       batch: config.batch,
+      paceAt: null, paceLag: 0,
       lastError: null, lastErrorAt: null, lastHeadAt: null, lastReadAt: null, retired: false, controller: new AbortController(),
     };
   }
 
   function settleCatchUp(tail) {
     if (tail.catchingUp && tail.treeSize !== null && tail.position !== null && tail.treeSize - tail.position <= config.batch * 4) tail.catchingUp = false;
+  }
+
+  /**
+   * A feed of what is going live now is not served by a log read hours in
+   * the past. After downtime a log can be further behind than this process
+   * will ever make up (one thread shared by every log: a slow log gained 8
+   * entries a second on an 877,000-entry backlog). Each pace window the true
+   * head is fetched and the backlog compared with the window before; one that
+   * would take longer than maxCatchUpMs to clear at the measured pace, or is
+   * not shrinking at all, is skipped to the head and reported like any skip.
+   */
+  async function skipIfUnreachable(tail) {
+    const now = clock();
+    if (tail.paceAt === null) { tail.paceAt = now; tail.paceLag = tail.treeSize - tail.position; return false; }
+    if (now - tail.paceAt < config.paceWindowMs) return false;
+    tail.requests += 1;
+    const head = await tail.client.head();
+    tail.treeSize = Math.max(tail.treeSize, head.treeSize);
+    tail.lastHeadAt = new Date(now).toISOString();
+    const lag = tail.treeSize - tail.position;
+    const gainedPerMs = (tail.paceLag - lag) / (now - tail.paceAt);
+    tail.paceAt = now;
+    tail.paceLag = lag;
+    if (lag <= config.batch * 40) return false;
+    const clearMs = gainedPerMs > 0 ? lag / gainedPerMs : Infinity;
+    if (clearMs <= config.maxCatchUpMs) return false;
+    tail.skipped += lag;
+    tail.lastSkippedAt = new Date(now).toISOString();
+    recordError(`log ${tail.name}`, new Error(`${lag} entries behind and ${Number.isFinite(clearMs) ? `${Math.round(clearMs / 60000)} min from catching up at the current pace` : 'not gaining'}; skipped to head (no historical replay)`));
+    tail.position = tail.treeSize;
+    tail.paceLag = 0;
+    persistPositions(true);
+    settleCatchUp(tail);
+    return true;
   }
 
   /** One pass of a log: refresh the head when caught up, else read one batch/tile. Returns the delay before the next step. */
@@ -880,6 +920,8 @@ function createCtLaunchDetector(options = {}) {
         settleCatchUp(tail);
         if (tail.position >= tail.treeSize) return config.pollMs;
       }
+      await skipIfUnreachable(tail);
+      if (tail.position >= tail.treeSize) return config.pollMs;
       // Backpressure: never drop parked domains; pause reading instead.
       if (!indexReady && store.deferredRows() >= config.maxDeferred) return config.pollMs;
       tail.requests += 1;
