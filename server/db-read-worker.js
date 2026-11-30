@@ -64,10 +64,12 @@ parentPort.on('message', (msg) => {
       methods['sale-watch.ledger']=['./sale-watch-ledger','readLedgerDaily'];methods['sale-watch.ledger-trend']=['./sale-watch-ledger','readLedgerTrend'];methods['sale-watch.ledger-rising']=['./sale-watch-ledger','readLedgerRising'];
       // Verified whole-root extension counts (domains.db lanes only).
       methods['tld.verified-counts']=['./sale-watch-extension-counts','readVerifiedExtensionCounts'];
+      // One page's extension evidence for the list columns (domains.db lanes only).
+      methods['tld.page-evidence']=['./page-extension-evidence','readPageExtensionEvidence'];
       if(!methods[operation])throw new Error('Unknown read operation');
       const key=JSON.stringify([operation,params]);const cached=reportCache.get(key);
       // Live operations: the due queue and the freshness contract are never served from cache.
-      const live = operation === 'sale-watch.due' || operation === 'sale-watch.freshness' || operation === 'sale-watch.daily-snapshot';
+      const live = operation === 'tld.page-evidence' || operation === 'sale-watch.due' || operation === 'sale-watch.freshness' || operation === 'sale-watch.daily-snapshot';
       if(!live && cached && Date.now()-cached.at<60000)rows=cached.rows;
       else { const [modulePath,method]=methods[operation]; rows=require(modulePath)[method](db,params||{});if(!(rows&&rows.status==='pending'))reportCache.set(key,{at:Date.now(),rows});if(reportCache.size>8)reportCache.delete(reportCache.keys().next().value); }
     } else rows=db.prepare(sql).all(params||{});
