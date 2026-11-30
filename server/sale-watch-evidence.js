@@ -1,7 +1,7 @@
 'use strict';
 
 const cheerio = require('cheerio');
-const { isSpamText } = require('./website-content-quality');
+const { isSpamText, isDefaultOrChallengeTitle } = require('./website-content-quality');
 const landerHosts = require('../config/sale-watch-lander-hosts.json').hosts;
 const { delegationEvidence } = require('./sale-watch-dns');
 const { assessNameAlpha } = require('./domain-quality');
@@ -18,7 +18,7 @@ const DAY = 86400000;
 // volume-learned platform never includes registrar-default or ordinary shared
 // hosting DNS, and a re-admitted departure is not called a likely sale before
 // it has been checked once.
-const VERSION = 'sale-evidence-v21';
+const VERSION = 'sale-evidence-v22';
 // A name that leaves seller DNS within this many days after its registration
 // anniversary, with no registrar transfer and no built site, lapsed: the
 // registrar pulled the marketplace nameservers when the term ended.
@@ -34,6 +34,7 @@ const ANNIVERSARY_EXPIRY_DAYS = 21;
 const EXPIRY_STATUSES = Object.freeze(['autorenewperiod', 'redemptionperiod', 'pendingdelete']);
 const EXPIRY_SUPPORT_STATUSES = Object.freeze(['clientrenewprohibited']);
 const classifyDelegationHost = buildClassifier();
+const REGISTRAR_DEFAULT_PARKING = /(?:^|\.)(?:launch\d*\.spaceship\.net|dyna-ns\.net|park\d*\.dynadot\.com)$/;
 // Single source of truth for "is this destination a static marketplace,
 // parking or investor platform" -- the exact same table (and matcher shape)
 // ingestMovementCandidates and rescoreExcludedCandidates use in
@@ -61,7 +62,7 @@ function websitePurpose({ html = '', title = '', finalUrl = '', status = 200, ho
   const campaign = /(?:portfolio_landers|domain_redirect)/i.test(finalUrl);
   const accessWall = /\b(?:cloudflare access|authentication required|login required|please (?:log|sign) in to continue|sign in to continue|401 unauthorized|access restricted|this site is password protected)\b/i.test(text.slice(0, 3000));
   const challenge = accessWall || /\b(?:access denied|checking your browser|just a moment|verify you are human|403 forbidden|404 not found|website not found|enable javascript and cookies|security verification)\b/i.test(text.slice(0, 3000));
-  const placeholder = /^(?:home|my wordpress(?: blog| site)?|hello world!?|welcome|index of\b.*|account suspended.*|suspended|untitled(?: page| document)?|new site|blog|test|vercel|netlify|github pages|maintenance.*|site (?:is )?(?:under|down for) maintenance.*|not found|error\b.*|default web site page|loading[.!… ]*|redirecting[.!… ]*|placeholder(?: .*|$)|welcome to [a-z0-9.-]+!?|apache2? .*default page.*|cyberpanel installed|default web page|it works!?|apache2? (?:ubuntu|debian )?default page|test page for the (?:apache|nginx).*|welcome to (?:nginx|caddy|litespeed|openresty|apache)!?|plesk (?:default|obsidian).*|cpanel|website is under construction|default backend|hostinger website builder|site not found|this site can.?t be reached|domain default page|your website is ready|useable site|home \| [a-z0-9]+|[a-z0-9]+ site)$/i.test(title.trim()) || /\b(?:coming soon|under construction|site is being built|nothing here yet|future home of|website is coming|site en construction|en construcci[oó]n|em constru[cç][aã]o|website in aanbouw|seite im aufbau)\b/i.test(text.slice(0, 3000));
+  const placeholder = /^(?:home|my wordpress(?: blog| site)?|hello world!?|welcome|index of\b.*|account suspended.*|suspended|untitled(?: page| document)?|new site|blog|test|vercel|netlify|github pages|maintenance.*|site (?:is )?(?:under|down for) maintenance.*|not found|error\b.*|default web site page|loading[.!… ]*|redirecting[.!… ]*|placeholder(?: .*|$)|welcome to [a-z0-9.-]+!?|apache2? .*default page.*|cyberpanel installed|default web page|it works!?|apache2? (?:ubuntu|debian )?default page|test page for the (?:apache|nginx).*|welcome to (?:nginx|caddy|litespeed|openresty|apache)!?|plesk (?:default|obsidian).*|cpanel|website is under construction|default backend|hostinger website builder|site not found|this site can.?t be reached|domain default page|your website is ready|useable site|home \| [a-z0-9]+|[a-z0-9]+ site)$/i.test(title.trim()) || isDefaultOrChallengeTitle(title) || /(?:域名已过期|域名已過期|域名停放|域名到期|domain (?:has |is )?expired|this domain has expired)/i.test(text.slice(0, 600)) || /\b(?:coming soon|under construction|site is being built|nothing here yet|future home of|website is coming|site en construction|en construcci[oó]n|em constru[cç][aã]o|website in aanbouw|seite im aufbau)\b/i.test(text.slice(0, 3000));
   const description = $ ? $('meta[name="description"],meta[property="og:description"]').map((_, node) => $(node).attr('content') || '').get().join(' ') : '';
   const spam = isSpamText(text.slice(0, 4000) + ' ' + title + ' ' + description);
   const forSale = knownLander || campaign || domainSale || storefront || (offer && domainContext);
@@ -82,10 +83,19 @@ function destinationIdentity({ domain = '', title = '', finalUrl = '', brandText
   const finalHost = host(finalUrl);
   const rawTitle = String(title || '').toLowerCase().trim();
   const escapedDomain = String(domain).toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const separatorPattern = [' - ', ' \\| ', ' — ', ' – ', ': '].join('|');
-  const templateMatch = rawTitle.match(new RegExp(`^(?:www\\.)?${escapedDomain}(?:${separatorPattern})(.*)$`));
-  const templateTitle = !!(templateMatch && !matches(templateMatch[1]));
-  const titleAligned = templateTitle ? false : matches(withoutDomain(title));
+  // A title that opens with the domain itself and goes on to something that is
+  // not the name is a host's or registrar's template ("name.top-…(www.west.cn)…",
+  // "name.com - Coming soon"): any separator, spaced or not.
+  const templateMatch = rawTitle.match(new RegExp(`^(?:www\\.)?${escapedDomain}(?:\\s*[-|—–:·•(（\\[【]\\s*|\\s+)(.*)$`));
+  // ... but only when what follows reads as a host's wording, is undecodable, or is
+  // up to three words. "lightcodex.com · Source code for humanity." is a real site's title.
+  const templateRest = templateMatch ? templateMatch[1].trim() : '';
+  const hostWording = /(?:\bdomain\b|\bwelcome\b|\bpark(?:ed|ing)\b|\bhost(?:ed|ing)\b|coming soon|under construction|\bdefault\b|\bregistrar\b|for sale|www\.|\.cn\b|index of|website builder|\uFFFD)/i.test(templateRest);
+  const templateTitle = !!(templateMatch && (hostWording || (!matches(templateRest) && templateRest.split(/\s+/).filter(Boolean).length < 4)));
+  // A title that is only the name ("Credtap", "4kate") is what a site builder or
+  // a parked page shows before anything is built: it says nothing is there yet.
+  const labelOnlyTitle = !!label && compact(withoutDomain(title)) === label;
+  const titleAligned = templateTitle || labelOnlyTitle ? false : matches(withoutDomain(title));
   const headingAligned = templateTitle ? false : matches(withoutDomain(brandText));
   const redirectAligned = !!(finalHost && finalHost !== String(domain).toLowerCase().replace(/^www\./,'') && compact(finalHost.split('.')[0]) === label && label.length >= 2);
   // An unrelated destination can put the incoming label into a location/page
@@ -107,10 +117,10 @@ function destinationIdentity({ domain = '', title = '', finalUrl = '', brandText
   const ownHost = String(domain).toLowerCase().replace(/^www\./, '');
   const beyondDomain = withoutDomain(title).replace(/[\s|\-–—:·•,.!]+/g, ' ').trim();
   const genericTemplate = /^(?:latest (?:articles|posts|news)(?: from)?|recent (?:articles|posts)(?: from)?|welcome(?: to)?|home(?: ?page)?(?: of)?|official (?:site|website)(?: of)?|blog|news|index|website|site|just another wordpress site)$/i.test(beyondDomain);
-  const sameHostSite = !!(finalHost && finalHost.replace(/^www\./, '') === ownHost && !templateTitle && !genericTemplate && compact(beyondDomain).length >= 6);
+  const sameHostSite = !!(finalHost && finalHost.replace(/^www\./, '') === ownHost && !templateTitle && !labelOnlyTitle && !genericTemplate && compact(beyondDomain).length >= 6);
   const safeTitleAligned = attributedBrand ? false : titleAligned;
   const safeHeadingAligned = attributedBrand ? false : headingAligned;
-  return { aligned: safeTitleAligned || safeHeadingAligned || redirectAligned || sameHostSite, sameHostSite, titleAligned: safeTitleAligned, headingAligned: safeHeadingAligned, redirectAligned, finalHost, templateTitle, attributedBrand };
+  return { aligned: safeTitleAligned || safeHeadingAligned || redirectAligned || sameHostSite, sameHostSite, labelOnlyTitle, titleAligned: safeTitleAligned, headingAligned: safeHeadingAligned, redirectAligned, finalHost, templateTitle, attributedBrand };
 }
 
 /** YYYY-MM-DD of the earliest stored RDAP event with this action, or null. */
@@ -298,7 +308,17 @@ function assessSaleEntry(entry, { now = new Date(), previous = null, learnedPlat
   // The probe's own flags were set under the identity test of its day; a stored
   // probe that saw an operating page on the name (weakBuyerUse) is re-read here
   // under the current test, so a rule change re-judges it without a new probe.
-  const buyerUse = moved && (d.buyerUse === true || d.weakBuyerUse === true) && identity.aligned && !hp.error && !hp.placeholder && !['placeholder','unavailable','unknown'].includes(hp.purpose?.kind) && purpose.kind === 'operating' && !forSale && !expiration && !delegation.suspended;
+  // A registrar's default parking (where Spaceship and Dynadot put every new
+  // registration) is not a marketplace listing. Of the names that left it and
+  // went on to run a site, most were under 30 days old: the registrant building
+  // their own new name, not a buyer. Such an origin counts as a seller only for
+  // a name at least a year old when it left, or one that changed registrar.
+  const registrarParkingOrigin = (entry.sellerNameservers || []).length > 0
+    && entry.sellerNameservers.every(ns => REGISTRAR_DEFAULT_PARKING.test(String(ns).toLowerCase().replace(/\.$/, '')));
+  const registeredDay = rdapEventDay(rdap, 'registration');
+  const ageAtDeparture = registeredDay && Number.isFinite(Date.parse(observedDepartureDate)) ? Math.floor((Date.parse(observedDepartureDate) - Date.parse(`${registeredDay}T00:00:00Z`)) / DAY) : null;
+  const ownRegistration = registrarParkingOrigin && !(ageAtDeparture != null && ageAtDeparture >= 365) && !(recentTransfer || registrarChanged || recordedRegistrarChange || pending);
+  const buyerUse = !ownRegistration && moved && (d.buyerUse === true || (d.weakBuyerUse === true && !identity.labelOnlyTitle)) && identity.aligned && !hp.error && !hp.placeholder && !['placeholder','unavailable','unknown'].includes(hp.purpose?.kind) && purpose.kind === 'operating' && !forSale && !expiration && !delegation.suspended;
   const marketplaceOrigin = delegation.sellerOrigin === true;
   const recentTransfer14 = !!(transferredAt && sameDayWindow(transferredAt, observedDepartureDate, 14));
   const transferNearDeparture = recentTransfer14 || pending || registrarChanged || recordedRegistrarChange;
@@ -359,9 +379,9 @@ function assessSaleEntry(entry, { now = new Date(), previous = null, learnedPlat
     reason = `Prior delegation was ${priorDescription}, not a marketplace or parking lander, and no independent prior for-sale evidence (parked/for-sale homepage classification or aftermarket listing) is on file. This reads as the existing owner moving hosts or registrars, not a sale.`;
   }
   return { ...entry, tier, classification, rationale: reason, reportDate: observedDepartureDate,
-    assessment: { version: VERSION, assessedAt: new Date(now).toISOString(), stale, reprobeDue: stale, relisted, reported, delegation, buyerUse: !!buyerUse, identity, parkingOrigin, transfer, basis, daysSinceDeparture, departureDay: observedDepartureDate, departureDaySource, nameQuality, contentQuality: purpose.spam ? 'spam' : 'ok',
+    assessment: { version: VERSION, assessedAt: new Date(now).toISOString(), stale, reprobeDue: stale, relisted, reported, delegation, buyerUse: !!buyerUse, ownRegistration, ageAtDeparture, identity, parkingOrigin, transfer, basis, daysSinceDeparture, departureDay: observedDepartureDate, departureDaySource, nameQuality, contentQuality: purpose.spam ? 'spam' : 'ok',
       signals: [moved && 'Seller-DNS departure observed', stale && classification === 'likely-sale' && 'Re-probe due: last observation is older than 72 hours (verdict held until counter-evidence)', buyerUse && 'Matching-brand operating destination observed', pending && 'Registry pending transfer', recentTransfer && 'Dated registry transfer', (registrarChanged || recordedRegistrarChange) && 'Observed registrar change', rdap.lastChangedAt && 'RDAP last changed (not sale proof)', registrarOrigin && 'Registrar-default origin (no marketplace listing observed)', transferNearDeparture && 'Registry transfer within 14 days of departure', offMarketQuiet && 'Stayed off-market after leaving marketplace DNS', registrarPlaceholder && 'Registrar default DNS with the registrar\'s parked page (not sale or parking evidence)'].filter(Boolean),
-      counterEvidence: [classification === 'expiration' && basis === 'anniversary' && reason, expiration && `Expiration/deletion evidence contradicts a purchase inference${expiryMatch.isExpiry && expiryMatch.provider ? ` (destination is ${expiryMatch.provider}${expiryMatch.matchedHost ? `, ${expiryMatch.matchedHost}` : ''})` : ''}`, delegation.parking && 'Destination DNS remains on known parking or sale infrastructure', platformDestination.isPlatform && `Destination nameservers remain on ${platformDestination.provider || 'a cataloged platform'}${platformDestination.matchedHost ? ` (${platformDestination.matchedHost})` : ''}, ${platformDestination.learned ? 'a newly-learned platform destination' : 'known marketplace/parking/investor-platform infrastructure'}`, parkingOrigin && 'Prior delegation was parking infrastructure, not proof of a seller lander', !identity.aligned && moved && 'Destination branding does not establish adoption of this name', purpose.kind === 'placeholder' && purpose.reason, bulkMigration && `${d.movement.cohortSize} departures share this exact destination DNS set; a coordinated migration is possible`, bulkAdoption && `${d.kit.size} names share this destination brand; one operator adopting many names is a portfolio, not an end-user purchase`, rdap.error && `RDAP lookup unavailable: ${rdap.error}`, hp.error && `Website lookup unavailable: ${hp.error}`, forSale && (purpose.reason || 'Sale/parking destination persists'), ownerMigration && reason, classification === 'no-seller-origin' && reason, stale && classification !== 'likely-sale' && 'Current observation is stale', relisted && 'Name was relisted on marketplace or parking DNS after departure', !reported && 'Payment and change of owner are not observed', !transferNearDeparture && 'No dated registrar transfer evidence'].filter(Boolean),
+      counterEvidence: [classification === 'expiration' && basis === 'anniversary' && reason, expiration && `Expiration/deletion evidence contradicts a purchase inference${expiryMatch.isExpiry && expiryMatch.provider ? ` (destination is ${expiryMatch.provider}${expiryMatch.matchedHost ? `, ${expiryMatch.matchedHost}` : ''})` : ''}`, delegation.parking && 'Destination DNS remains on known parking or sale infrastructure', platformDestination.isPlatform && `Destination nameservers remain on ${platformDestination.provider || 'a cataloged platform'}${platformDestination.matchedHost ? ` (${platformDestination.matchedHost})` : ''}, ${platformDestination.learned ? 'a newly-learned platform destination' : 'known marketplace/parking/investor-platform infrastructure'}`, parkingOrigin && 'Prior delegation was parking infrastructure, not proof of a seller lander', !identity.aligned && moved && 'Destination branding does not establish adoption of this name', ownRegistration && `Left a registrar's default parking${ageAtDeparture != null ? ` ${ageAtDeparture} days after it was registered` : ' and its registration date is not known'}: a new registration being set up by its registrant, not a sale`, purpose.kind === 'placeholder' && purpose.reason, bulkMigration && `${d.movement.cohortSize} departures share this exact destination DNS set; a coordinated migration is possible`, bulkAdoption && `${d.kit.size} names share this destination brand; one operator adopting many names is a portfolio, not an end-user purchase`, rdap.error && `RDAP lookup unavailable: ${rdap.error}`, hp.error && `Website lookup unavailable: ${hp.error}`, forSale && (purpose.reason || 'Sale/parking destination persists'), ownerMigration && reason, classification === 'no-seller-origin' && reason, stale && classification !== 'likely-sale' && 'Current observation is stale', relisted && 'Name was relisted on marketplace or parking DNS after departure', !reported && 'Payment and change of owner are not observed', !transferNearDeparture && 'No dated registrar transfer evidence'].filter(Boolean),
     },
     ...(entry.discovery ? { discovery: { ...d, transferEvidence: transfer } } : {}),
   };
