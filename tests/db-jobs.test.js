@@ -54,7 +54,7 @@ test('one job never runs twice at once; a job that dies or hangs resolves as a f
   assert.equal(hung.calls[0].child.killed, true);
 
   assert.equal((await runDbJob('no-such-job')).ok, false);
-  assert.deepEqual(Object.keys(JOBS).sort(), ['availability-backlog', 'availability-candidates', 'discovered-hygiene', 'fts-sync']);
+  assert.deepEqual(Object.keys(JOBS).sort(), ['availability-backlog', 'availability-candidates', 'discovered-hygiene', 'fts-sync', 'registration-clusters']);
 
   // Different arguments are different work and do not share a run.
   const two = fakeFork(child => setImmediate(() => { child.emit('message', { ok: true, result: {} }); child.emit('exit', 0, null); }));
