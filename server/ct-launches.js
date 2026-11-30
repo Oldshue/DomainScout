@@ -139,6 +139,8 @@ function resolveCtConfig(env = process.env) {
     maxRechecks: Math.trunc(num(env, 'DOMAINSCOUT_CT_MAX_RECHECKS', 5000, 0, 1e6)),
     indexRefreshMs: num(env, 'DOMAINSCOUT_CT_INDEX_REFRESH_MS', 10 * 60000, 100, DAY_MS),
     healthEveryMs: num(env, 'DOMAINSCOUT_CT_HEALTH_EVERY_MS', 15000, 10, 600000),
+    // How often the store's tables are counted for the health record (on another thread).
+    storeCountsEveryMs: num(env, 'DOMAINSCOUT_CT_STORE_COUNTS_EVERY_MS', 30 * 60000, 1000, DAY_MS),
     memoSize: Math.trunc(num(env, 'DOMAINSCOUT_CT_MEMO_SIZE', 100000, 0, 5e6)),
     userAgent: String(env.DOMAINSCOUT_CT_USER_AGENT || '').trim() || ctLog.DEFAULT_USER_AGENT,
   };
@@ -210,6 +212,11 @@ function openLaunchStore(file) {
     CREATE TABLE IF NOT EXISTS emitted (domain TEXT PRIMARY KEY, at INTEGER NOT NULL, state TEXT NOT NULL, job TEXT) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS emitted_at ON emitted(at);
     CREATE INDEX IF NOT EXISTS emitted_state ON emitted(state);
+    -- Jobs still to observe, oldest first, read at every start. With only the
+    -- two indexes above that read walked the whole table (75 s on production,
+    -- with the detector's one thread doing nothing else): this index holds
+    -- just the pending rows, already in order.
+    CREATE INDEX IF NOT EXISTS emitted_pending_at ON emitted(at) WHERE state = 'pending';
     CREATE TABLE IF NOT EXISTS deferred (id INTEGER PRIMARY KEY, domain TEXT NOT NULL, zone TEXT, log TEXT, seen_at, at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
   `);
@@ -234,11 +241,11 @@ function openLaunchStore(file) {
     emitted: db.prepare('SELECT state FROM emitted WHERE domain = ?'),
     claim: db.prepare("INSERT OR IGNORE INTO emitted (domain, at, state, job) VALUES (?, ?, 'pending', ?)"),
     finish: db.prepare('UPDATE emitted SET state = ?, at = ?, job = NULL WHERE domain = ?'),
-    pending: db.prepare("SELECT domain, job FROM emitted WHERE state = 'pending' ORDER BY at LIMIT ?"),
+    pending: db.prepare("SELECT domain, job FROM emitted INDEXED BY emitted_pending_at WHERE state = 'pending' ORDER BY at LIMIT ?"),
     pruneEmitted: db.prepare("DELETE FROM emitted WHERE at < ? AND state != 'pending'"),
-    counts: db.prepare(`SELECT (SELECT COUNT(*) FROM recent) AS recent, (SELECT COUNT(*) FROM zone_data) AS zones,
-      (SELECT COUNT(*) FROM first_seen) AS firstSeen, (SELECT COUNT(*) FROM emitted) AS emitted,
-      (SELECT COUNT(*) FROM emitted WHERE state = 'pending') AS pending`),
+    // The one count health takes itself: it reads only the pending rows'
+    // index. Whole-table counts are taken off this thread (ct-store-counts.js).
+    counts: db.prepare("SELECT COUNT(*) AS pending FROM emitted INDEXED BY emitted_pending_at WHERE state = 'pending'"),
     defer: db.prepare('INSERT INTO deferred (domain, zone, log, seen_at, at) VALUES (?, ?, ?, ?, ?)'),
     deferredBatch: db.prepare('SELECT id, domain, zone, log, seen_at, at FROM deferred ORDER BY id LIMIT ?'),
     deferredDrop: db.prepare('DELETE FROM deferred WHERE id <= ?'),
@@ -277,7 +284,9 @@ function openLaunchStore(file) {
     pruneRecent: floorDay => { const r = q.pruneRecent.run(floorDay).changes; q.pruneImported.run(floorDay); return r; },
     /** True when this call recorded the first sighting. */
     markFirstSeen: (domain, at) => q.firstSeen.run(domain, at).changes === 1,
-    trimFirstSeen: max => { const n = Number(q.firstSeenCount.get().n); return n > max ? Number(q.firstSeenTrim.run(n - max).changes) : 0; },
+    // `known` is the row count from the off-thread counter; without it the
+    // table is counted here (tests, and a store with no counter running).
+    trimFirstSeen: (max, known = null) => { const n = Number.isFinite(known) ? known : Number(q.firstSeenCount.get().n); return n > max ? Number(q.firstSeenTrim.run(n - max).changes) : 0; },
     /** All zones: true when this call recorded the domain's first CT sighting. */
     markSeenAny: (domain, at) => {
       const hash = domainHash(domain);
@@ -936,7 +945,9 @@ function createCtLaunchDetector(options = {}) {
       try {
         // options.indexLoader: test seam (e.g. a deliberately slow index load).
         const result = await (options.indexLoader || refreshRecentIndex)({ store, universeDir, windowDays: config.windowDays, now: clock() });
-        store.trimFirstSeen(config.firstSeenMax);
+        // Counted off this thread once the counter has reported; until then
+        // the trim waits a cycle rather than scan the table here.
+        if (!tableCounter || tableCounts.firstSeen !== null) store.trimFirstSeen(config.firstSeenMax, tableCounts.firstSeen);
         const ageTrimmed = store.trimSeenAnyBefore
           ? store.trimSeenAnyBefore(clock() - (config.firstSeenHistoryDays + 1) * DAY_MS)
           : { removed: 0 };
@@ -969,11 +980,16 @@ function createCtLaunchDetector(options = {}) {
     return !indexReady || store.deferredRows() > 0 || [...tails.values()].some(tail => !tail.retired && tail.catchingUp);
   }
 
+  // Whole-table row counts for the health record, taken on another thread
+  // (null until the first count arrives; countedAt says how old they are).
+  let tableCounts = { recent: null, zones: null, firstSeen: null, emitted: null, countedAt: null };
+  let tableCounter = null;
+
   function health() {
     tick();
     const obs = observer.snapshot();
     let storeCounts = null;
-    try { storeCounts = store.counts(); } catch (error) { recordError('store', error); }
+    try { storeCounts = { ...tableCounts, ...store.counts() }; } catch (error) { recordError('store', error); }
     return {
       schema: HEALTH_SCHEMA, pid: process.pid, startedAt, firstStartedAt, updatedAt: new Date(clock()).toISOString(),
       tailedMs, warmup: { days: config.warmupDays, complete: warmedUp(), remainingMs: Math.max(0, config.warmupDays * DAY_MS - tailedMs) },
@@ -1029,6 +1045,14 @@ function createCtLaunchDetector(options = {}) {
     lastTick = clock();
     for (const job of store.pending(config.maxQueue)) if (job?.domain) observer.enqueue(job);
     const resumed = resumeSavedTails();
+    if (!options.store && options.storeCounts !== false) {
+      tableCounter = require('./ct-store-counts').startStoreCounts({
+        file: paths.db,
+        everyMs: config.storeCountsEveryMs,
+        onCounts: counts => { tableCounts = counts; },
+        onError: error => recordError('store counts', error),
+      });
+    }
     refreshIndex().then(() => drainDeferred()).catch(error => recordError('zone index', error));
     const synced = syncLogs().catch(error => recordError('log list', error));
     if (!resumed) await synced;
@@ -1046,6 +1070,7 @@ function createCtLaunchDetector(options = {}) {
     controller.abort();
     for (const tail of tails.values()) tail.controller.abort();
     for (const t of timers) clearInterval(t);
+    try { await tableCounter?.stop(); } catch { /* already stopped */ }
     await Promise.all([...tails.values()].map(tail => tail.loop).filter(Boolean));
     await persistPositions(true);
     await observer.stop();
