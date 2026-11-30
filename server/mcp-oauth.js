@@ -68,7 +68,7 @@ const TOOLS = [
   },
   {
     name: 'api_get',
-    description: 'Reads one DomainScout data route. path is a route from describe_api (for example /api/domains or /api/public/live-sites); query holds its parameters. A query string on the end of path (/api/domains?stream=godaddy-auction&limit=10) works too. Answers are large; add fields (a comma-separated list of the row keys you want, for example fields=domain,tlds_taken,auction_price) to get only those keys in each row and a short envelope.',
+    description: 'Reads one DomainScout data route. path is a route from describe_api (for example /api/domains or /api/public/live-sites); query holds its parameters. A query string on the end of path (/api/domains?stream=godaddy-auction&limit=10) works too. Answers come compact: counts first, then as many whole rows as fit, with a note when there are more. Add fields (for example fields=domain,tlds_taken) to keep only those row keys, limit to ask for fewer rows, skip=N to read on from row N+1 when the note says there are more, or full=1 for the untouched answer.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -265,6 +265,11 @@ function installMcp(app, options) {
     // answer (see only()).
     const fields = String(query.fields || '').split(',').map(f => f.trim()).filter(Boolean);
     delete query.fields;
+    const full = String(query.full || '') === '1';
+    delete query.full;
+    // skip: how many rows of the answer the agent has already read.
+    const skip = Math.max(0, Math.trunc(Number(query.skip)) || 0);
+    delete query.skip;
     const url = new URL('http://127.0.0.1:' + options.port + route);
     for (const [k, v] of Object.entries(query)) {
       if (v !== null && v !== undefined && k !== 'token') url.searchParams.set(k, String(v));
@@ -272,7 +277,53 @@ function installMcp(app, options) {
     const r = await fetch(url, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(90000) });
     const text = await r.text();
     if (!r.ok) throw new Error('DomainScout answered ' + r.status + ': ' + text.slice(0, 300));
-    return fields.length ? only(text, fields) : text;
+    if (fields.length) return only(text, fields);
+    return full ? text : compact(text, skip);
+  }
+  // An answer as an agent with little room can read it. Routes answer with the
+  // rows first and the count last, long page text in every row, and health
+  // reports beside them: cut anywhere, the count is gone and the rows are
+  // half a list. Here the plain values (total, page) come first, each row
+  // loses its empty values and has long text shortened, and when the rows
+  // still do not fit, as many whole rows as fit are given with a line saying
+  // how many more there are. full=1 gives the answer untouched.
+  const COMPACT_CHARS = 6000;
+  function compact(text, skip = 0) {
+    if (text.length <= 1500 && !skip) return text;
+    let d;
+    try { d = JSON.parse(text); } catch { return text; }
+    if (!d || typeof d !== 'object' || Array.isArray(d)) return text;
+    const short = v => (typeof v === 'string' && v.length > 140 ? v.slice(0, 137) + '...' : v);
+    const row = r => Object.fromEntries(Object.entries(r)
+      .filter(([, v]) => v !== null && v !== '' && !(Array.isArray(v) && !v.length) && (typeof v !== 'object' || JSON.stringify(v).length <= 200))
+      .map(([k, v]) => [k, short(v)]));
+    const out = {}, lists = [], leftOut = [];
+    for (const [k, v] of Object.entries(d)) {
+      if (Array.isArray(v) && v.length && v.every(x => x && typeof x === 'object' && !Array.isArray(x))) lists.push([k, v]);
+      else if (v === null || typeof v !== 'object') out[k] = short(v);
+      else if (JSON.stringify(v).length <= 400) out[k] = v;
+      else leftOut.push(k);
+    }
+    if (leftOut.length) out.leftOut = leftOut;
+    for (const [k, rows] of lists) {
+      const room = Math.max(600, Math.floor((COMPACT_CHARS - JSON.stringify(out).length) / lists.length));
+      const kept = [];
+      let used = 0;
+      for (const r of rows.slice(skip)) {
+        const one = row(r);
+        used += JSON.stringify(one).length + 1;
+        if (used > room && kept.length) break;
+        kept.push(one);
+      }
+      const through = Math.min(rows.length, skip + kept.length);
+      out[k + 'Count'] = rows.length;
+      // The whole list is the answer. When it does not fit at once, the agent
+      // is told exactly how to read the rest, never left with part of it.
+      if (through < rows.length) out[k + 'Note'] = `Rows ${skip + 1} to ${through} of ${rows.length} are below. This is NOT the whole list. Call api_get again with the same path and query plus skip=${through} to read the next rows, and repeat until you have all ${rows.length}.`;
+      else if (skip) out[k + 'Note'] = `Rows ${skip + 1} to ${through} of ${rows.length} are below. That is the end of the list.`;
+      out[k] = kept;
+    }
+    return JSON.stringify(out);
   }
   // A route's full answer can be tens of thousands of characters: forty-odd
   // keys a row and long health reports beside them. An agent with little room
