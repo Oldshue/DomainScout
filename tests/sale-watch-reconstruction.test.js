@@ -342,6 +342,25 @@ test('a name on a buyer\'s nameservers with nothing built yet is looked at again
   assert.equal(out.nextProbeAt, '2026-11-25');
 });
 
+test('a name off its seller with no site yet keeps being looked at: every 3 days for 60 days, then weekly', async () => {
+  // computefactory.com: left Afternic, nothing built at its last look, a live business with the next look a month away.
+  const db = buildDb();
+  const inspectAt = left => async () => ({ tier: 'suspected', reportDate: left, buyerNameservers: ['ns1.vercel-dns.com', 'ns2.vercel-dns.com'], discovery: { structurallyMoved: true, parentDelegation: { nameservers: ['ns1.vercel-dns.com'] } } });
+  const hours = async (domain, left, probeCount, now) => {
+    const row = insertCandidateRow(db, { domain, probe_count: probeCount });
+    const outcome = await probeCandidate(db, row, { inspect: inspectAt(left), now });
+    return (Date.parse(outcome.nextProbeAt) - Date.parse(now)) / 3600000;
+  };
+  assert.equal(await hours('week3.com', '2026-11-08', 5, '2026-11-28T12:00:00Z'), 72, 'day 20: not 30 days away');
+  assert.equal(await hours('month4.com', '2026-08-01', 6, '2026-11-28T12:00:00Z'), 168, 'day 119: weekly');
+  assert.equal(await hours('old.com', '2026-01-01', 6, '2026-11-28T12:00:00Z'), 720, 'past 180 days: the long ladder');
+  assert.equal(await hours('fresh.com', '2026-11-27', 0, '2026-11-28T12:00:00Z'), 24, 'the first follow-up is still the next day');
+  // A name still on registrar-default DNS has nothing to watch for: the ladder stands.
+  const limboRow = insertCandidateRow(db, { domain: 'limbo2.com', probe_count: 5 });
+  const limbo = await probeCandidate(db, limboRow, { inspect: async () => ({ tier: 'suspected', reportDate: '2026-11-08', buyerNameservers: ['ns37.domaincontrol.com', 'ns38.domaincontrol.com'], discovery: { structurallyMoved: true, parentDelegation: { nameservers: ['ns37.domaincontrol.com'] } } }), now: '2026-11-28T12:00:00Z' });
+  assert.equal((Date.parse(limbo.nextProbeAt) - Date.parse('2026-11-28T12:00:00Z')) / 3600000, 720);
+});
+
 test('probe priority: a sale with a built site is re-checked first; a likely-sale with no site takes its turn', () => {
   const built = { classification: 'likely-sale', discovery: { buyerUse: true, homepage: { title: 'Trace: Own your compute.' } } };
   const quiet = { classification: 'likely-sale', discovery: { movement: { cohortSize: 1, currentClass: 'registrar' } } };

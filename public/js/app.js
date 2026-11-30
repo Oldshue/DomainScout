@@ -3291,8 +3291,8 @@ const app = {
 
   // Sale Watch is one list: names that sold or probably sold, newest first
   // (GET /api/sale-watch/daily?scope=ledger&verdict=sold). A sale is a name that
-  // left a seller and now runs a built site, or a reported sale; the page lists
-  // those and nothing else. It has a search box and a period.
+  // left a seller and now runs a built site: the sales nobody reports. The page
+  // lists those and nothing else. It has a search box and a period.
   // Period: 90 days (default) or 30, saved across reloads.
   _saleWatchWindow() {
     try { const w = Number(localStorage.getItem('saleWatchWindow')); return [30, 90].includes(w) ? w : 90; } catch (_) { return 90; }
@@ -3430,7 +3430,7 @@ const app = {
   // What the evidence says happened, in a few words (every listed name is a sale).
   _saleWatchWhy(row) {
     const what = ({
-      'reported-sale': 'Reported sale', 'transferred-and-built': 'Left its seller, changed registrar and runs a site', 'likely-sale': 'Left its seller and runs a site',
+      'transferred-and-built': 'Left its seller, changed registrar and runs a site', 'likely-sale': 'Left its seller and runs a site',
     })[row.classification] || 'Left its seller and runs a site';
     return row.dest ? `${what} · now at ${row.dest}` : what;
   },
