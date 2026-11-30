@@ -131,3 +131,18 @@ test('the page has a search box and two periods; no option adds leads or unconfi
   // Phone: the row is two lines, name and date on the first.
   assert.match(css, /@media \(max-width: 640px\) \{[\s\S]*\.sale-watch-ledger-row\.sale-watch-sale \{ grid-template-columns: minmax\(0, 1fr\) auto;/);
 });
+
+test('names not yet re-judged under the current rule are held back, and the count never includes them', async () => {
+  const byWord = { inference: page([sold('highinference.com', '2026-11-13')], { heldForRules: 18, search: { matchCounts: { sold: 19 }, capped: false } }) };
+  const { app, el } = loadFrontend({ respond: url => byWord[new URL(url, 'http://x').searchParams.get('q')] || page([sold('alpha.com', '2026-11-29')], { heldForRules: 40 }) });
+  await app.loadSaleWatchSales();
+  await flush();
+  assert.equal(el('sale-watch-subtitle').textContent, 'Names sold, past 90 days, newest first', 'no total while names are held');
+  assert.match(el('sale-watch-daily').innerHTML, /id="sale-watch-held">40 older names are being re-checked against the current sale rule/);
+  app._saleWatchQuery = 'inference';
+  app._saleWatchSales = null;
+  await app.loadSaleWatchSales();
+  await flush();
+  assert.equal(el('sale-watch-subtitle').textContent, '1 name sold with “inference”, past 90 days');
+  assert.deepEqual(names(el('sale-watch-daily').innerHTML), ['highinference.com']);
+});

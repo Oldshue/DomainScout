@@ -3374,31 +3374,35 @@ const app = {
         // 5,000 names) and merges them: a name with two of the words is listed once.
         const perWord = await Promise.all(words.map(async word => {
           const rows = [];
-          let total = 0;
           let capped = false;
+          let held = 0;
           let at = '';
           for (let page = 0; page < 25; page += 1) {
             const body = await this._saleWatchFetchPage(winDays, verdicts, word, at);
             if (body.pending) return body;
             rows.push(...rowsOf(body));
-            if (!page) { const c = body.search?.matchCounts || {}; total = Number(c.sold) || 0; capped = body.search?.capped === true; }
+            if (!page) capped = body.search?.capped === true;
+            held += Number(body.heldForRules) || 0;
             at = body.pagination?.nextCursor || '';
             if (!at) break;
           }
-          return { word, rows, total, capped };
+          return { word, rows, total: rows.length, capped, held };
         }));
         const pending = perWord.find(p => p.pending);
         if (pending) { retryMs = this._retryDelay('sales', key, pending.retryAfterMs) ?? 30000; if (status) status.textContent = 'Sale Watch is being built, retrying…'; return; }
         const byDomain = new Map();
         for (const p of perWord) for (const row of p.rows) { const have = byDomain.get(row.domain); if (have) have.words.push(p.word); else byDomain.set(row.domain, { ...row, words: [p.word] }); }
-        next = { key, rows: [...byDomain.values()], total: byDomain.size, perWord: perWord.map(p => ({ word: p.word, total: p.total })), capped: perWord.some(p => p.capped), nextCursor: null, complete: true, pages: 1 };
+        next = { key, rows: [...byDomain.values()], total: byDomain.size, perWord: perWord.map(p => ({ word: p.word, total: p.total })), capped: perWord.some(p => p.capped), held: perWord.reduce((n, p) => n + p.held, 0), nextCursor: null, complete: true, pages: 1 };
       } else {
         const body = await this._saleWatchFetchPage(winDays, verdicts, '', cursor);
         if (body.pending) { retryMs = this._retryDelay('sales', `${key}|${cursor || ''}`, body.retryAfterMs) ?? 30000; if (status) status.textContent = old?.rows?.length ? 'refreshing…' : 'Sale Watch is being built, retrying…'; return; }
         const t = body.window?.totals || {};
-        const total = body.window ? Number(t.sold) || 0 : (old?.total ?? null);
+        // While stored names are being re-judged under a new rule the window total still
+        // counts the old answers, so no total is shown until none are held back.
+        const held = (append ? old?.held || 0 : 0) + (Number(body.heldForRules) || 0);
+        const total = held ? null : body.window ? Number(t.sold) || 0 : (old?.total ?? null);
         const nextCursor = body.pagination?.nextCursor || null;
-        next = { key, rows: append ? [...(old?.rows || []), ...rowsOf(body)] : rowsOf(body), total, perWord: null, capped: false, nextCursor, complete: !nextCursor, pages: append ? (old?.pages || 1) + 1 : 1 };
+        next = { key, rows: append ? [...(old?.rows || []), ...rowsOf(body)] : rowsOf(body), total, perWord: null, capped: false, held, nextCursor, complete: !nextCursor, pages: append ? (old?.pages || 1) + 1 : 1 };
       }
       // An answer for another period, option or search never shows as current.
       if (key !== this._saleWatchKey()) return;
@@ -3452,7 +3456,7 @@ const app = {
     if (subtitle) {
       if (!data) subtitle.textContent = `Past ${winDays} days: loading…`;
       else if (words.length) subtitle.textContent = `${num(data.total)} name${data.total === 1 ? '' : 's'} ${kind} with ${wordList}, past ${winDays} days${data.perWord && data.perWord.length > 1 ? ` (${data.perWord.map(p => `${p.word} ${num(p.total)}`).join(' · ')})` : ''}`;
-      else subtitle.textContent = `${data.total == null ? '' : `${num(data.total)} names `}${kind}, past ${winDays} days, newest first`;
+      else subtitle.textContent = `${data.total == null ? 'Names' : `${num(data.total)} names`} ${kind}, past ${winDays} days, newest first`;
     }
     if (!data) { host.innerHTML = '<div class="sale-watch-empty">Loading sales…</div>'; return; }
     const sort = this._saleWatchSort();
@@ -3479,7 +3483,8 @@ const app = {
       return `<div class="sale-watch-ledger-row sale-watch-sale" role="row" data-domain="${esc(row.domain)}" data-verdict="${esc(row.verdict)}"><span class="sale-watch-sale-name"><a class="sale-watch-name" href="https://${esc(row.domain)}/" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">${esc(row.domain)}</a></span><span class="sale-watch-sale-length">${label(row.domain).length}</span><span class="sale-watch-sale-date" title="${esc(row.day)}">${esc(this._saleWatchDate(row.day))}</span><span class="sale-watch-ledger-why">${esc(this._saleWatchWhy(row))}</span>${evidence}</div>`;
     }).join('');
     const empty = rows.length ? '' : `<div class="sale-watch-empty">${words.length ? `No name with ${esc(wordList)} ${kind} in the past ${winDays} days.${winDays < 90 ? ' Try 90 days.' : ''}` : `No name ${kind} in the past ${winDays} days yet.`}</div>`;
-    const note = data.capped ? '<p class="sale-watch-sales-note">A word matched more than 5,000 names; the newest 5,000 are listed.</p>' : '';
+    const note = (data.capped ? '<p class="sale-watch-sales-note">A word matched more than 5,000 names; the newest 5,000 are listed.</p>' : '')
+      + (data.held ? `<p class="sale-watch-sales-note" id="sale-watch-held">${num(data.held)} older name${data.held === 1 ? ' is' : 's are'} being re-checked against the current sale rule and ${data.held === 1 ? 'is' : 'are'} not listed until ${data.held === 1 ? 'it passes' : 'they pass'}.</p>` : '');
     host.innerHTML = (rows.length ? header + list : '') + empty + note + '<div id="sale-watch-daily-more" class="sale-watch-daily-more"></div>';
     const sentinel = document.getElementById('sale-watch-daily-more');
     this._saleWatchObserver?.disconnect?.();
