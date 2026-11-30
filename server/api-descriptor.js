@@ -511,7 +511,7 @@ function llmsText(baseUrl) {
 const ASKS = {
   "/api/auction-top": "Top names at auction by extensions taken. Example: venue=namecheap&tld=ai&when=tomorrow",
   "/api/domains": "Everything listed at auction, in closeouts or expiring (GoDaddy, Namecheap, Dynadot), searched, filtered and sorted. Not for new registrations (use /api/universe/search) or sites that went live (use /api/public/live-sites).",
-  "/api/live-keywords": "What the sites that went live on one day in one extension are about, keywords already counted. Example: zone=ai",
+  "/api/live-keywords": "Keyword breakdown of the sites that went live on one day in one extension: the words in their names and on their pages, already counted. One call is the whole answer. Example: zone=ai",
   "/api/stats": "How many names each inventory stream holds right now.",
   "/api/name-research": "Names containing a word, ranked by how many extensions each is registered in. Example: term=inference",
   "/api/tlds-check": "Which extensions one name is registered in. Example: baseName=openinference",
@@ -543,7 +543,7 @@ const ASKS = {
   "/api/health": "Whether DomainScout is up.",
   "/api/zone-tlds-batch": "Which extensions up to 500 names are registered in, in one request.",
   "/api/dns-taken-batch": "Live check of whether given domains are registered.",
-  "/api/public/live-sites": "Sites that went live recently (newly launched websites), newest first; search by any text or by name only. Example: q=compute&in=name&window=2d"
+  "/api/public/live-sites": "Which sites went live recently (newly launched websites), newest first; search by any text or by name only. Example: q=compute&in=name&window=2d. For a keyword breakdown or what they are about, use /api/live-keywords instead."
 };
 for (const endpoint of ENDPOINTS) if (ASKS[endpoint.path]) endpoint.ask = ASKS[endpoint.path];
 
