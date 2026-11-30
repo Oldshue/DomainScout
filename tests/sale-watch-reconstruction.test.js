@@ -319,6 +319,38 @@ test('runDailyUniversePass never invokes the real network enumerateForSaleUniver
 
 // ── probeCandidate ───────────────────────────────────────────────────────────
 
+test('a name on a buyer\'s nameservers with nothing built yet is looked at again the next day, then on a widening schedule', async () => {
+  // tracecompute.com answered 404 the day it left its seller and was a live business days later.
+  const db = buildDb();
+  let row = insertCandidateRow(db, { domain: 'tracefixture.com' });
+  const inspect = async () => ({ tier: 'ruled-out', buyerNameservers: ['ns-1414.awsdns-48.org', 'ns-279.awsdns-34.com'], discovery: { structurallyMoved: true, parentDelegation: { nameservers: ['ns-1414.awsdns-48.org'] }, homepage: { error: '404 Not Found' } } });
+  const hoursToNext = [];
+  let at = Date.parse('2026-11-18T12:00:00Z');
+  for (let probe = 0; probe < 4; probe += 1) {
+    const outcome = await probeCandidate(db, row, { inspect, now: new Date(at).toISOString() });
+    assert.equal(outcome.state, 'probing');
+    hoursToNext.push((Date.parse(outcome.nextProbeAt) - at) / 3600000);
+    at = Date.parse(outcome.nextProbeAt);
+    row = db.prepare('SELECT * FROM sale_watch_candidates WHERE domain = ?').get('tracefixture.com');
+  }
+  assert.deepEqual(hoursToNext, [24, 24, 48, 72]);
+
+  // A registrar-default or parking destination keeps the slow ladder: nothing is being built there.
+  const slow = insertCandidateRow(db, { domain: 'limbofixture.com' });
+  const limbo = async () => ({ tier: 'ruled-out', buyerNameservers: ['ns37.domaincontrol.com', 'ns38.domaincontrol.com'], discovery: { structurallyMoved: true, parentDelegation: { nameservers: ['ns37.domaincontrol.com'] } } });
+  const out = await probeCandidate(db, slow, { inspect: limbo, now: '2026-11-18T12:00:00Z' });
+  assert.equal(out.nextProbeAt, '2026-11-25');
+});
+
+test('probe priority: a sale with a built site is re-checked first; a likely-sale with no site takes its turn', () => {
+  const built = { classification: 'likely-sale', discovery: { buyerUse: true, homepage: { title: 'Trace: Own your compute.' } } };
+  const quiet = { classification: 'likely-sale', discovery: { movement: { cohortSize: 1, currentClass: 'registrar' } } };
+  const { movementShapePriority } = require('../server/sale-watch-reconstruction');
+  assert.equal(movementShapePriority(built, 'detected'), -1);
+  assert.notEqual(movementShapePriority(quiet, 'detected'), -1);
+  assert.equal(movementShapePriority({ discovery: { movement: { cohortSize: 1, currentClass: 'hosting' } } }, 'probing'), 1, 'a small move to hosting DNS is near the front');
+});
+
 test('probable acquisition remains scheduled for continuing observation', async () => {
   const db = buildDb();
   const row = insertCandidateRow(db, { domain: 'probable.com' });
@@ -1918,12 +1950,13 @@ test('runProbeWave whose ingest fails still runs rdapSweep, transferScreen, prob
 
 // ── 2026-11-07: held likely-sale verdicts are re-probed first ────────────────
 
-test('a held likely-sale gets top re-probe priority and is never held behind the historical-departure tier', () => {
-  assert.equal(movementProbePriority({ classification: 'likely-sale', sellerNameservers: ['ns1.dan.com'], buyerNameservers: ['ns1.host.example'] }, 'exited'), -1);
+test('a held sale (built site) gets top re-probe priority and is never held behind the historical-departure tier', () => {
+  const builtSite = { buyerUse: true, homepage: { title: 'A business on the name' } };
+  assert.equal(movementProbePriority({ classification: 'likely-sale', sellerNameservers: ['ns1.dan.com'], buyerNameservers: ['ns1.host.example'], discovery: builtSite }, 'exited'), -1);
   assert.equal(movementProbePriority({ classification: 'expiration' }, 'exited'), 5, 'expiry still ranks worst');
   const db = buildDb();
   insertCandidateRow(db, { domain: 'ordinary-reprobe.com', state: 'exited', probe_count: 1, next_probe_at: '2026-09-10', exit_observed_day: '2026-09-15', evidence_json: JSON.stringify({ discovery: { movement: { cohortSize: 1, currentClass: 'hosting' } } }) });
-  insertCandidateRow(db, { domain: 'held-likely-sale.com', last_stream: 'historical-departure', state: 'exited', probe_count: 2, next_probe_at: '2026-09-10', exit_observed_day: '2026-09-01', evidence_json: JSON.stringify({ classification: 'likely-sale', sellerNameservers: ['ns1.dan.com'], buyerNameservers: ['ns1.host.example'] }) });
+  insertCandidateRow(db, { domain: 'held-likely-sale.com', last_stream: 'historical-departure', state: 'exited', probe_count: 2, next_probe_at: '2026-09-10', exit_observed_day: '2026-09-01', evidence_json: JSON.stringify({ classification: 'likely-sale', sellerNameservers: ['ns1.dan.com'], buyerNameservers: ['ns1.host.example'], discovery: { buyerUse: true, homepage: { title: 'A business on the name' } } }) });
   insertCandidateRow(db, { domain: 'historical-other.com', last_stream: 'historical-departure', state: 'exited', probe_count: 2, next_probe_at: '2026-09-10', exit_observed_day: '2026-09-01', evidence_json: JSON.stringify({ classification: 'unconfirmed-move' }) });
   const order = selectDueCandidates(db, { now: '2026-09-16T12:00:00Z', limit: 10 }).map(r => r.domain);
   assert.equal(order[0], 'held-likely-sale.com');

@@ -155,7 +155,7 @@ test('adjudicator: a shared-DNS destination is never turned back into moved', ()
   // With evidence it follows the existing rules.
   const at = n => `${daysAgo(n)}T10:00:00Z`;
   const transferred = { rdap: { checkedAt: new Date().toISOString(), transferAt: at(7), events: [{ action: 'transfer', date: at(7) }], statuses: [], registrar: 'GoDaddy.com, LLC' } };
-  assert.deepEqual(verdictOf(entry('gd.com', GODADDY, 8, { discovery: transferred })), { verdict: 'sold', classification: 'likely-sale', basis: 'transfer' });
+  assert.deepEqual(verdictOf(entry('gd.com', GODADDY, 8, { discovery: transferred })), { verdict: 'lead', classification: 'likely-sale', basis: 'transfer' }, 'a transfer alone is a lead: no built site');
   // Inside the 21-day window after its registration anniversary, no transfer, no built site: expired.
   const anniversary = new Date(Date.now() - 13 * 86400000); anniversary.setUTCFullYear(anniversary.getUTCFullYear() - 3);
   const lapsed = { rdap: { checkedAt: new Date().toISOString(), events: [{ action: 'registration', date: anniversary.toISOString() }], statuses: [] } };

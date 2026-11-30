@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { websitePurpose, rdapEvidence, assessSaleEntry, destinationIdentity, matchesSaleView, isAlphaEntry, evidenceRank, VERSION } = require('../server/sale-watch-evidence');
+const { websitePurpose, rdapEvidence, assessSaleEntry, destinationIdentity, matchesSaleView, isAlphaEntry, evidenceRank, ledgerVerdict, VERSION } = require('../server/sale-watch-evidence');
 const { inspectHomepage } = require('../server/sale-watch-discovery');
 const { readSaleWatchLedger } = require('../server/sale-watch');
 const { mergeDiscoveryHistory } = require('../scripts/update-sale-watch-sales');
@@ -125,10 +125,10 @@ test('loading, multilingual construction and host welcome pages are the transfer
   const result=assessSaleEntry(e,{now});assert.equal(result.classification,'likely-sale',title);assert.equal(result.assessment.basis,'transfer',title);assert.equal(result.assessment.buyerUse,false,title);
  }
 });
-test('unrelated branding at the exact domain is still the marketplace transfer footprint with a dated transfer; without one it stays unconfirmed',()=>{
+test('a business under another brand name on the exact domain is the name in use: sold with or without a dated transfer',()=>{
  const e=entry();e.discovery.homepage.title='Another Brand — online games';e.discovery.sameHost=true;e.discovery.rdap.transferAt='2026-09-04';
- const result=assessSaleEntry(e,{now});assert.equal(result.classification,'likely-sale');assert.equal(result.assessment.basis,'transfer');assert.equal(result.assessment.identity.aligned,false);assert.ok(result.assessment.counterEvidence.some(x=>x.includes('branding')));
- delete e.discovery.rdap.transferAt;assert.equal(assessSaleEntry(e,{now}).classification,'unconfirmed-move');
+ const result=assessSaleEntry(e,{now});assert.equal(result.classification,'likely-sale');assert.equal(result.assessment.identity.sameHostSite,true);assert.equal(result.assessment.identity.aligned,true);assert.equal(result.assessment.buyerUse,true);assert.equal(ledgerVerdict(result),'sold');
+ delete e.discovery.rdap.transferAt;const noTransfer=assessSaleEntry(e,{now});assert.equal(noTransfer.classification,'acquisition-candidate');assert.equal(ledgerVerdict(noTransfer),'sold');
 });
 test('matching branded redirects and primary headings preserve positive acquisition evidence',()=>{
  const e=entry();e.discovery.homepage.finalUrl='https://workbench.net';e.discovery.homepage.title='Team planning tools';e.discovery.rdap.transferAt='2026-09-04';

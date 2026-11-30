@@ -82,8 +82,8 @@ test('reproduction: a seller departure with no transfer record and no site is in
 
 test('every classification maps to exactly one verdict group; a name that never left a seller has none', () => {
   const groups = {
-    sold: ['likely-sale', 'transferred-and-built', 'transfer-completed', 'reported-sale'],
-    lead: ['acquisition-candidate', 'seller-departure', 'transfer-in-progress'],
+    sold: ['reported-sale'],
+    lead: ['likely-sale', 'transferred-and-built', 'transfer-completed', 'acquisition-candidate', 'seller-departure', 'transfer-in-progress'],
     moved: ['platform-destination', 'lander-migration'],
     expired: ['expiration'],
     unknown: ['unconfirmed-move', 'registry-hold'],
@@ -97,6 +97,12 @@ test('every classification maps to exactly one verdict group; a name that never 
       assert.ok(ledger.CLASSIFICATIONS.includes(classification), `${classification} has a stored code`);
     }
   }
+  // An actual sale: the name left a seller and a built site runs on it. Without the site it is a lead.
+  for (const classification of groups.lead) {
+    assert.equal(evidence.ledgerVerdict({ classification, sellerNameservers: seller, assessment: { buyerUse: true } }), 'sold', `${classification} with a built site`);
+    assert.equal(evidence.ledgerVerdict({ classification, sellerNameservers: seller, assessment: { buyerUse: false } }), 'lead', `${classification} without one`);
+  }
+  for (const classification of ['unconfirmed-move', 'portfolio-kit', 'expiration', 'lander-migration']) assert.notEqual(evidence.ledgerVerdict({ classification, sellerNameservers: seller, assessment: { buyerUse: true } }), 'sold', classification);
   assert.equal(evidence.ledgerVerdict({ classification: 'likely-sale', sellerNameservers: ['ns01.domaincontrol.com'] }), null, 'registrar-default origin is not a seller departure');
   assert.equal(evidence.ledgerVerdict({ classification: 'likely-sale', sellerNameservers: [] }), null);
   assert.equal(evidence.ledgerVerdict({ classification: 'no-seller-origin', sellerNameservers: seller }), null);
@@ -109,7 +115,7 @@ test('every classification maps to exactly one verdict group; a name that never 
 
 test('the ledger holds every stored verdict at once: sold, lead, unknown, portfolio, expired; one row per name', () => {
   const db = buildDb();
-  insertCandidate(db, departure('modalinference.com', 20, { currentClass: 'registrar', after: ['ns01.domaincontrol.com', 'ns02.domaincontrol.com'] })); // off-market 20 days -> likely-sale
+  insertCandidate(db, departure('modalinference.com', 20, { discovery: { buyerUse: true, homepage: { active: true, status: 200, title: 'Modal Inference: serverless GPUs', finalUrl: 'https://modalinference.com/' } } })); // left its seller, a built site runs on it -> sold
   insertCandidate(db, departure('obsidianinference.com', 1)); // fresh departure -> seller-departure (lead)
   insertCandidate(db, departure('inferencesoc.com', 8)); // unconfirmed
   insertCandidate(db, departure('batchinference.com', 8, { cohortSize: 40 })); // portfolio-kit
@@ -160,15 +166,15 @@ test('a verdict change moves the row; a deleted candidate leaves the ledger; cou
   assert.deepEqual(names(read(db, { verdict: 'unknown' })), ['modalinference.com'], 'day 13: not yet off-market for 14 days');
   const firstId = db.prepare('SELECT ledger_id AS id FROM sale_watch_assessments').get().id;
 
-  // Two days later the 14-day off-market rule makes it a likely sale.
+  // Two days later the 14-day off-market rule makes it a lead (no site was built, so not a sale).
   const later = new Date(NOW.getTime() + 2 * 86400000);
   store.storeAssessmentsSync(db, { now: later });
   const rows = db.prepare(`SELECT id, verdict FROM ${ledger.TABLE}`).all();
   assert.equal(rows.length, 1, 'one row per name');
-  assert.equal(ledger.VERDICTS[rows[0].verdict], 'sold');
+  assert.equal(ledger.VERDICTS[rows[0].verdict], 'lead');
   assert.notEqual(rows[0].id, firstId);
-  assert.deepEqual(db.prepare(`SELECT n0, n4 FROM ${ledger.DAYS_TABLE} WHERE dayn = ?`).get(dayn), { n0: 1, n4: 0 });
-  assert.deepEqual(db.prepare(`SELECT word, n0, n4 FROM ${ledger.WORDS_TABLE} ORDER BY word`).all(), [{ word: 'inference', n0: 1, n4: 0 }, { word: 'modal', n0: 1, n4: 0 }]);
+  assert.deepEqual(db.prepare(`SELECT n0, n1, n4 FROM ${ledger.DAYS_TABLE} WHERE dayn = ?`).get(dayn), { n0: 0, n1: 1, n4: 0 });
+  assert.deepEqual(db.prepare(`SELECT word, n1, n4 FROM ${ledger.WORDS_TABLE} ORDER BY word`).all(), [{ word: 'inference', n1: 1, n4: 0 }, { word: 'modal', n1: 1, n4: 0 }]);
 
   // Re-assessing with nothing changed writes nothing new.
   db.prepare("UPDATE sale_watch_assessments SET dirty = 1").run();
@@ -535,7 +541,7 @@ test('the indexer worker pass maintains the ledger; the read worker serves the t
 });
 
 test('the evidence VERSION is bumped so the worker rebuilds every stored row with the current rules', () => {
-  assert.equal(evidence.VERSION, 'sale-evidence-v20');
+  assert.equal(evidence.VERSION, 'sale-evidence-v21');
   const db = buildDb();
   insertCandidate(db, departure('matrixinference.com', 8));
   store.storeAssessmentsSync(db, { now: NOW });
@@ -544,7 +550,7 @@ test('the evidence VERSION is bumped so the worker rebuilds every stored row wit
   db.prepare(`DELETE FROM ${ledger.TABLE}`).run();
   const again = store.storeAssessmentsSync(db, { now: NOW });
   assert.equal(again.assessed, 1);
-  assert.equal(db.prepare('SELECT version FROM sale_watch_assessments').get().version, 'sale-evidence-v20');
+  assert.equal(db.prepare('SELECT version FROM sale_watch_assessments').get().version, 'sale-evidence-v21');
   assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM ${ledger.TABLE}`).get().n, 1);
   db.close();
 });

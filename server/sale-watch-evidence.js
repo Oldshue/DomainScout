@@ -18,7 +18,7 @@ const DAY = 86400000;
 // volume-learned platform never includes registrar-default or ordinary shared
 // hosting DNS, and a re-admitted departure is not called a likely sale before
 // it has been checked once.
-const VERSION = 'sale-evidence-v20';
+const VERSION = 'sale-evidence-v21';
 // A name that leaves seller DNS within this many days after its registration
 // anniversary, with no registrar transfer and no built site, lapsed: the
 // registrar pulled the marketplace nameservers when the term ended.
@@ -61,7 +61,7 @@ function websitePurpose({ html = '', title = '', finalUrl = '', status = 200, ho
   const campaign = /(?:portfolio_landers|domain_redirect)/i.test(finalUrl);
   const accessWall = /\b(?:cloudflare access|authentication required|login required|please (?:log|sign) in to continue|sign in to continue|401 unauthorized|access restricted|this site is password protected)\b/i.test(text.slice(0, 3000));
   const challenge = accessWall || /\b(?:access denied|checking your browser|just a moment|verify you are human|403 forbidden|404 not found|website not found|enable javascript and cookies|security verification)\b/i.test(text.slice(0, 3000));
-  const placeholder = /^(?:home|my wordpress|hello world|welcome|index of|default web site page|loading[.!… ]*|redirecting[.!… ]*|placeholder(?: .*|$)|welcome to [a-z0-9.-]+!?|apache2? .*default page|cyberpanel installed|default web page|it works!?|apache2? (?:ubuntu|debian )?default page|test page for the (?:apache|nginx).*|welcome to (?:nginx|caddy|litespeed|openresty|apache)!?|plesk (?:default|obsidian).*|cpanel|website is under construction|default backend|hostinger website builder|site not found|this site can.?t be reached|domain default page|your website is ready|useable site|home \| [a-z0-9]+|[a-z0-9]+ site)$/i.test(title.trim()) || /\b(?:coming soon|under construction|site is being built|nothing here yet|future home of|website is coming|site en construction|en construcci[oó]n|em constru[cç][aã]o|website in aanbouw|seite im aufbau)\b/i.test(text.slice(0, 3000));
+  const placeholder = /^(?:home|my wordpress(?: blog| site)?|hello world!?|welcome|index of\b.*|account suspended.*|suspended|untitled(?: page| document)?|new site|blog|test|vercel|netlify|github pages|maintenance.*|site (?:is )?(?:under|down for) maintenance.*|not found|error\b.*|default web site page|loading[.!… ]*|redirecting[.!… ]*|placeholder(?: .*|$)|welcome to [a-z0-9.-]+!?|apache2? .*default page.*|cyberpanel installed|default web page|it works!?|apache2? (?:ubuntu|debian )?default page|test page for the (?:apache|nginx).*|welcome to (?:nginx|caddy|litespeed|openresty|apache)!?|plesk (?:default|obsidian).*|cpanel|website is under construction|default backend|hostinger website builder|site not found|this site can.?t be reached|domain default page|your website is ready|useable site|home \| [a-z0-9]+|[a-z0-9]+ site)$/i.test(title.trim()) || /\b(?:coming soon|under construction|site is being built|nothing here yet|future home of|website is coming|site en construction|en construcci[oó]n|em constru[cç][aã]o|website in aanbouw|seite im aufbau)\b/i.test(text.slice(0, 3000));
   const description = $ ? $('meta[name="description"],meta[property="og:description"]').map((_, node) => $(node).attr('content') || '').get().join(' ') : '';
   const spam = isSpamText(text.slice(0, 4000) + ' ' + title + ' ' + description);
   const forSale = knownLander || campaign || domainSale || storefront || (offer && domainContext);
@@ -97,9 +97,20 @@ function destinationIdentity({ domain = '', title = '', finalUrl = '', brandText
   const attributed = escapedLabel && new RegExp(`^${escapedLabel}\\s+(?:by|at|from|inside)\\s+`, 'i');
   const attributedBrand = !!(!redirectAligned && finalHost && finalHost !== String(domain).toLowerCase().replace(/^www\./, '')
     && (attributed.test(String(title || '').trim()) || attributed.test(String(brandText || '').trim())));
+  // A site served on the name itself is that name in use, whatever the business
+  // calls itself: "Trace: Own your compute." on tracecompute.com, "… | COMPUTER
+  // QUEST" on computequest.com, "… | DemoCompute.com" on democompute.com all
+  // failed the spelled-out-label test above. The title must say something
+  // beyond the domain (a bare domain or a "<domain> - …" host template is a
+  // placeholder, judged elsewhere). A redirect to another host still needs
+  // its brand to match.
+  const ownHost = String(domain).toLowerCase().replace(/^www\./, '');
+  const beyondDomain = withoutDomain(title).replace(/[\s|\-–—:·•,.!]+/g, ' ').trim();
+  const genericTemplate = /^(?:latest (?:articles|posts|news)(?: from)?|recent (?:articles|posts)(?: from)?|welcome(?: to)?|home(?: ?page)?(?: of)?|official (?:site|website)(?: of)?|blog|news|index|website|site|just another wordpress site)$/i.test(beyondDomain);
+  const sameHostSite = !!(finalHost && finalHost.replace(/^www\./, '') === ownHost && !templateTitle && !genericTemplate && compact(beyondDomain).length >= 6);
   const safeTitleAligned = attributedBrand ? false : titleAligned;
   const safeHeadingAligned = attributedBrand ? false : headingAligned;
-  return { aligned: safeTitleAligned || safeHeadingAligned || redirectAligned, titleAligned: safeTitleAligned, headingAligned: safeHeadingAligned, redirectAligned, finalHost, templateTitle, attributedBrand };
+  return { aligned: safeTitleAligned || safeHeadingAligned || redirectAligned || sameHostSite, sameHostSite, titleAligned: safeTitleAligned, headingAligned: safeHeadingAligned, redirectAligned, finalHost, templateTitle, attributedBrand };
 }
 
 /** YYYY-MM-DD of the earliest stored RDAP event with this action, or null. */
@@ -284,7 +295,10 @@ function assessSaleEntry(entry, { now = new Date(), previous = null, learnedPlat
   const registrarOrigin = d.registrarOrigin === true;
   const identity = destinationIdentity({domain:entry.domain,title:hp.title || entry.buyerTitle,finalUrl:hp.finalUrl || entry.buyerUrl,brandText:hp.brandText || ''});
   const parkingOrigin = delegation.parkingOrigin;
-  const buyerUse = moved && d.buyerUse === true && identity.aligned && !hp.error && !hp.placeholder && !['placeholder','unavailable','unknown'].includes(hp.purpose?.kind) && purpose.kind === 'operating' && !forSale && !expiration && !delegation.suspended;
+  // The probe's own flags were set under the identity test of its day; a stored
+  // probe that saw an operating page on the name (weakBuyerUse) is re-read here
+  // under the current test, so a rule change re-judges it without a new probe.
+  const buyerUse = moved && (d.buyerUse === true || d.weakBuyerUse === true) && identity.aligned && !hp.error && !hp.placeholder && !['placeholder','unavailable','unknown'].includes(hp.purpose?.kind) && purpose.kind === 'operating' && !forSale && !expiration && !delegation.suspended;
   const marketplaceOrigin = delegation.sellerOrigin === true;
   const recentTransfer14 = !!(transferredAt && sameDayWindow(transferredAt, observedDepartureDate, 14));
   const transferNearDeparture = recentTransfer14 || pending || registrarChanged || recordedRegistrarChange;
@@ -330,9 +344,9 @@ function assessSaleEntry(entry, { now = new Date(), previous = null, learnedPlat
   else if (marketplaceOrigin && moved && transferNearDeparture && cleanDestination && !relisted) { tier = 'probable'; classification = 'likely-sale'; basis = 'transfer'; reason = 'Left marketplace DNS and the registry recorded a transfer to another registrar within 14 days. Buyer use is not required: the control change is the sale footprint. Owner consolidation across registrars remains possible.'; }
   else if (moved && (entry.sellerNameservers || []).length > 0 && !registrarOrigin && buyerUse && !bulkMigration && !bulkAdoption && (recentTransfer || registrarChanged || recordedRegistrarChange) && !relisted) { tier = 'probable'; classification = 'likely-sale'; basis = 'built'; reason = 'Seller-DNS departure and operating use are corroborated by a dated registrar transfer. A same-owner transfer or owner development remains possible; payment and ownership are not confirmed.'; }
   else if (offMarketQuiet) { tier = 'probable'; classification = 'likely-sale'; basis = 'off-market'; reason = `Left marketplace DNS for registrar-default or hosting nameservers in a small cohort and stayed off-market for ${daysSinceDeparture} days with no relisting or expiry. A same-registrar account transfer (marketplace fast transfer) leaves exactly this footprint; a withdrawn listing usually reappears on another marketplace instead.`; }
-  else if (registrarOrigin && moved && buyerUse && (recentTransfer || registrarChanged || recordedRegistrarChange) && !bulkMigration && !bulkAdoption && !stale) { tier = 'suspected'; classification = 'transferred-and-built'; reason = 'The name changed registrar near its move off registrar-default DNS and now serves an operating site under its own brand. No marketplace listing was observed, so this may be a private sale or an owner consolidating registrars; treat as a lead, not a confirmed sale.'; }
+  else if (registrarOrigin && moved && buyerUse && (recentTransfer || registrarChanged || recordedRegistrarChange) && !bulkMigration && !bulkAdoption) { tier = 'suspected'; classification = 'transferred-and-built'; reason = 'The name changed registrar near its move off registrar-default DNS and now serves an operating site under its own brand. No marketplace listing was observed, so this may be a private sale or an owner consolidating registrars; treat as a lead, not a confirmed sale.'; }
   else if (moved && (registrarChanged || recordedRegistrarChange || recentTransfer) && !bulkAdoption && !stale) { tier='transfer'; classification='transfer-completed'; reason=`Seller-DNS departure is followed by a registrar transfer${transfer.fromRegistrar && transfer.toRegistrar ? ` from ${transfer.fromRegistrar} to ${transfer.toRegistrar}` : ''}. An end-user acquisition is not established; continue watching the destination. Payment and ownership remain unconfirmed.`; }
-  else if (buyerUse && !registrarOrigin && !stale) { classification='acquisition-candidate'; reason='Observed seller departure followed by an operating destination. This is an unreported acquisition candidate, awaiting independent control-change evidence and follow-up; owner development is still possible.'; }
+  else if (buyerUse && !registrarOrigin) { classification='acquisition-candidate'; reason='Observed seller departure followed by an operating destination. This is an unreported acquisition candidate, awaiting independent control-change evidence and follow-up; owner development is still possible.'; }
   else if (moved && delegation.sellerOrigin && delegation.destinationObserved && !bulkMigration && !stale && sameDayWindow(observedDepartureDate, now, 3)) { classification = 'seller-departure'; reason = 'Left identifiable sale infrastructure for a destination outside known parking and landers. This is an early lead, not a sale: owner development or an uncataloged migration remains possible. Follow-up is required.'; }
   else { reason = stale ? 'Historical observation is older than 72 hours; current sale or transfer status needs rechecking.' : 'DNS departure, a matching title, mail setup or an RDAP last-change timestamp cannot establish a sale. Independent transfer or transaction evidence is missing.'; }
   if (classification !== 'reported-sale' && ['verified', 'probable', 'suspected'].includes(tier) && priorNsPresent && !priorExpiryOrigin && !hasSellerOrigin) {
@@ -375,21 +389,31 @@ function evidenceRank(entry) {
 // strength, under exactly one verdict group. The order is the display order.
 const LEDGER_VERDICTS = Object.freeze(['sold', 'lead', 'moved', 'expired', 'unknown', 'portfolio']);
 const LEDGER_VERDICT_OF = Object.freeze({
-  'reported-sale': 'sold', 'likely-sale': 'sold', 'transferred-and-built': 'sold', 'transfer-completed': 'sold',
+  'reported-sale': 'sold',
+  // Sold only with a built site (see ledgerVerdict); otherwise these are leads.
+  'likely-sale': 'lead', 'transferred-and-built': 'lead', 'transfer-completed': 'lead',
   'acquisition-candidate': 'lead', 'seller-departure': 'lead', 'transfer-in-progress': 'lead',
   'platform-destination': 'moved', 'lander-migration': 'moved',
   expiration: 'expired',
   'unconfirmed-move': 'unknown', 'registry-hold': 'unknown',
   'portfolio-kit': 'portfolio',
 });
+// An actual sale (owner rule, 2026-11-30: "actual sales, no more, no less"): the
+// name left a seller or parking nameserver AND a built site now runs on it, or
+// the sale was reported. Leaving a marketplace and staying off it, or a
+// registrar transfer alone, is not a sale: an owner pulling listings or moving
+// registrars leaves the same footprint (13 names of one owner left Afternic
+// for registrar-default DNS on 2026-11-09 and were all counted sold).
+const BUILT_SALE_CLASSIFICATIONS = Object.freeze(['likely-sale', 'transferred-and-built', 'transfer-completed', 'acquisition-candidate', 'seller-departure', 'transfer-in-progress']);
 /**
  * The ledger verdict group of an assessed entry, or null when the entry never
  * left a seller: its prior nameservers must classify as a marketplace or
  * parking host (the movement import's own departure test). No strength gate.
  */
 function ledgerVerdict(entry) {
-  const verdict = LEDGER_VERDICT_OF[entry?.classification];
+  let verdict = LEDGER_VERDICT_OF[entry?.classification];
   if (!verdict) return null;
+  if (BUILT_SALE_CLASSIFICATIONS.includes(entry.classification) && entry.assessment?.buyerUse === true) verdict = 'sold';
   const prior = Array.isArray(entry.sellerNameservers) ? entry.sellerNameservers : [];
   if (!prior.length) return null;
   const klass = classifyNameservers(prior, classifyDelegationHost).klass;
