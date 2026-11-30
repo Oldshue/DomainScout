@@ -356,11 +356,7 @@ function installMcp(app, options) {
         leftOut.push(k);
       }
     }
-    for (const [k, v] of small) out[k] = v;
-    if (leftOut.length) {
-      out.leftOut = leftOut;
-      out.leftOutNote = 'Left out to fit: ' + leftOut.join(', ') + '. Ask again with a smaller limit to get the whole answer at once.';
-    }
+    if (leftOut.length) out.leftOut = leftOut;
     return JSON.stringify(out);
   }
   // The full description of every route is tens of thousands of characters,
