@@ -222,7 +222,10 @@ function openLaunchStore(file) {
     -- two indexes above that read walked the whole table (75 s on production,
     -- with the detector's one thread doing nothing else): this index holds
     -- just the pending rows, already in order.
-    CREATE INDEX IF NOT EXISTS emitted_pending_at ON emitted(at) WHERE state = 'pending';
+    -- It carries the job too, so the read never goes back to the table: with
+    -- the file cache cold, fetching each of 11,000 jobs by key took 128 s.
+    CREATE INDEX IF NOT EXISTS emitted_pending_job ON emitted(at, job) WHERE state = 'pending';
+    DROP INDEX IF EXISTS emitted_pending_at;
     CREATE TABLE IF NOT EXISTS deferred (id INTEGER PRIMARY KEY, domain TEXT NOT NULL, zone TEXT, log TEXT, seen_at, at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
   `);
@@ -247,11 +250,11 @@ function openLaunchStore(file) {
     emitted: db.prepare('SELECT state FROM emitted WHERE domain = ?'),
     claim: db.prepare("INSERT OR IGNORE INTO emitted (domain, at, state, job) VALUES (?, ?, 'pending', ?)"),
     finish: db.prepare('UPDATE emitted SET state = ?, at = ?, job = NULL WHERE domain = ?'),
-    pending: db.prepare("SELECT domain, job FROM emitted INDEXED BY emitted_pending_at WHERE state = 'pending' ORDER BY at LIMIT ?"),
+    pending: db.prepare("SELECT domain, job FROM emitted INDEXED BY emitted_pending_job WHERE state = 'pending' ORDER BY at LIMIT ?"),
     pruneEmitted: db.prepare("DELETE FROM emitted WHERE at < ? AND state != 'pending'"),
     // The one count health takes itself: it reads only the pending rows'
     // index. Whole-table counts are taken off this thread (ct-store-counts.js).
-    counts: db.prepare("SELECT COUNT(*) AS pending FROM emitted INDEXED BY emitted_pending_at WHERE state = 'pending'"),
+    counts: db.prepare("SELECT COUNT(*) AS pending FROM emitted INDEXED BY emitted_pending_job WHERE state = 'pending'"),
     defer: db.prepare('INSERT INTO deferred (domain, zone, log, seen_at, at) VALUES (?, ?, ?, ?, ?)'),
     deferredBatch: db.prepare('SELECT id, domain, zone, log, seen_at, at FROM deferred ORDER BY id LIMIT ?'),
     deferredDrop: db.prepare('DELETE FROM deferred WHERE id <= ?'),
