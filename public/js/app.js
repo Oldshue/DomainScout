@@ -3290,8 +3290,9 @@ const app = {
   },
 
   // Sale Watch is one list: names that sold or probably sold, newest first
-  // (GET /api/sale-watch/daily?scope=ledger&verdict=sold). The page has a
-  // search box, a period and one option; nothing else changes what is listed.
+  // (GET /api/sale-watch/daily?scope=ledger&verdict=sold). A sale is a name that
+  // left a seller and now runs a built site, or a reported sale; the page lists
+  // those and nothing else. It has a search box and a period.
   // Period: 90 days (default) or 30, saved across reloads.
   _saleWatchWindow() {
     try { const w = Number(localStorage.getItem('saleWatchWindow')); return [30, 90].includes(w) ? w : 90; } catch (_) { return 90; }
@@ -3301,20 +3302,6 @@ const app = {
     const w = Number(days);
     if (![30, 90].includes(w) || w === this._saleWatchWindow()) return;
     try { localStorage.setItem('saleWatchWindow', String(w)); } catch (_) {}
-    this._saleWatchReload();
-  },
-
-  // The one option: also list leads (a name that left its seller with a strong
-  // sign of a sale, not yet confirmed). Off by default.
-  _saleWatchWithLeads() {
-    try { const v = localStorage.getItem('saleWatchWithLeads'); if (v === '1' || v === '0') return v === '1'; } catch (_) { /* storage unavailable */ }
-    return this._saleWatchWithLeadsMem === true;
-  },
-
-  toggleSaleWatchLeads() {
-    const next = !this._saleWatchWithLeads();
-    this._saleWatchWithLeadsMem = next;
-    try { localStorage.setItem('saleWatchWithLeads', next ? '1' : '0'); } catch (_) { /* storage unavailable */ }
     this._saleWatchReload();
   },
 
@@ -3350,7 +3337,7 @@ const app = {
     this.loadSaleWatchSales();
   },
 
-  _saleWatchKey() { return `${this._saleWatchWindow()}|${this._saleWatchWithLeads() ? 'sold,lead' : 'sold'}|${this._saleWatchWords().join(',')}`; },
+  _saleWatchKey() { return `${this._saleWatchWindow()}|${this._saleWatchWords().join(',')}`; },
 
   // One request for one page. Returns { pending, retryAfterMs } while the
   // ledger is being built, otherwise the parsed page.
@@ -3368,7 +3355,7 @@ const app = {
     const key = this._saleWatchKey();
     if (this._saleWatchSales && this._saleWatchSales.key !== key) this._saleWatchSales = null;
     const winDays = this._saleWatchWindow();
-    const verdicts = this._saleWatchWithLeads() ? 'sold,lead' : 'sold';
+    const verdicts = 'sold';
     const words = this._saleWatchWords();
     const old = this._saleWatchSales;
     // The background refresh replaces the first page only; once older pages are
@@ -3394,7 +3381,7 @@ const app = {
             const body = await this._saleWatchFetchPage(winDays, verdicts, word, at);
             if (body.pending) return body;
             rows.push(...rowsOf(body));
-            if (!page) { const c = body.search?.matchCounts || {}; total = (Number(c.sold) || 0) + (verdicts.includes('lead') ? Number(c.lead) || 0 : 0); capped = body.search?.capped === true; }
+            if (!page) { const c = body.search?.matchCounts || {}; total = Number(c.sold) || 0; capped = body.search?.capped === true; }
             at = body.pagination?.nextCursor || '';
             if (!at) break;
           }
@@ -3409,7 +3396,7 @@ const app = {
         const body = await this._saleWatchFetchPage(winDays, verdicts, '', cursor);
         if (body.pending) { retryMs = this._retryDelay('sales', `${key}|${cursor || ''}`, body.retryAfterMs) ?? 30000; if (status) status.textContent = old?.rows?.length ? 'refreshing…' : 'Sale Watch is being built, retrying…'; return; }
         const t = body.window?.totals || {};
-        const total = body.window ? (Number(t.sold) || 0) + (verdicts.includes('lead') ? Number(t.lead) || 0 : 0) : (old?.total ?? null);
+        const total = body.window ? Number(t.sold) || 0 : (old?.total ?? null);
         const nextCursor = body.pagination?.nextCursor || null;
         next = { key, rows: append ? [...(old?.rows || []), ...rowsOf(body)] : rowsOf(body), total, perWord: null, capped: false, nextCursor, complete: !nextCursor, pages: append ? (old?.pages || 1) + 1 : 1 };
       }
@@ -3436,12 +3423,11 @@ const app = {
     }
   },
 
-  // What the evidence says happened, in a few words.
+  // What the evidence says happened, in a few words (every listed name is a sale).
   _saleWatchWhy(row) {
     const what = ({
-      'likely-sale': 'Left the market and stayed off it', 'transferred-and-built': 'Changed registrar and launched a site', 'transfer-completed': 'Changed registrar after leaving',
-      'reported-sale': 'Reported sale', 'acquisition-candidate': 'Now runs a site', 'seller-departure': 'Just left the marketplace', 'transfer-in-progress': 'Registrar transfer under way',
-    })[row.classification] || 'Left its seller';
+      'reported-sale': 'Reported sale', 'transferred-and-built': 'Left its seller, changed registrar and runs a site', 'likely-sale': 'Left its seller and runs a site',
+    })[row.classification] || 'Left its seller and runs a site';
     return row.dest ? `${what} · now at ${row.dest}` : what;
   },
 
@@ -3457,13 +3443,10 @@ const app = {
     const esc = v => this._escapeHtml(v == null ? '' : String(v));
     const num = n => (Number(n) || 0).toLocaleString('en-US');
     const winDays = this._saleWatchWindow();
-    const withLeads = this._saleWatchWithLeads();
     const words = this._saleWatchWords();
     const data = this._saleWatchSales;
     for (const b of document.querySelectorAll('[data-sale-watch-window]') || []) b.setAttribute?.('aria-pressed', String(Number(b.dataset?.saleWatchWindow) === winDays));
-    const leads = document.getElementById('sale-watch-leads');
-    if (leads) leads.checked = withLeads;
-    const kind = withLeads ? 'sold, probably sold or a lead' : 'sold or probably sold';
+    const kind = 'sold';
     const wordList = words.map(w => `“${w}”`).join(' or ');
     const subtitle = document.getElementById('sale-watch-subtitle');
     if (subtitle) {
@@ -3493,8 +3476,7 @@ const app = {
       const evidence = row.source === 'assessment'
         ? `<button type="button" class="sale-watch-ledger-evidence" aria-expanded="false" data-domain="${esc(row.domain)}" onclick="app.toggleSaleWatchLedgerEvidence(this)">Evidence ▾</button><div class="sale-watch-evidence" hidden></div>`
         : '<span></span>';
-      const lead = row.verdict === 'lead' ? ' <em class="sale-watch-lead-tag">lead</em>' : '';
-      return `<div class="sale-watch-ledger-row sale-watch-sale" role="row" data-domain="${esc(row.domain)}" data-verdict="${esc(row.verdict)}"><span class="sale-watch-sale-name"><a class="sale-watch-name" href="https://${esc(row.domain)}/" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">${esc(row.domain)}</a>${lead}</span><span class="sale-watch-sale-length">${label(row.domain).length}</span><span class="sale-watch-sale-date" title="${esc(row.day)}">${esc(this._saleWatchDate(row.day))}</span><span class="sale-watch-ledger-why">${esc(this._saleWatchWhy(row))}</span>${evidence}</div>`;
+      return `<div class="sale-watch-ledger-row sale-watch-sale" role="row" data-domain="${esc(row.domain)}" data-verdict="${esc(row.verdict)}"><span class="sale-watch-sale-name"><a class="sale-watch-name" href="https://${esc(row.domain)}/" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">${esc(row.domain)}</a></span><span class="sale-watch-sale-length">${label(row.domain).length}</span><span class="sale-watch-sale-date" title="${esc(row.day)}">${esc(this._saleWatchDate(row.day))}</span><span class="sale-watch-ledger-why">${esc(this._saleWatchWhy(row))}</span>${evidence}</div>`;
     }).join('');
     const empty = rows.length ? '' : `<div class="sale-watch-empty">${words.length ? `No name with ${esc(wordList)} ${kind} in the past ${winDays} days.${winDays < 90 ? ' Try 90 days.' : ''}` : `No name ${kind} in the past ${winDays} days yet.`}</div>`;
     const note = data.capped ? '<p class="sale-watch-sales-note">A word matched more than 5,000 names; the newest 5,000 are listed.</p>' : '';

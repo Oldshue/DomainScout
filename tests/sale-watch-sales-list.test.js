@@ -1,9 +1,8 @@
 'use strict';
 
-// Sale Watch is one list of sold and probably sold names: a search box that
-// takes several words at once, a 30/90-day period, one "Include leads"
-// option, and a table that sorts by name, length or date. Nothing else is on
-// the page.
+// Sale Watch is one list of names that sold: a search box that takes several
+// words at once, a 30/90-day period, and a table that sorts by name, length or
+// date. There is no option that adds anything that is not a sale.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -42,14 +41,14 @@ function loadFrontend({ store = {}, respond = () => ({ days: [], pagination: { n
   return { app: context.__app, el, fetches, store, windowButtons };
 }
 const flush = async () => { for (let i = 0; i < 8; i += 1) await new Promise(resolve => setImmediate(resolve)); };
-const sold = (domain, day, extra = {}) => ({ domain, day, verdict: 'sold', classification: 'likely-sale', dest: 'GoDaddy default', source: 'assessment', ...extra });
+const sold = (domain, day, extra = {}) => ({ domain, day, verdict: 'sold', classification: 'acquisition-candidate', dest: 'Cloudflare', source: 'assessment', ...extra });
 const page = (rows, extra = {}) => {
   const days = [...new Set(rows.map(r => r.day))].map(day => ({ day, rows: rows.filter(r => r.day === day) }));
   return { days, window: { totals: { sold: 47654, lead: 12341 } }, pagination: { nextCursor: null }, ...extra };
 };
 const names = out => [...out.matchAll(/class="sale-watch-name"[^>]*>([^<]+)</g)].map(m => m[1]);
 
-test('the page opens on sold and probably sold names of the past 90 days, newest first', async () => {
+test('the page opens on names that sold in the past 90 days, newest first', async () => {
   const { app, fetches, el, windowButtons } = loadFrontend({ respond: () => page([sold('alpha.com', '2026-11-29'), sold('beta.ai', '2026-11-28', { classification: 'transferred-and-built', dest: null })], { pagination: { nextCursor: 'c2' } }) });
   await app.loadSaleWatchSales();
   await flush();
@@ -57,10 +56,10 @@ test('the page opens on sold and probably sold names of the past 90 days, newest
   assert.match(fetches[0], /\/api\/sale-watch\/daily\?scope=ledger&window=90&verdict=sold&q=&cursor=$/);
   const out = el('sale-watch-daily').innerHTML;
   assert.deepEqual(names(out), ['alpha.com', 'beta.ai']);
-  assert.match(out, /Left the market and stayed off it · now at GoDaddy default/);
-  assert.match(out, /Changed registrar and launched a site</);
+  assert.match(out, /Left its seller and runs a site · now at Cloudflare/);
+  assert.match(out, /Left its seller, changed registrar and runs a site</);
   assert.match(out, /title="2026-11-29">Nov 29</);
-  assert.equal(el('sale-watch-subtitle').textContent, '47,654 names sold or probably sold, past 90 days, newest first');
+  assert.equal(el('sale-watch-subtitle').textContent, '47,654 names sold, past 90 days, newest first');
   assert.equal(windowButtons[1].attrs['aria-pressed'], 'true');
   // More pages remain, so the list is the newest-first tape: no sort buttons.
   assert.doesNotMatch(out, /class="sale-watch-sort"/);
@@ -78,7 +77,7 @@ test('several words are searched at once: a name with any of them is listed, onc
   assert.deepEqual(fetches.map(u => new URL(u, 'http://x').searchParams.get('q')).sort(), ['compute', 'inference']);
   let out = el('sale-watch-daily').innerHTML;
   assert.deepEqual(names(out), ['computefi.pro', 'highinference.com', 'inferencecompute.com', 'gpucompute.io'], 'newest first, the shared name once');
-  assert.equal(el('sale-watch-subtitle').textContent, '4 names sold or probably sold with “inference” or “compute”, past 90 days (inference 2 · compute 3)');
+  assert.equal(el('sale-watch-subtitle').textContent, '4 names sold with “inference” or “compute”, past 90 days (inference 2 · compute 3)');
   // Every match is loaded, so the list sorts.
   assert.match(out, /class="sale-watch-sort" data-sort="day" aria-pressed="true"[^>]*>Date ↓</);
   app.sortSaleWatch('length');
@@ -89,19 +88,14 @@ test('several words are searched at once: a name with any of them is listed, onc
   assert.deepEqual(names(el('sale-watch-daily').innerHTML), ['inferencecompute.com', 'highinference.com', 'gpucompute.io', 'computefi.pro']);
 });
 
-test('the period and the leads option refetch, persist, and leads are marked', async () => {
-  const { app, fetches, el, store } = loadFrontend({ respond: () => page([sold('alpha.com', '2026-11-29'), sold('maybe.com', '2026-11-28', { verdict: 'lead', classification: 'seller-departure' })]) });
+test('the period refetches and persists; the request is always for sold names only', async () => {
+  const { app, fetches, el, store } = loadFrontend({ respond: () => page([sold('alpha.com', '2026-11-29')]) });
   app.setSaleWatchWindow(30);
   await flush();
   assert.equal(store.saleWatchWindow, '30');
   assert.match(fetches.at(-1), /window=30&verdict=sold&q=/);
-  app.toggleSaleWatchLeads();
-  await flush();
-  assert.equal(store.saleWatchWithLeads, '1');
-  assert.match(fetches.at(-1), /window=30&verdict=sold%2Clead&q=/);
-  assert.match(el('sale-watch-daily').innerHTML, /maybe\.com<\/a> <em class="sale-watch-lead-tag">lead<\/em>/);
-  assert.equal(el('sale-watch-leads').checked, true);
-  assert.equal(el('sale-watch-subtitle').textContent, '59,995 names sold, probably sold or a lead, past 30 days, newest first');
+  assert.equal(el('sale-watch-subtitle').textContent, '47,654 names sold, past 30 days, newest first');
+  for (const url of fetches) assert.match(url, /[?&]verdict=sold&/);
 });
 
 test('names are escaped, an empty search says so, and a ledger still being built is retried', async () => {
@@ -120,17 +114,18 @@ test('names are escaped, an empty search says so, and a ledger still being built
   empty.store.saleWatchWindow = '30';
   await empty.app.loadSaleWatchSales();
   await flush();
-  assert.match(empty.el('sale-watch-daily').innerHTML, /No name with “zzzz” sold or probably sold in the past 30 days\. Try 90 days\./);
+  assert.match(empty.el('sale-watch-daily').innerHTML, /No name with “zzzz” sold in the past 30 days\. Try 90 days\./);
 });
 
-test('the page has a search box, two periods and one option, and nothing from the old page', () => {
+test('the page has a search box and two periods; no option adds leads or unconfirmed names', () => {
   const start = html.indexOf('<section id="sale-watch-panel"');
   const panel = html.slice(start, html.indexOf('</section>', start));
   assert.equal((panel.match(/<button/g) || []).length, 2, 'the two period buttons');
-  assert.equal((panel.match(/<input/g) || []).length, 2, 'the search box and the leads option');
+  assert.equal((panel.match(/<input/g) || []).length, 1, 'the search box');
   assert.match(panel, /id="sale-watch-search"[^>]*placeholder="Words in the name, e\.g\. inference compute"/);
   assert.match(panel, /data-sale-watch-window="30"[\s\S]*data-sale-watch-window="90"/);
-  assert.match(panel, /id="sale-watch-leads"[^>]*onchange="app\.toggleSaleWatchLeads\(\)"> Include leads/);
+  assert.doesNotMatch(panel, /lead|unconfirmed|probabl/i);
+  assert.doesNotMatch(source.slice(source.indexOf('\n  showSaleWatchPanel() {'), source.indexOf('\n  _saleWatchEvidenceHtml(row) {')), /sold,lead|unknown|WithLeads/);
   for (const gone of ['sale-watch-scope', 'sale-watch-tape', 'sale-watch-verdicts', 'sale-watch-probable-only', 'sale-watch-active-filters', 'Ledger', 'Registrar-parking']) assert.doesNotMatch(panel, new RegExp(gone));
   for (const gone of ['setSaleWatchScope', 'toggleSaleWatchVerdict', 'setSaleWatchTape', 'toggleSaleWatchFilter', 'renderSaleWatchDaily', 'sale-watch/trend']) assert.doesNotMatch(source, new RegExp(gone));
   // Phone: the row is two lines, name and date on the first.

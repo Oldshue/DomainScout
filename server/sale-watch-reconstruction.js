@@ -1295,6 +1295,18 @@ async function runDailyUniversePass(db, opts = {}) {
 // ---------------------------------------------------------------------------
 
 const PROBE_LADDER_DAYS = Object.freeze([7, 23, 30, 30]);
+// Hours to the next look, by probes already done, for a name that left its
+// seller for a buyer's nameservers and has no built site yet.
+const BUILT_SITE_WATCH_HOURS = Object.freeze([24, 24, 48, 72, 168, 384, 720, 720]);
+/** True when a probe found the name off seller DNS on a destination that is not parking, a marketplace or a registrar default. */
+function awaitingBuiltSite(result) {
+  const d = result && result.discovery;
+  if (!d || d.structurallyMoved !== true || d.parkingInfrastructure || d.stillSellerDelegated) return false;
+  const ns = Array.isArray(result.buyerNameservers) ? result.buyerNameservers : [];
+  if (!ns.length) return false;
+  const classes = require('./nameserver-classes');
+  return [classes.CLASS_HOSTING, classes.CLASS_OTHER].includes(classes.classifyNameservers(ns, awaitingBuiltSite.classify || (awaitingBuiltSite.classify = classes.buildClassifier())).klass);
+}
 const DEFAULT_PROBE_WAVE_SIZE = 1500;
 const DEFAULT_PROBE_CONCURRENCY = 15;
 const DEFAULT_PROBE_TIMEOUT_MS = 120000;
@@ -1516,9 +1528,12 @@ function movementShapePriority(evidence, state) {
   if (!evidence || typeof evidence !== 'object') return 3;
   const d = delegationEvidence(evidence);
   if (d.expiration || d.suspended || d.parking) return 5;
-  // A held likely-sale verdict is re-probed first: only a fresh observation
-  // can confirm it or find real counter-evidence (2026-11-07 drain incident).
-  if (cls === 'likely-sale') return -1;
+  // A sale (a built site on a name that left its seller) is re-probed first:
+  // only a fresh observation can confirm it or find real counter-evidence
+  // (2026-11-07 drain incident). A likely-sale with no built site is not a
+  // sale (2026-11-30) and takes its place by movement shape below; 47,000 of
+  // them at the front of the queue kept names on buyer nameservers waiting.
+  if (cls === 'likely-sale' && evidence.discovery?.buyerUse && !evidence.discovery?.homepage?.error) return -1;
   if (evidence.discovery?.buyerUse && !evidence.discovery?.homepage?.error) return 1;
   const movement = evidence.discovery?.movement;
   if (movement) {
@@ -2188,6 +2203,14 @@ async function probeCandidate(db, row, { inspect, now } = {}) {
     state = 'dropped';
     outcome = 'dropped';
     nextProbeAt = null;
+  } else if (awaitingBuiltSite(result) && probeCountBeforeThisProbe < BUILT_SITE_WATCH_HOURS.length) {
+    // The name left its seller for a buyer's nameservers and nothing is built
+    // yet (no site, an error, a placeholder). That is where a sale shows up
+    // next, so it is looked at again in 1, 2, 4, 7, 14 and 30 days, not left
+    // for a week (tracecompute.com: 404 on the day it moved, a live business
+    // days later, never looked at again).
+    state = 'probing';
+    nextProbeAt = new Date(new Date(now || Date.now()).getTime() + BUILT_SITE_WATCH_HOURS[probeCountBeforeThisProbe] * 3600000).toISOString();
   } else {
     const scheduled = ladderNextProbeAt(probeCountBeforeThisProbe, nowDay);
     if (scheduled) {

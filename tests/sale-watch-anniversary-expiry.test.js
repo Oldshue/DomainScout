@@ -46,12 +46,13 @@ test('GoDaddy name that left Afternic six days after its anniversary is an expir
   assert.match(next.rationale, /1 day after its registration anniversary on 2026-11-17/);
 });
 
-test('a non-anniversary Afternic departure is still a likely sale after 14 days off the market', () => {
+test('a non-anniversary Afternic departure off the market for 14 days is a lead, never a sale: no site was built on it', () => {
   const a = assess(entry('steadysale.com', { created: '2015-05-15', left: '2026-11-18' }));
   assert.equal(a.classification, 'likely-sale');
   assert.equal(a.tier, 'probable');
   assert.equal(a.assessment.basis, 'off-market');
-  assert.equal(ledgerVerdict(a), 'sold');
+  assert.equal(a.assessment.buyerUse, false);
+  assert.equal(ledgerVerdict(a), 'lead');
 });
 
 test('an expiry registry status alone marks the lapse; the registration date is never guessed', () => {
