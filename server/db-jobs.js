@@ -32,6 +32,22 @@ const JOBS = {
   'availability-preview': (_domainsDb, args) => require('./expired-availability').selectAvailabilityCandidates({ ...(args.tlds != null ? { tlds: args.tlds } : {}), ...(args.limit ? { limit: args.limit } : {}) }),
   // How many expired names are waiting for an availability check, by extension.
   'availability-backlog': (_domainsDb, args) => require('./expired-availability').estimateAvailabilityBacklog(Array.isArray(args.tlds) ? { tlds: args.tlds } : {}),
+  // Sale Watch site sweep: one page load per name that left a seller, so a
+  // newly built site is seen within a day (server/sale-watch-site-sweep.js).
+  'sale-watch-site-sweep': async (_domainsDb, args) => {
+    const Database = require('better-sqlite3');
+    const sweep = require('./sale-watch-site-sweep');
+    const db = new Database(args.saleWatchDbPath);
+    try {
+      db.pragma('busy_timeout = 30000');
+      require('./sale-watch-reconstruction').configureSaleWatchDb(db);
+      const result = await sweep.runSiteSweep(db, { budgetMs: args.budgetMs, concurrency: args.concurrency });
+      try { db.prepare(`INSERT INTO ${sweep.META_TABLE}(key, value) VALUES ('last_run', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`).run(JSON.stringify({ ...result, at: new Date().toISOString() })); } catch { /* advisory */ }
+      return result;
+    } finally {
+      try { db.close(); } catch { /* advisory */ }
+    }
+  },
   // Registration clusters: the day's cluster pass, then the join of cluster
   // members against listings and sales. Both walk sale_watch.db and
   // zone_index.db with synchronous statements.
