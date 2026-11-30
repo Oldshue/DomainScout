@@ -2479,8 +2479,12 @@ const DOMAIN_FTS_SYNC_ENABLED = !/^(0|false|no|off)$/i.test(
 const { isEnabled, startupMaintenanceEnabled, nrdImportEnabled } = require('./startup-policy');
 const STARTUP_MAINTENANCE_ENABLED = startupMaintenanceEnabled();
 const { purgeMalformedDiscoveredRows } = require('./discovered-row-hygiene');
+// In its own process: the purge scans the whole discovered stream (see server/db-jobs.js).
 const discoveredHygieneTimer = setTimeout(() => {
-  try { purgeMalformedDiscoveredRows(db); } catch (error) { console.error('[DiscoveredHygiene] purge failed:', String(error && error.message || error)); }
+  void require('./db-jobs').runDbJob('discovered-hygiene').then(done => {
+    if (!done.ok || done.result?.error) console.error('[DiscoveredHygiene] purge failed:', done.error || done.result.error);
+    else if (done.result?.deleted) invalidateStatsCache();
+  });
 }, 30_000);
 discoveredHygieneTimer.unref?.();
 
@@ -2657,8 +2661,9 @@ function recentExpiredWhere(days = 30, prefix = '') {
 // is unchanged for display, and it skips the DISTINCT temp B-tree (~1.7s) — same reasoning
 // as the expired counts in stats-refresh.js.
 let _expiredVisibilityCache = null; // { days, ts, value }
+const CONFIG_STATUS_READ_TIMEOUT_MS = Math.max(20_000, parseInt(process.env.DOMAINSCOUT_CONFIG_STATUS_READ_TIMEOUT_MS || '180000', 10) || 180_000);
 const EXPIRED_VISIBILITY_TTL_MS = 10 * 60 * 1000;
-function getExpiredVisibilityStatus(days = 90) {
+async function getExpiredVisibilityStatus(days = 90) {
   const d = Math.min(365, Math.max(1, parseInt(days, 10) || 90));
   if (_expiredVisibilityCache && _expiredVisibilityCache.days === d &&
       (Date.now() - _expiredVisibilityCache.ts) < EXPIRED_VISIBILITY_TTL_MS) {
@@ -2666,7 +2671,8 @@ function getExpiredVisibilityStatus(days = 90) {
   }
   const coverage = getExpiredUniverseCoverage({ days: d });
   const where = coverage.complete ? recentExpiredWhere(coverage) : '0=1';
-  const rows = db.prepare(`
+  // Off the main thread: a GROUP BY over the whole expired universe.
+  const rows = await dbReadQuery(`
     SELECT
       tld,
       COUNT(*) AS n,
@@ -2676,7 +2682,7 @@ function getExpiredVisibilityStatus(days = 90) {
     WHERE ${where}
     GROUP BY tld
     ORDER BY n DESC, tld ASC
-  `).all();
+  `, [], CONFIG_STATUS_READ_TIMEOUT_MS);
   const total = rows.reduce((sum, row) => sum + Number(row.n || 0), 0);
   const timestamps = rows.flatMap(row => [row.oldest_checked_at, row.newest_checked_at]).filter(Boolean);
   const oldestCheckedAt = timestamps.length ? timestamps.reduce((min, ts) => String(ts) < String(min) ? ts : min, timestamps[0]) : null;
@@ -2701,10 +2707,11 @@ function getExpiredVisibilityStatus(days = 90) {
   return result;
 }
 
-function getExpiredCandidateSupplyStatus() {
+async function getExpiredCandidateSupplyStatus() {
   const targetTlds = ['.sh', '.ai', '.io', '.bot'];
   const tldPlaceholders = targetTlds.map(() => '?').join(',');
-  const rows = db.prepare(`
+  // Off the main thread: a scan of every row in four extensions.
+  const rows = await dbReadQuery(`
     WITH scoped AS (
       SELECT
         tld,
@@ -2774,7 +2781,7 @@ function getExpiredCandidateSupplyStatus() {
     FROM scoped
     GROUP BY tld
     ORDER BY tld
-  `).all(...targetTlds);
+  `, targetTlds, CONFIG_STATUS_READ_TIMEOUT_MS);
   const byTld = Object.fromEntries(rows.map(row => [row.tld, {
     total: Number(row.total || 0),
     discovered: Number(row.discovered || 0),
@@ -6609,7 +6616,16 @@ app.get('/api/agentforge/godaddy-auction-picks', (req, res) => {
 });
 
 // ── GET /api/stats ──────────────────────────────────────────────────────────
-app.get('/api/stats', (req, res) => {
+// The saved badge, counted off the main thread and held for two seconds. The
+// count is refreshed the moment a name is saved or unsaved (see PATCH below),
+// so the badge does not lag; a read that fails keeps the stats snapshot's count.
+const savedCount = require('./served-snapshot').createServedSnapshot({
+  build: async () => ({ n: Number((await dbReadQuery('SELECT COUNT(*) AS n FROM domains WHERE saved = 1', [], 5000, 'interactive'))[0]?.n) || 0 }),
+  freshMs: 2000,
+  retryMs: 2000,
+});
+
+app.get('/api/stats', async (req, res) => {
   const cached = getPersistentCache('stats');
   if (cached) {
     const statsAgeMs = persistentCacheAgeMs(cached.updatedAt);
@@ -6619,7 +6635,7 @@ app.get('/api/stats', (req, res) => {
     // indexed COUNT — serve it fresh so the badge never lags behind the cached
     // snapshot (which froze at 0 while names were saved, esp. with refresh disabled).
     let savedNow = cached.value?.saved;
-    try { savedNow = db.prepare('SELECT COUNT(*) AS n FROM domains WHERE saved = 1').get().n; } catch { /* keep cached */ }
+    try { savedNow = (await savedCount.read()).n; } catch { /* keep cached */ }
     return res.json({
       ...overlayLargeProviderStats(cached.value),
       saved: savedNow,
@@ -6658,6 +6674,7 @@ app.patch('/api/domains/:id', (req, res) => {
   if (!updates.length) return res.status(400).json({ error: 'Nothing to update' });
 
   const info = db.prepare(`UPDATE domains SET ${updates.join(', ')} WHERE id = @id`).run(params);
+  if (saved !== undefined) savedCount.refresh().catch(() => {});
   // Invalidate the 5-min queryCache so the mutated saved/seen/skipped/notes flag is
   // reflected on the very next fetch (incl. a page reload). Without this, a cached
   // /api/domains response keeps the stale per-row flag until its TTL expires — a saved
@@ -8286,7 +8303,19 @@ app.get('/api/config-status', (req, res) => {
       envFile: require('fs').existsSync(path.join(__dirname, '../.env')),
     });
   }
+  // The full status scans production-sized tables. It is never built inside a
+  // request: the last built answer goes out at once and a rebuild starts
+  // behind it when that answer is older than CONFIG_STATUS_FRESH_MS. Only the
+  // first request after boot waits, and then for one shared build.
+  configStatus.read().then(value => res.json(value), error => {
+    console.error(`[ConfigStatus] build failed: ${error.message}`);
+    res.status(503).json({ error: 'config status unavailable', retryable: true });
+  });
+});
+
+async function buildFullConfigStatus() {
   const zoneStats = getZoneIndexStats();
+  await yieldToMainLoop();
   const expiredAvailability = getExpiredAvailabilityStatus();
   const registrarAvailability = {
     ...getRegistrarAvailabilityConfig(),
@@ -8294,8 +8323,10 @@ app.get('/api/config-status', (req, res) => {
     registrarBlockedBacklogByTld: expiredAvailability.dueEstimate?.blockedByTld || {},
     registrarBlockedBacklogByBucket: expiredAvailability.dueEstimate?.blockedByBucket || {},
   };
-  const expiredVisibility = getExpiredVisibilityStatus(90);
-  const expiredCandidateSupply = getExpiredCandidateSupplyStatus();
+  await yieldToMainLoop();
+  const expiredVisibility = await getExpiredVisibilityStatus(90);
+  const expiredCandidateSupply = await getExpiredCandidateSupplyStatus();
+  await yieldToMainLoop();
   const expiredDogfood = getExpiredDogfoodStatus();
   const dropFeed = {
     provider: 'whoisfreaks',
@@ -8307,7 +8338,7 @@ app.get('/api/config-status', (req, res) => {
     sourceStatus: getDropSourceStatus(WHOISFREAKS_SOURCE),
     missingOrBlankEnv: DROP_FEED_CONFIGURED ? [] : ['WHOISFREAKS_API_KEY'],
   };
-  res.json({
+  return {
     czdsConfigured: !!(process.env.CZDS_USER && process.env.CZDS_PASS),
     czdsSyncRunning,
     czdsWorkerPid: czdsChild?.pid || null,
@@ -8323,8 +8354,16 @@ app.get('/api/config-status', (req, res) => {
     dropFeed,
     tldUniverse: getSupportedTldUniverse(),
     zoneIndex: zoneStats,
-  });
+  };
+}
+
+const CONFIG_STATUS_FRESH_MS = Math.max(15_000, parseInt(process.env.DOMAINSCOUT_CONFIG_STATUS_FRESH_MS || '60000', 10) || 60_000);
+const configStatus = require('./served-snapshot').createServedSnapshot({
+  build: buildFullConfigStatus,
+  freshMs: CONFIG_STATUS_FRESH_MS,
+  onError: error => console.error(`[ConfigStatus] rebuild failed: ${error.message}`),
 });
+const yieldToMainLoop = () => new Promise(resolve => setImmediate(resolve));
 
 let czdsSyncRunning = false;
 let czdsChild = null;
@@ -10611,8 +10650,13 @@ app.listen(PORT, () => {
   // Incremental + trigger-free, so it adds no overhead to bulk inserts; a few-minute
   // lag before a freshly-scraped name is searchable is fine for a discovery tool.
   if (db.domainFtsReady && DOMAIN_FTS_SYNC_ENABLED) {
-    setTimeout(() => { try { const n = db.syncDomainFts(); if (n) console.log(`[FTS] indexed ${n} new domains`); } catch (_) {} }, 20_000);
-    setInterval(() => { try { db.syncDomainFts(); } catch (_) {} }, 180_000);
+    // In its own process: the insert is a write on the largest table (see server/db-jobs.js).
+    const syncFts = () => require('./db-jobs').runDbJob('fts-sync').then(done => {
+      if (!done.ok) console.warn(`[FTS] sync failed: ${done.error}`);
+      else if (done.result?.indexed) console.log(`[FTS] indexed ${done.result.indexed} new domains in ${Math.round(done.durationMs / 1000)}s`);
+    });
+    setTimeout(syncFts, 20_000);
+    setInterval(syncFts, 180_000).unref?.();
   } else if (db.domainFtsReady) {
     console.log('[FTS] Background sync disabled; run index maintenance outside the desktop web process');
   }

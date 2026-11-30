@@ -1,0 +1,54 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
+const { runDbJob, JOBS } = require('../server/db-jobs');
+
+function fakeFork(script) {
+  const calls = [];
+  const fork = (file, name, env) => {
+    const child = new EventEmitter();
+    child.kill = () => { child.killed = true; setImmediate(() => child.emit('exit', null, 'SIGKILL')); };
+    calls.push({ file, name, env, child });
+    script(child);
+    return child;
+  };
+  return { fork, calls };
+}
+
+test('a job runs in a child that opens the database the cheap way, and its result comes back', async () => {
+  const { fork, calls } = fakeFork(child => setImmediate(() => { child.emit('message', { ok: true, result: { indexed: 7 } }); child.emit('exit', 0, null); }));
+  const done = await runDbJob('fts-sync', { fork, env: { PATH: 'x' } });
+  assert.equal(done.ok, true);
+  assert.equal(done.job, 'fts-sync');
+  assert.deepEqual(done.result, { indexed: 7 });
+  assert.equal(calls[0].name, 'fts-sync');
+  assert.equal(calls[0].env.DOMAINSCOUT_DEFER_DB_MAINTENANCE, '1');
+  assert.match(calls[0].file, /db-jobs\.js$/);
+});
+
+test('one job never runs twice at once; a job that dies or hangs resolves as a failure', async () => {
+  let release;
+  const slow = fakeFork(child => { release = () => { child.emit('message', { ok: true, result: {} }); child.emit('exit', 0, null); }; });
+  const a = runDbJob('discovered-hygiene', { fork: slow.fork });
+  const b = runDbJob('discovered-hygiene', { fork: slow.fork });
+  assert.equal(slow.calls.length, 1);
+  release();
+  assert.equal((await a).ok, true);
+  assert.equal(await a, await b);
+
+  const dead = fakeFork(child => setImmediate(() => child.emit('exit', 1, null)));
+  const died = await runDbJob('fts-sync', { fork: dead.fork });
+  assert.equal(died.ok, false);
+  assert.match(died.error, /exited 1 without a result/);
+
+  const hung = fakeFork(() => {});
+  const timedOut = await runDbJob('fts-sync', { fork: hung.fork, timeoutMs: 30 });
+  assert.equal(timedOut.ok, false);
+  assert.match(timedOut.error, /timed out/);
+  assert.equal(hung.calls[0].child.killed, true);
+
+  assert.equal((await runDbJob('no-such-job')).ok, false);
+  assert.deepEqual(Object.keys(JOBS).sort(), ['discovered-hygiene', 'fts-sync']);
+});
