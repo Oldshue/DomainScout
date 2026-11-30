@@ -53,6 +53,7 @@ const JOBS = {
   },
 };
 const DEFAULT_TIMEOUT_MS = 30 * 60_000;
+const LOCK_WAIT_MS = Math.max(15_000, parseInt(process.env.DOMAINSCOUT_DB_JOB_LOCK_WAIT_MS || '600000', 10) || 600_000);
 
 async function runChild(name, rawArgs) {
   let result;
@@ -61,7 +62,13 @@ async function runChild(name, rawArgs) {
     if (!job) throw new Error(`unknown job ${name}`);
     const args = rawArgs ? JSON.parse(rawArgs) : {};
     let db = null;
-    const domainsDb = () => (db ||= require('./db'));
+    // A job waits for whoever holds the write lock (boot maintenance can hold
+    // it for minutes): nothing is waiting on this process, unlike the server,
+    // whose own connection gives up after 15 s.
+    const domainsDb = () => {
+      if (!db) { db = require('./db'); db.pragma(`busy_timeout = ${LOCK_WAIT_MS}`); }
+      return db;
+    };
     result = { ok: true, result: await job(domainsDb, args) };
     try { db && db.close(); } catch { /* advisory */ }
   } catch (error) {

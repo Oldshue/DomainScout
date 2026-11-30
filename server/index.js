@@ -2489,14 +2489,17 @@ const DOMAIN_FTS_SYNC_ENABLED = !/^(0|false|no|off)$/i.test(
 );
 const { isEnabled, startupMaintenanceEnabled, nrdImportEnabled } = require('./startup-policy');
 const STARTUP_MAINTENANCE_ENABLED = startupMaintenanceEnabled();
-const { purgeMalformedDiscoveredRows } = require('./discovered-row-hygiene');
 // In its own process: the purge scans the whole discovered stream (see server/db-jobs.js).
-const discoveredHygieneTimer = setTimeout(() => {
+function runDiscoveredHygiene(attempt = 1) {
   void require('./db-jobs').runDbJob('discovered-hygiene').then(done => {
-    if (!done.ok || done.result?.error) console.error('[DiscoveredHygiene] purge failed:', done.error || done.result.error);
-    else if (done.result?.deleted) invalidateStatsCache();
+    if (!done.ok || done.result?.error) {
+      console.error(`[DiscoveredHygiene] purge failed (attempt ${attempt}): ${done.error || done.result.error}`);
+      // Tried again rather than left until the next restart.
+      if (attempt < 5) setTimeout(() => runDiscoveredHygiene(attempt + 1), 10 * 60_000).unref?.();
+    } else if (done.result?.deleted) invalidateStatsCache();
   });
-}, 30_000);
+}
+const discoveredHygieneTimer = setTimeout(runDiscoveredHygiene, 30_000);
 discoveredHygieneTimer.unref?.();
 
 function getCached(key) {
@@ -3078,9 +3081,13 @@ function overlayLargeProviderStats(stats) {
   const byStream = new Map((Array.isArray(result.byStream) ? result.byStream : [])
     .map(row => [row.stream, { ...row }]));
   let total = Number(result.total) || 0;
+  // A stream whose inventory is still loading (the first minutes after a
+  // restart) has no count here yet. It is named, so a missing stream is never
+  // read as an empty one.
+  const loading = [];
   for (const stream of listLargeProviderStreams()) {
     const health = largeProviderSnapshotHealth(stream);
-    if (!health?.serveable) continue;
+    if (!health?.serveable) { if (!byStream.has(stream)) loading.push(stream); continue; }
     const previous = Number(byStream.get(stream)?.n) || 0;
     const count = Number(health.count) || 0;
     byStream.set(stream, { stream, n: count });
@@ -3088,6 +3095,10 @@ function overlayLargeProviderStats(stats) {
   }
   result.total = Math.max(0, total);
   result.byStream = [...byStream.values()];
+  if (loading.length) {
+    result.streamsLoading = loading;
+    result.streamsLoadingNote = `Still loading after a restart, so not counted above: ${loading.join(', ')}. Their counts appear within a few minutes; total leaves them out until then.`;
+  }
   return result;
 }
 

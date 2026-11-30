@@ -17,7 +17,10 @@ function purgeMalformedDiscoveredRows(db, { stream = 'discovered', log = console
       return { matched, deleted: result.changes };
     });
 
-    const { matched, deleted } = run(stream);
+    // Takes the write lock up front: a transaction that reads first and then
+    // tries to write is refused at once when another writer is busy, instead
+    // of waiting its turn.
+    const { matched, deleted } = run.immediate(stream);
 
     if (deleted > 0) {
       log.log(`[DiscoveredHygiene] purged ${deleted} malformed ${stream} rows`);

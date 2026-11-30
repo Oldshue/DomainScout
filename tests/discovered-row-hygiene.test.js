@@ -40,8 +40,10 @@ test('purgeMalformedDiscoveredRows removes malformed discovered rows only', () =
   assert.deepEqual(second, { stream: 'discovered', matched: 0, deleted: 0 });
 });
 
-test('server/index.js wires the boot-time purge call', () => {
+test('the boot-time purge runs as a job outside the web process', () => {
   const indexSrc = fs.readFileSync(path.join(__dirname, '..', 'server', 'index.js'), 'utf8');
-  assert.ok(indexSrc.includes("require('./discovered-row-hygiene')"));
-  assert.ok(indexSrc.includes('purgeMalformedDiscoveredRows(db)'));
+  assert.ok(indexSrc.includes("runDbJob('discovered-hygiene')"));
+  assert.ok(!indexSrc.includes('purgeMalformedDiscoveredRows(db)'), 'never on the main thread');
+  const jobsSrc = fs.readFileSync(path.join(__dirname, '..', 'server', 'db-jobs.js'), 'utf8');
+  assert.match(jobsSrc, /'discovered-hygiene':[^\n]*purgeMalformedDiscoveredRows/);
 });
