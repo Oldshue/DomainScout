@@ -68,7 +68,7 @@ const TOOLS = [
   },
   {
     name: 'api_get',
-    description: 'Reads one DomainScout data route. path is a route from describe_api (for example /api/domains or /api/public/live-sites); query holds its parameters. A query string on the end of path (/api/domains?stream=godaddy-auction&limit=10) works too. Answers come compact: counts first, then as many whole rows as fit, with a note when there are more. Add fields (for example fields=domain,tlds_taken) to keep only those row keys, limit to ask for fewer rows, or full=1 for the untouched answer.',
+    description: 'Reads one DomainScout data route. path is a route from describe_api (for example /api/domains or /api/public/live-sites); query holds its parameters. A query string on the end of path (/api/domains?stream=godaddy-auction&limit=10) works too. Answers come compact: counts first, then as many whole rows as fit, with a note when there are more. Add fields (for example fields=domain,tlds_taken) to keep only those row keys, limit to ask for fewer rows, skip=N to read on from row N+1 when the note says there are more, or full=1 for the untouched answer.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -267,6 +267,9 @@ function installMcp(app, options) {
     delete query.fields;
     const full = String(query.full || '') === '1';
     delete query.full;
+    // skip: how many rows of the answer the agent has already read.
+    const skip = Math.max(0, Math.trunc(Number(query.skip)) || 0);
+    delete query.skip;
     const url = new URL('http://127.0.0.1:' + options.port + route);
     for (const [k, v] of Object.entries(query)) {
       if (v !== null && v !== undefined && k !== 'token') url.searchParams.set(k, String(v));
@@ -275,7 +278,7 @@ function installMcp(app, options) {
     const text = await r.text();
     if (!r.ok) throw new Error('DomainScout answered ' + r.status + ': ' + text.slice(0, 300));
     if (fields.length) return only(text, fields);
-    return full ? text : compact(text);
+    return full ? text : compact(text, skip);
   }
   // An answer as an agent with little room can read it. Routes answer with the
   // rows first and the count last, long page text in every row, and health
@@ -285,8 +288,8 @@ function installMcp(app, options) {
   // still do not fit, as many whole rows as fit are given with a line saying
   // how many more there are. full=1 gives the answer untouched.
   const COMPACT_CHARS = 6000;
-  function compact(text) {
-    if (text.length <= 1500) return text;
+  function compact(text, skip = 0) {
+    if (text.length <= 1500 && !skip) return text;
     let d;
     try { d = JSON.parse(text); } catch { return text; }
     if (!d || typeof d !== 'object' || Array.isArray(d)) return text;
@@ -306,14 +309,18 @@ function installMcp(app, options) {
       const room = Math.max(600, Math.floor((COMPACT_CHARS - JSON.stringify(out).length) / lists.length));
       const kept = [];
       let used = 0;
-      for (const r of rows) {
+      for (const r of rows.slice(skip)) {
         const one = row(r);
         used += JSON.stringify(one).length + 1;
         if (used > room && kept.length) break;
         kept.push(one);
       }
+      const through = Math.min(rows.length, skip + kept.length);
       out[k + 'Count'] = rows.length;
-      if (kept.length < rows.length) out[k + 'Note'] = `${kept.length} of the ${rows.length} rows in this answer are shown. Ask for fewer at a time (limit), name the row keys you want (fields), or narrow the request.`;
+      // The whole list is the answer. When it does not fit at once, the agent
+      // is told exactly how to read the rest, never left with part of it.
+      if (through < rows.length) out[k + 'Note'] = `Rows ${skip + 1} to ${through} of ${rows.length} are below. This is NOT the whole list. Call api_get again with the same path and query plus skip=${through} to read the next rows, and repeat until you have all ${rows.length}.`;
+      else if (skip) out[k + 'Note'] = `Rows ${skip + 1} to ${through} of ${rows.length} are below. That is the end of the list.`;
       out[k] = kept;
     }
     return JSON.stringify(out);

@@ -156,11 +156,22 @@ test('an app connects by sign-in, reads through tools, and renews its token', as
     assert.equal(long.total, 100);
     assert.equal(long.itemsCount, 100);
     assert.ok(long.items.length > 5 && long.items.length < 100);
-    assert.match(long.itemsNote, /of the 100 rows/);
+    assert.match(long.itemsNote, /Rows 1 to \d+ of 100 are below\. This is NOT the whole list/);
     assert.equal(long.items[0].empty, undefined);
     assert.ok(long.items[0].text.length <= 140);
     assert.deepEqual(long.leftOut, ['health']);
     assert.ok(JSON.stringify(long).length < 7000);
+    // The rest is read with skip, to the end, and every row is seen exactly once.
+    assert.match(long.itemsNote, new RegExp('skip=' + long.items.length + ' '));
+    const seen = long.items.map(r => r.domain);
+    for (let guard = 0; seen.length < 100 && guard < 30; guard++) {
+      const next = JSON.parse((await rpc(tokens.access_token, { id: 460 + guard, method: 'tools/call', params: { name: 'api_get', arguments: { path: '/api/big', query: { skip: seen.length } } } })).result.content[0].text);
+      assert.equal(next.itemsCount, 100);
+      assert.ok(next.items.length > 0);
+      seen.push(...next.items.map(r => r.domain));
+      if (seen.length === 100) assert.match(next.itemsNote, /That is the end of the list/);
+    }
+    assert.deepEqual(seen, Array.from({ length: 100 }, (_, i) => `site${i}.ai`));
     const whole = (await rpc(tokens.access_token, { id: 45, method: 'tools/call', params: { name: 'api_get', arguments: { path: '/api/big?full=1' } } })).result.content[0].text;
     assert.equal(JSON.parse(whole).items.length, 100);
     assert.equal(JSON.parse(whole).items[0].text.length, 500);
