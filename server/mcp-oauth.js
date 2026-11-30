@@ -278,7 +278,15 @@ function installMcp(app, options) {
     const text = await r.text();
     if (!r.ok) throw new Error('DomainScout answered ' + r.status + ': ' + text.slice(0, 300));
     if (fields.length) return only(text, fields);
-    return full ? text : compact(text, skip);
+    return full ? text : compact(text, skip, countedHint(route, query));
+  }
+  // Where a long list is already counted (see COUNTED_BY in the descriptor).
+  function countedHint(route, query) {
+    const counted = (ENDPOINTS.find(e => e.path === route) || {}).countedBy;
+    if (!counted) return '';
+    const carried = counted.carry.filter(k => query[k] !== undefined && query[k] !== '').map(k => `${k}=${query[k]}`).join('&');
+    const call = carried ? `${counted.path}?${carried}` : `${counted.path} (give it ${counted.needs})`;
+    return `If the question is a breakdown, a count or "what are these about" (${counted.what}), do not read these rows page by page: call api_get with path ${call}. It answers that in one call.`;
   }
   // An answer as an agent with little room can read it. Routes answer with the
   // rows first and the count last, long page text in every row, and health
@@ -288,7 +296,7 @@ function installMcp(app, options) {
   // still do not fit, as many whole rows as fit are given with a line saying
   // how many more there are. full=1 gives the answer untouched.
   const COMPACT_CHARS = 6000;
-  function compact(text, skip = 0) {
+  function compact(text, skip = 0, counted = '') {
     // An answer that already fits is the route's own answer, untouched.
     if (text.length <= COMPACT_CHARS && !skip) return text;
     let d;
@@ -298,7 +306,7 @@ function installMcp(app, options) {
     const row = r => Object.fromEntries(Object.entries(r)
       .filter(([, v]) => v !== null && v !== '' && !(Array.isArray(v) && !v.length) && (typeof v !== 'object' || JSON.stringify(v).length <= 200))
       .map(([k, v]) => [k, short(v)]));
-    const out = {}, lists = [], leftOut = [], small = [];
+    const out = counted ? { countedElsewhere: '' } : {}, lists = [], leftOut = [], small = [];
     for (const [k, v] of Object.entries(d)) {
       // The first list of rows is the answer. Any other list beside it
       // (pipeline progress, per-zone counts) is named and left out: given
@@ -318,6 +326,7 @@ function installMcp(app, options) {
       out.leftOut = leftOut;
       out.leftOutNote = 'Left out to fit: ' + leftOut.join(', ') + '. Ask again with a smaller limit to get the whole answer at once.';
     }
+    let cut = false;
     for (const [k, rows] of lists) {
       const room = Math.max(600, Math.floor((COMPACT_CHARS - JSON.stringify(out).length) / lists.length));
       const kept = [];
@@ -334,8 +343,11 @@ function installMcp(app, options) {
       // is told exactly how to read the rest, never left with part of it.
       if (through < rows.length) out[k + 'Note'] = `Rows ${skip + 1} to ${through} of ${rows.length} are below. This is NOT the whole list. Call api_get again with the same path and query plus skip=${through} to read the next rows, and repeat until you have all ${rows.length}.`;
       else if (skip) out[k + 'Note'] = `Rows ${skip + 1} to ${through} of ${rows.length} are below. That is the end of the list.`;
+      if (through < rows.length || skip) cut = true;
       out[k] = kept;
     }
+    // Said first, and only when the list did not fit in one answer.
+    if (counted) { if (cut) out.countedElsewhere = counted; else delete out.countedElsewhere; }
     return JSON.stringify(out);
   }
   // A route's full answer can be tens of thousands of characters: forty-odd
