@@ -134,7 +134,7 @@ test('a batch that fails part-way keeps nothing, and reading it again finds ever
   assert.deepEqual(d.store.db.prepare('SELECT domain FROM emitted ORDER BY domain').all().map(r => r.domain), expected.map(j => j.domain).sort());
   await d.stop();
 
-  // Applied 64 entries at a time: the slices before the failure are kept and
+  // Applied a slice at a time (the configured size): the slices before the failure are kept and
   // the position stands at the start of the slice that failed.
   const s = make(await tmp(t), { clientFactory: () => ({ api: 'rfc6962', async head() { return { treeSize: 600 }; }, async read(start, size, batch) { return entries.slice(start, Math.min(size, start + batch)); } }), config: { batch: 600, readAhead: 1 } });
   await s.refreshIndex();
@@ -145,7 +145,7 @@ test('a batch that fails part-way keeps nothing, and reading it again finds ever
   st.position = 0; st.treeSize = 600;
   s.tails.set('y', st);
   await s.stepTail(st);
-  assert.ok(st.position > 0 && st.position < 600 && st.position % 64 === 0, `stopped at a slice boundary (${st.position})`);
+  assert.ok(st.position > 0 && st.position < 600 && st.position % s.config.applySlice === 0, `stopped at a slice boundary (${st.position})`);
   const partial = make(await tmp(t));
   await partial.refreshIndex();
   partial.processEntries(null, entries.slice(0, st.position));
