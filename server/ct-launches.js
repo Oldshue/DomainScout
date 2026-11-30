@@ -39,6 +39,7 @@ const { spawn } = require('child_process');
 const ctLog = require('./ct-log');
 
 const DAY_MS = 86400000;
+const MIN_TAIL_BATCH = 16;
 const HOUR_MS = 3600000;
 const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const JOURNAL_FILE = 'ct-launches.jsonl';
@@ -842,6 +843,10 @@ function createCtLaunchDetector(options = {}) {
       catchingUp: Number.isSafeInteger(saved?.position),
       treeSize: Number.isSafeInteger(saved?.treeSize) ? saved.treeSize : null,
       entries: 0, parseErrors: 0, requests: 0, errors: 0, consecutiveErrors: 0, skipped: 0,
+      // How many entries one read asks this log for: halved when a read times
+      // out (a big answer over a slow path never completes), grown back as
+      // reads succeed.
+      batch: config.batch,
       lastError: null, lastErrorAt: null, lastHeadAt: null, lastReadAt: null, retired: false, controller: new AbortController(),
     };
   }
@@ -878,8 +883,9 @@ function createCtLaunchDetector(options = {}) {
       // Backpressure: never drop parked domains; pause reading instead.
       if (!indexReady && store.deferredRows() >= config.maxDeferred) return config.pollMs;
       tail.requests += 1;
-      const entries = await tail.client.read(tail.position, tail.treeSize, config.batch);
+      const entries = await tail.client.read(tail.position, tail.treeSize, tail.batch);
       if (!entries.length) return config.pollMs;
+      if (tail.batch < config.batch) tail.batch = Math.min(config.batch, Math.ceil(tail.batch * 1.25));
       processEntries(tail, entries);
       tail.position = entries[entries.length - 1].index + 1;
       tail.lastReadAt = new Date(clock()).toISOString();
@@ -892,6 +898,7 @@ function createCtLaunchDetector(options = {}) {
       tail.consecutiveErrors += 1;
       tail.lastError = String(error?.message || error).slice(0, 300);
       tail.lastErrorAt = new Date(clock()).toISOString();
+      if (error?.timeout || /timeout|aborted/i.test(tail.lastError)) tail.batch = Math.max(MIN_TAIL_BATCH, Math.floor(tail.batch / 2));
       recordError(`log ${tail.name}`, error);
       const hinted = retryAfterMs(error?.retryAfter);
       const backoff = Math.min(config.backoffMaxMs, config.backoffMs * 2 ** Math.min(10, tail.consecutiveErrors - 1));
@@ -1000,7 +1007,7 @@ function createCtLaunchDetector(options = {}) {
       logs: [...tails.values()].filter(tail => !tail.retired).map(tail => ({
         id: tail.id, name: tail.name, operator: tail.operator, api: tail.api, url: tail.url,
         position: tail.position, treeSize: tail.treeSize, lag: tail.position !== null && tail.treeSize !== null ? Math.max(0, tail.treeSize - tail.position) : null,
-        resumed: tail.resumed, catchingUp: !!tail.catchingUp, entries: tail.entries, parseErrors: tail.parseErrors, requests: tail.requests, errors: tail.errors,
+        resumed: tail.resumed, catchingUp: !!tail.catchingUp, batch: tail.batch, entries: tail.entries, parseErrors: tail.parseErrors, requests: tail.requests, errors: tail.errors,
         consecutiveErrors: tail.consecutiveErrors, skipped: tail.skipped, lastSkippedAt: tail.lastSkippedAt || null, lastError: tail.lastError, lastErrorAt: tail.lastErrorAt,
         lastHeadAt: tail.lastHeadAt, lastReadAt: tail.lastReadAt,
       })),
