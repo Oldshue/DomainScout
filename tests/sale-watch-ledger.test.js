@@ -82,7 +82,7 @@ test('reproduction: a seller departure with no transfer record and no site is in
 
 test('every classification maps to exactly one verdict group; a name that never left a seller has none', () => {
   const groups = {
-    sold: ['reported-sale'],
+    sold: [],
     lead: ['likely-sale', 'transferred-and-built', 'transfer-completed', 'acquisition-candidate', 'seller-departure', 'transfer-in-progress'],
     moved: ['platform-destination', 'lander-migration'],
     expired: ['expiration'],
@@ -103,6 +103,8 @@ test('every classification maps to exactly one verdict group; a name that never 
     assert.equal(evidence.ledgerVerdict({ classification, sellerNameservers: seller, assessment: { buyerUse: false } }), 'lead', `${classification} without one`);
   }
   for (const classification of ['unconfirmed-move', 'portfolio-kit', 'expiration', 'lander-migration']) assert.notEqual(evidence.ledgerVerdict({ classification, sellerNameservers: seller, assessment: { buyerUse: true } }), 'sold', classification);
+  assert.equal(evidence.ledgerVerdict({ classification: 'reported-sale', sellerNameservers: seller }), null, 'a reported sale is not what the ledger captures');
+  assert.equal(evidence.ledgerVerdict({ classification: 'reported-sale', sellerNameservers: seller, assessment: { buyerUse: true } }), null);
   assert.equal(evidence.ledgerVerdict({ classification: 'likely-sale', sellerNameservers: ['ns01.domaincontrol.com'] }), null, 'registrar-default origin is not a seller departure');
   assert.equal(evidence.ledgerVerdict({ classification: 'likely-sale', sellerNameservers: [] }), null);
   assert.equal(evidence.ledgerVerdict({ classification: 'no-seller-origin', sellerNameservers: seller }), null);

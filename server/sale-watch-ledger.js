@@ -667,6 +667,8 @@ function readLedgerDaily(db, query = {}) {
     if (!Array.isArray(d.rows)) continue;
     d.rows = d.rows.filter(row => {
       if (row.verdict !== 'sold') return true;
+      // The ledger is for sales nobody reported; a reported sale stored before that rule is never listed.
+      if (row.classification === 'reported-sale') return false;
       const stored = versionOf.get(row.domain);
       if (!stored || stored.version === current) return true;
       held += 1;

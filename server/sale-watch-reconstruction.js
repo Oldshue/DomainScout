@@ -2176,7 +2176,18 @@ async function probeCandidate(db, row, { inspect, now } = {}) {
     outcomeTier = result.tier;
     const operating = result.classification==='acquisition-candidate' || result.tier==='probable';
     const retryHours = rdapRetryHours(result.discovery?.rdap, nextProbeCount);
-    const followupHours = retryHours != null ? retryHours : result.tier==='transfer' ? 6 : operating ? (nextProbeCount<=7?24:72) : [24,72,168,336,720][Math.min(nextProbeCount-1,4)];
+    const ladderHours = result.tier==='transfer' ? 6 : operating ? (nextProbeCount<=7?24:72) : [24,72,168,336,720][Math.min(nextProbeCount-1,4)];
+    // A name off its seller on a buyer's nameservers with no site yet is where
+    // the next sale shows up, whenever the buyer gets round to building: it is
+    // looked at at least every 3 days for 60 days after it left and weekly to
+    // 180 days (computefactory.com left Afternic 2026-11-08, was last looked
+    // at with nothing built, and was a live business with its next look a
+    // month away). A built site whose registration date could not be read is
+    // asked for again in 6 hours: the date decides whether it is a sale.
+    const sinceLeft = (new Date(now || Date.now()).getTime() - Date.parse(result.reportDate || '')) / 86400000;
+    const watchCap = !operating && awaitingBuiltSite(result) && Number.isFinite(sinceLeft) ? (sinceLeft <= 60 ? 72 : sinceLeft <= 180 ? 168 : null) : null;
+    const dateRetry = result.assessment?.registrationDateNeeded ? 6 : null;
+    const followupHours = retryHours != null ? retryHours : Math.min(ladderHours, watchCap ?? Infinity, dateRetry ?? Infinity);
     nextProbeAt = new Date(Math.max(new Date(now||Date.now()).getTime() + followupHours*3600000, Date.parse(result.discovery?.rdap?.retryAt)||0)).toISOString();
   } else if (result.classification === 'expiration' || result.classification === 'registry-hold') {
     // Expirations and registry holds are not sales: one long recheck, not the
