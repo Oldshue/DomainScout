@@ -541,7 +541,7 @@ test('the indexer worker pass maintains the ledger; the read worker serves the t
 });
 
 test('the evidence VERSION is bumped so the worker rebuilds every stored row with the current rules', () => {
-  assert.equal(evidence.VERSION, 'sale-evidence-v21');
+  assert.equal(evidence.VERSION, 'sale-evidence-v22');
   const db = buildDb();
   insertCandidate(db, departure('matrixinference.com', 8));
   store.storeAssessmentsSync(db, { now: NOW });
@@ -550,7 +550,7 @@ test('the evidence VERSION is bumped so the worker rebuilds every stored row wit
   db.prepare(`DELETE FROM ${ledger.TABLE}`).run();
   const again = store.storeAssessmentsSync(db, { now: NOW });
   assert.equal(again.assessed, 1);
-  assert.equal(db.prepare('SELECT version FROM sale_watch_assessments').get().version, 'sale-evidence-v21');
+  assert.equal(db.prepare('SELECT version FROM sale_watch_assessments').get().version, 'sale-evidence-v22');
   assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM ${ledger.TABLE}`).get().n, 1);
   db.close();
 });
