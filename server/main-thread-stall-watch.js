@@ -36,6 +36,9 @@ const FRAMES = 14;
 function startMainThreadStallWatch({
   thresholdMs = Number(process.env.DOMAINSCOUT_STALL_WATCH_THRESHOLD_MS) || DEFAULT_THRESHOLD_MS,
   repeatMs = Number(process.env.DOMAINSCOUT_STALL_WATCH_REPEAT_MS) || DEFAULT_REPEAT_MS,
+  // Which process this is, when it is not the web server: a worker process
+  // has a main thread too, and its lines say whose.
+  label = '',
   port = null,
   probePath = '/api/health',
   probeMs = DEFAULT_PROBE_MS,
@@ -55,17 +58,18 @@ function startMainThreadStallWatch({
     fs.stat(__filename, () => { Atomics.store(view, 1, Date.now() - reading); reading = 0; });
   }, BEAT_MS);
   timer.unref();
-  const worker = new Worker(__filename, { workerData: { stallWatch: true, beat, thresholdMs, repeatMs, port: Number(port) || 0, probePath, probeMs, probeTimeoutMs } });
+  const worker = new Worker(__filename, { workerData: { stallWatch: true, beat, thresholdMs, repeatMs, label: String(label || ''), port: Number(port) || 0, probePath, probeMs, probeTimeoutMs } });
   worker.unref();
   worker.on('error', error => console.error(`[StallWatch] watcher stopped: ${error.message}`));
   return { stop() { clearInterval(timer); return worker.terminate(); } };
 }
 
-function watch({ beat, thresholdMs, repeatMs, port, probePath, probeMs, probeTimeoutMs }) {
+function watch({ beat, thresholdMs, repeatMs, label, port, probePath, probeMs, probeTimeoutMs }) {
   const fs = require('fs');
   const inspector = require('inspector');
   const view = new Int32Array(beat);
-  const say = line => { try { fs.writeSync(2, line + '\n'); } catch { /* nowhere to write */ } };
+  const tag = label ? `[StallWatch ${label}]` : '[StallWatch]';
+  const say = line => { try { fs.writeSync(2, line.replace('[StallWatch]', tag) + '\n'); } catch { /* nowhere to write */ } };
   let seen = Atomics.load(view, 0);
   let since = Date.now();
   let reportedAt = 0;

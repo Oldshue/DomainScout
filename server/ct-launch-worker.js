@@ -44,6 +44,9 @@ async function main() {
   const lock = ctPaths(dataDir).lock;
   if (!acquireLock(lock)) { console.error('[CtLaunches] another tailer holds the lock; exiting'); process.exitCode = 3; return; }
   const parent = process.ppid;
+  // Its tail loops, site checks and health writes share this one thread: when
+  // it stalls the feed goes stale with nothing in the log to say why.
+  require('./main-thread-stall-watch').startMainThreadStallWatch({ label: 'ct-launches' });
   const detector = createCtLaunchDetector({ dataDir, universeDir });
   let stopping = null;
   const stop = () => {

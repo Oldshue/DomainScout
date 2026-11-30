@@ -81,3 +81,16 @@ test('a full thread pool is named when the site stops answering', () => {
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stderr, /a file read has been waiting \d+ms for a pool thread \(thread pool full\)/);
 });
+
+test('a worker process names itself in its lines', () => {
+  const result = run(`
+    const { startMainThreadStallWatch } = require(process.argv[1]);
+    startMainThreadStallWatch({ thresholdMs: 400, repeatMs: 60000, label: 'ct-launches' });
+    function stuckInTheWorker(ms) { const end = Date.now() + ms; let x = 0; while (Date.now() < end) x += Math.sqrt(x + 1); return x; }
+    setTimeout(() => { stuckInTheWorker(1500); }, 200);
+    setTimeout(() => process.exit(0), 2600);
+  `);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /\[StallWatch ct-launches\] main thread silent for \d+s in: stuckInTheWorker /);
+  assert.match(result.stderr, /\[StallWatch ct-launches\] main thread answering again/);
+});
