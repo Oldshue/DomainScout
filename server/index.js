@@ -115,6 +115,13 @@ const {
 const { getCheckTlds, getTldSource, refreshLogicalTlds } = require('./tlds-list');
 const { getSupportedTldUniverse } = require('./tld-universe');
 const { getZoneTruth } = require('./zone-truth');
+const { readPageExtensionEvidence } = require('./page-extension-evidence');
+// Measured on production with every file cold: 250 names took 9.4s (3.5s receipt
+// candidates, 2.5s focused checks, 3.4s zone summary). One read is one such page, with
+// room to spare before its time limit, so a cold 1000-row page never times out into
+// the in-place read.
+const PAGE_EVIDENCE_READ_BASES = 250;
+const PAGE_EVIDENCE_READ_MS = 45000;
 const { parseResearchQuery } = require('./research-query');
 const { enqueueNameverseRefresh, projectCoverageReceipt, readPositiveProgress, readPositiveProgressReceipts } = require('./nameverse-coverage');
 const { buildTldAccuracyStatus } = require('./tld-accuracy-status');
@@ -1839,67 +1846,63 @@ function syncBaseTldCounts({ force = false, reason = 'background' } = {}) {
   }
 }
 
+function pageEvidenceRequest(domains) {
+  const bases = [...new Set(domains.map(d => d.base_name || domainBaseName(d.domain)).filter(Boolean))];
+  const u = getSupportedTldUniverse();
+  const truth = getZoneTruth();
+  return { universe: u, truth, params: { bases, universe: { id: u.id, version: u.version, count: u.count, tlds: u.tlds }, zone: { source: truth.source, asOf: truth.asOf || null } } };
+}
+
+// Synchronous form, for callers that cannot await (a statement iterator in flight).
 function enrichPageTldCounts(domains) {
   if (!Array.isArray(domains) || domains.length === 0) return domains;
-  const bases = [...new Set(domains.map(d => d.base_name || domainBaseName(d.domain)).filter(Boolean))];
-  const universe = getSupportedTldUniverse();
-  const receipts = new Map();
-  const indexed = new Map();
-  const supplemental = new Map();
-  attachZoneIndex();
-  for (let i = 0; i < bases.length; i += 900) {
-    const batch = bases.slice(i, i + 900);
-    const placeholders = batch.map(() => '?').join(',');
-    // Most provider-page labels have never received a whole-root Nameverse receipt.
-    // Randomly probing the 27GB receipt table for every miss made a cold 250-row page
-    // spend seconds on disk seeks. Completion already publishes into the compact
-    // base_tld_counts projection atomically, so use that covering table to identify
-    // the tiny receipt-bearing subset before touching tld_check_cache. This preserves
-    // every exact receipt while making the common all-miss page bounded and quick.
-    const receiptCandidates = db.prepare(`
-      SELECT base_name
-      FROM base_tld_counts
-      WHERE base_name IN (${placeholders})
-        AND (source = 'nameverse-complete' OR source = ?)
-    `).all(...batch, `nameverse:${universe.version}`).map(row => row.base_name);
-    if (receiptCandidates.length) {
-      const receiptPlaceholders = receiptCandidates.map(() => '?').join(',');
-      const rows = db.prepare(`
-        SELECT *
-        FROM tld_check_cache INDEXED BY sqlite_autoindex_tld_check_cache_1
-        WHERE universe_id = ?
-          AND universe_version = ?
-          AND checked_count = total_count
-          AND total_count = ?
-          AND coverage_status = 'complete'
-          AND failures_json = '[]'
-          AND base_name IN (${receiptPlaceholders})
-      `).all(universe.id, universe.version, universe.count, ...receiptCandidates);
-      for (const row of rows) receipts.set(row.base_name, row);
+  const { universe, truth, params } = pageEvidenceRequest(domains);
+  return applyPageExtensionEvidence(domains, readPageExtensionEvidence(db, params, { lookupIndexed: batch => truth.lookupMany(batch) }), universe);
+}
+
+// The same evidence read in a domains.db read lane: a cold page (zone summary and
+// receipt tables not in the page cache) took 5-9s of the request thread. Pages
+// larger than one read are split so no single read outgrows its time limit. A read
+// lane that fails falls back to the synchronous read, so a row never shows a count
+// built from missing evidence.
+async function enrichPageTldCountsOffMain(domains) {
+  if (!Array.isArray(domains) || domains.length === 0) return domains;
+  if (!DB_READ_WORKER_ENABLED) return enrichPageTldCounts(domains);
+  const { universe, truth, params } = pageEvidenceRequest(domains);
+  const evidence = { receipts: {}, supplemental: {}, indexed: {}, indexedAsOf: params.zone.asOf, indexedError: null };
+  let indexedPending = false;
+  try {
+    for (let i = 0; i < params.bases.length; i += PAGE_EVIDENCE_READ_BASES) {
+      const part = await dbReadQuery(null, { bases: params.bases.slice(i, i + PAGE_EVIDENCE_READ_BASES), universe: params.universe, zone: params.zone }, PAGE_EVIDENCE_READ_MS, 'page-evidence', 'tld.page-evidence');
+      Object.assign(evidence.receipts, part.receipts);
+      Object.assign(evidence.supplemental, part.supplemental);
+      Object.assign(evidence.indexed, part.indexed);
+      indexedPending = indexedPending || part.indexedPending === true;
     }
-    for (const [base, tlds] of readPositiveProgress(db, batch, universe)) {
-      supplemental.set(base, tlds);
-    }
-    // Whole-root evidence above is fenced by the current resolver semantics.
-    // The legacy inverted index also contains receipts from older semantics;
-    // never let those reintroduce wildcard/alias positives into the page. Focused
-    // NS checks have independent provenance and a base-first primary key.
-    const supplementalRows = db.prepare(`
-      SELECT base_name, tld
-      FROM sibling_tld_status
-      WHERE base_name IN (${placeholders}) AND status = 'taken'
-    `).all(...batch);
-    for (const row of supplementalRows) {
-      if (!supplemental.has(row.base_name)) supplemental.set(row.base_name, []);
-      supplemental.get(row.base_name).push(row.tld);
-    }
+  } catch (err) {
+    console.warn('[TLDCounts] page evidence read lane failed; reading on the request thread:', err.message);
+    return enrichPageTldCounts(domains);
+  }
+  if (indexedPending) {
+    // The read lane only reads the universe summary. When zone truth is the legacy
+    // index (or the lane could not open the summary) the lookup stays here.
+    evidence.indexed = {};
     try {
-      const truthRows = getZoneTruth().lookupMany(batch);
-      for (const [base, row] of truthRows) indexed.set(base, { tld_list: row.tld_list, updated_at: getZoneTruth().asOf });
+      for (let i = 0; i < params.bases.length; i += 900) {
+        for (const [base, row] of truth.lookupMany(params.bases.slice(i, i + 900))) evidence.indexed[base] = row.tld_list;
+      }
     } catch (err) {
-      console.warn('[TLDCounts] Indexed page evidence unavailable:', err.message);
+      evidence.indexedError = String((err && err.message) || err);
     }
   }
+  return applyPageExtensionEvidence(domains, evidence, universe);
+}
+
+function applyPageExtensionEvidence(domains, evidence, universe) {
+  if (evidence.indexedError) console.warn('[TLDCounts] Indexed page evidence unavailable:', evidence.indexedError);
+  const receipts = new Map(Object.entries(evidence.receipts));
+  const supplemental = new Map(Object.entries(evidence.supplemental));
+  const indexed = new Map(Object.entries(evidence.indexed).map(([base, tldList]) => [base, { tld_list: tldList, updated_at: evidence.indexedAsOf }]));
   for (let index = 0; index < domains.length; index += 1) {
     const d = domains[index];
     const baseName = d.base_name || domainBaseName(d.domain);
@@ -4252,6 +4255,8 @@ function dbReadLaneForSql(sql, laneHint = null) {
   // census never queues an interactive page or the freshness contract.
   if (SALE_WATCH_READ_LANES.includes(laneHint)) return laneHint;
   if (laneHint === 'interactive') return 'interactive';
+  // Its own worker: a list page's extension evidence never queues behind a long catalog sort.
+  if (laneHint === 'page-evidence') return 'page-evidence';
   if (laneHint === 'analytics') return 'analytics';
   return /\bzi\s*\./i.test(String(sql || '')) ? 'warehouse' : 'catalog';
 }
@@ -4702,9 +4707,11 @@ async function serveGoDaddyViaWorker(req, res, opts) {
       hydrateDb: isGoDaddy && GODADDY_MAIN_THREAD_ENRICHMENT_ENABLED && !opts.dateWindow && opts.limitNum <= 250,
     });
     traceGoDaddy('serve-after-hydrate', `domains=${domains.length}`);
+    // Extension evidence is read in a read lane first; the hydration step below then
+    // only overlays live fields and re-sorts, in the same order as before.
+    if (PROVIDER_NAMEVERSE_HYDRATION_ENABLED) domains = await enrichPageTldCountsOffMain(domains);
     domains = hydrateProviderSnapshotPage(domains, {
-      extensionHydration: PROVIDER_NAMEVERSE_HYDRATION_ENABLED,
-      enrichExtensions: enrichPageTldCounts,
+      extensionHydration: false,
       liveOverlay: isGoDaddy && GODADDY_MAIN_THREAD_ENRICHMENT_ENABLED,
       overlayLiveFields: overlayLiveListings,
       reapplySortBy: opts.sortBy === 'tlds_taken' ? 'tlds_taken' : null,
@@ -4798,7 +4805,7 @@ async function serveGoDaddyViaWorker(req, res, opts) {
   }
 }
 
-function buildGoDaddyCacheDomainsResponse(req, {
+async function buildGoDaddyCacheDomainsResponse(req, {
   stream,
   sortBy,
   sortDir,
@@ -4835,7 +4842,7 @@ function buildGoDaddyCacheDomainsResponse(req, {
   // "extensions taken" (tlds_taken) column was blank on godaddy-auction. Enrich from
   // the zone index here (reads zone_index.db + tld_check_cache only — no domains.db
   // write-lock), so extension counts are populated at any page size.
-  const domains = overlayLiveListings(enrichPageTldCounts(
+  const domains = overlayLiveListings(await enrichPageTldCountsOffMain(
     hydrateGoDaddyCacheRowsForUi(pageRows, stream, index.generatedAt, {
       hydrateDb: !dateWindow && limitNum <= 250,
     })
@@ -4944,7 +4951,7 @@ function filterSortGoDaddyCacheRows(req, context) {
   return { cache, rows };
 }
 
-function buildGoDaddyCacheCandidatesResponse(req, context) {
+async function buildGoDaddyCacheCandidatesResponse(req, context) {
   const {
     stream,
     limitNum,
@@ -4981,7 +4988,7 @@ function buildGoDaddyCacheCandidatesResponse(req, context) {
   });
   const reviewedRows = page.pageRows;
   const outputRows = reviewedRows.slice(0, outputLimit);
-  enrichPageTldCounts(outputRows);
+  await enrichPageTldCountsOffMain(outputRows);
   const candidates = outputRows.map(compactMode ? compactCandidateFromDomain : agentCandidateFromDomain);
 
   return {
@@ -5131,7 +5138,7 @@ function fullInventoryCapFields(context, returnedCount, totalMatched) {
   };
 }
 
-function buildAgentDomainCandidatesResponse(req, defaults = {}) {
+async function buildAgentDomainCandidatesResponse(req, defaults = {}) {
   const context = resolveAgentCandidateContext(req, defaults);
   const {
     compactMode,
@@ -5155,7 +5162,7 @@ function buildAgentDomainCandidatesResponse(req, defaults = {}) {
   } = context;
   const scrapeInfo = latestScrapeForStream(stream);
 
-  const cacheResponse = buildGoDaddyCacheCandidatesResponse(req, context);
+  const cacheResponse = await buildGoDaddyCacheCandidatesResponse(req, context);
   if (cacheResponse) return cacheResponse;
 
   const rowsSql = isRecentExpiredStream
@@ -5191,7 +5198,7 @@ function buildAgentDomainCandidatesResponse(req, defaults = {}) {
     `;
   const rows = db.prepare(rowsSql).all(params);
 
-  enrichPageTldCounts(rows);
+  await enrichPageTldCountsOffMain(rows);
   overlayGoDaddyInventoryRows(rows);
   const candidates = rows.slice(0, outputLimit).map(compactMode ? compactCandidateFromDomain : agentCandidateFromDomain);
 
@@ -5293,7 +5300,7 @@ async function streamAgentDomainCandidates(req, res, defaults = {}) {
     if (csv) res.write(COMPACT_CSV_COLS.join(',') + '\n');
     try {
       await streamRowBatches({
-        rows: streamRows, response: res, hydrate: enrichPageTldCounts,
+        rows: streamRows, response: res, hydrate: enrichPageTldCountsOffMain,
         serialize: (row, index) => {
           const candidate = mapFn(row, index);
           return csv ? compactCandidatesToCsv([candidate]).split('\n').slice(1).join('\n') + '\n'
@@ -5433,7 +5440,11 @@ app.get('/api/provider-snapshots/scan', async (req, res) => {
   }
 });
 
-app.get('/api/domains', (req, res) => {
+// The handler awaits its two cold-disk reads (the contains-search count probe and the
+// page's extension evidence) in read lanes. A thrown error reaches the same error
+// handler as before.
+app.get('/api/domains', (req, res, next) => { serveDomainsPage(req, res).catch(next); });
+async function serveDomainsPage(req, res) {
   const _perf = process.env.DS_PERF_LOG ? { t0: performance.now(), marks: {} } : null;
   const _mark = _perf ? (k) => { _perf.marks[k] = Math.round(performance.now() - _perf.t0); } : () => {};
   const cacheKey = req.url;
@@ -5708,8 +5719,12 @@ app.get('/api/domains', (req, res) => {
         const term = terms[0];
         const sortIsDiscovered = normalizeDomainSortField(effectiveSortField) === 'discovered_at';
         let ftsCount = 0;
-        try { ftsCount = db.prepare('SELECT COUNT(*) AS n FROM domain_fts WHERE domain_fts MATCH @m').get({ m: `"${term.replace(/"/g, '""')}"` }).n; }
-        catch { ftsCount = 0; }
+        const ftsProbe = { sql: 'SELECT COUNT(*) AS n FROM domain_fts WHERE domain_fts MATCH @m', params: { m: `"${term.replace(/"/g, '""')}"` } };
+        try {
+          ftsCount = DB_READ_WORKER_ENABLED
+            ? Number((await dbReadQuery(ftsProbe.sql, ftsProbe.params, 8000, 'page-evidence'))[0]?.n) || 0
+            : db.prepare(ftsProbe.sql).get(ftsProbe.params).n;
+        } catch { ftsCount = 0; }
         if (ftsCount > FTS_DENSE_CONTAINS_THRESHOLD && sortIsDiscovered) {
           bareLikeTextFilter = true;
           conditions.push('domain LIKE @q');
@@ -6044,7 +6059,7 @@ app.get('/api/domains', (req, res) => {
     });
     return;
   }
-  const goDaddyCacheResponse = buildGoDaddyCacheDomainsResponse(req, goDaddyCacheOpts);
+  const goDaddyCacheResponse = await buildGoDaddyCacheDomainsResponse(req, goDaddyCacheOpts);
   if (goDaddyCacheResponse) return res.json(goDaddyCacheResponse);
 
   // If client already knows the total (e.g. from stats), skip the COUNT scan.
@@ -6344,7 +6359,7 @@ app.get('/api/domains', (req, res) => {
   // identical regardless of HOW the rows were fetched, so it lives in this closure. The
   // synchronous branches call it inline; the heavy expiring branch awaits the off-main
   // worker then calls it — keeping the event loop free during the ~6-10s union sort.
-  const finish = (domains) => {
+  const finishPage = async (domains) => {
     if (takenInTlds.length) {
       domains = domains.map((row) => {
         const takenInEvidence = takenInTlds.map((target, index) => ({
@@ -6369,7 +6384,7 @@ app.get('/api/domains', (req, res) => {
       if (!valid) throw new Error('sibling-evidence-mismatch');
     }
     _mark('rows');
-    enrichPageTldCounts(domains, { skipZoneLookup: isVirtualExpiring });
+    await enrichPageTldCountsOffMain(domains);
     _mark('enrich');
     if (goDaddyLiveRequest) overlayGoDaddyInventoryRows(domains);
     overlayLiveListings(domains); // practically-live bids/price from live_listing_cache
@@ -6411,6 +6426,11 @@ app.get('/api/domains', (req, res) => {
     }
     res.json(result);
   };
+  // Every branch below hands its rows here. A failure answers this request; it is never
+  // left as an unhandled rejection, whichever branch started it.
+  const finish = (domains) => finishPage(domains).catch((err) => {
+    if (!res.headersSent) res.status(500).json({ error: String((err && err.message) || err) });
+  });
 
   // Heavy virtual-stream page queries that materialize + temp-sort a huge set freeze the
   // synchronous event loop for their whole duration (expiring non-fast sorts ~6-17s; expired
@@ -6507,7 +6527,7 @@ app.get('/api/domains', (req, res) => {
       ) WHERE _rn = 1 ORDER BY ${orderClause} LIMIT ${limitNum} OFFSET ${offset}
     `;
   serveRows(dedupeSql);
-});
+}
 
 // ── AgentForge app-owned APIs ────────────────────────────────────────────────
 app.get('/api/streams', (_req, res) => {
@@ -6609,7 +6629,7 @@ app.get('/api/agentforge/domain-candidates', async (req, res) => {
       await streamAgentDomainCandidates(req, res, { csv: wantsCsv && !wantsBulk });
       return;
     }
-    const resp = buildAgentDomainCandidatesResponse(req);
+    const resp = await buildAgentDomainCandidatesResponse(req);
     const compactMode = /^(1|true|yes|compact|names?)$/i.test(String(req.query.compact || req.query.fields || ''));
     if (compactMode && Array.isArray(resp.candidates)) {
       // CSV keeps the full-inventory pull ~4x lighter than JSON. Inventory/meta
@@ -6626,17 +6646,17 @@ app.get('/api/agentforge/domain-candidates', async (req, res) => {
 });
 
 // Compatibility endpoints for existing AgentForge prompts/runs.
-app.get('/api/agentforge/domain-picks', (req, res) => {
+app.get('/api/agentforge/domain-picks', async (req, res) => {
   try {
-    res.json(buildAgentDomainCandidatesResponse(req));
+    res.json(await buildAgentDomainCandidatesResponse(req));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.get('/api/agentforge/godaddy-auction-picks', (req, res) => {
+app.get('/api/agentforge/godaddy-auction-picks', async (req, res) => {
   try {
-    res.json(buildAgentDomainCandidatesResponse(
+    res.json(await buildAgentDomainCandidatesResponse(
       { query: { ...req.query, stream: 'godaddy-auction' } },
       { stream: 'godaddy-auction' }
     ));
@@ -7634,7 +7654,7 @@ app.get('/api/name-research', async (req, res) => {
     compare: compareResearchNames,
   });
   const sorted = rankedPage.rows;
-  enrichPageTldCounts(sorted);
+  await enrichPageTldCountsOffMain(sorted);
   const receiptsQueued = queueReceiptsForRows(sorted, { band: -800000, label: 'Research' });
   // List responses need compact evidence, not the repeated whole-universe
   // receipt. Exact extension members remain in tld_list and the full receipt
@@ -10409,7 +10429,7 @@ for (const [aliasPath, aliasStream] of Object.entries(CATEGORY_ALIASES)) {
       const fmt = String(req.query.format || '').toLowerCase();
       const explicitPagedJson = fmt === 'json' || req.query.limit != null || req.query.page != null;
       if (explicitPagedJson) {
-        const resp = buildAgentDomainCandidatesResponse(req, { stream: aliasStream });
+        const resp = await buildAgentDomainCandidatesResponse(req, { stream: aliasStream });
         const compactMode = /^(1|true|yes|compact|names?)$/i.test(String(req.query.compact || req.query.fields || ''));
         if (compactMode && Array.isArray(resp.candidates)) {
           res.set('X-DomainScout-Rows', String(resp.candidates.length));

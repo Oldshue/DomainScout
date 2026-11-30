@@ -104,6 +104,15 @@ function resolveCtConfig(env = process.env) {
     logListRefreshMs: num(env, 'DOMAINSCOUT_CT_LOG_LIST_REFRESH_MS', DAY_MS, 60000, 30 * DAY_MS),
     batch: Math.trunc(num(env, 'DOMAINSCOUT_CT_BATCH', 256, 1, 1024)),
     requestIntervalMs: num(env, 'DOMAINSCOUT_CT_REQUEST_INTERVAL_MS', 100, 0, 60000),
+    // A log that is behind is read this many batches at a time, fetched
+    // together and applied in order (stepTail). One at a time, a log's pace
+    // was one round trip per 256 entries plus the pause after it: 246 entries
+    // a second against the 270 a second Let's Encrypt was adding.
+    readAhead: Math.trunc(num(env, 'DOMAINSCOUT_CT_READ_AHEAD', 4, 1, 16)),
+    // What was read is applied this many entries at a time, each slice one
+    // transaction, with the thread released between slices so health and the
+    // other logs are never waiting behind a whole read.
+    applySlice: Math.trunc(num(env, 'DOMAINSCOUT_CT_APPLY_SLICE', 64, 1, 4096)),
     pollMs: num(env, 'DOMAINSCOUT_CT_POLL_MS', 10000, 10, 600000),
     maxEntriesPerSec: num(env, 'DOMAINSCOUT_CT_MAX_ENTRIES_PER_SEC', 1500, 1, 100000),
     maxLag: Math.trunc(num(env, 'DOMAINSCOUT_CT_MAX_LAG', 1000000, 256, 1e12)),
@@ -203,7 +212,7 @@ function openSqlite(file, { readonly = false } = {}) {
 function openLaunchStore(file) {
   if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
   const { db, driver } = openSqlite(file);
-  for (const pragma of ['journal_mode = WAL', 'synchronous = NORMAL', 'busy_timeout = 5000', 'cache_size = -16000', 'wal_autocheckpoint = 2000']) {
+  for (const pragma of ['journal_mode = WAL', 'synchronous = NORMAL', 'busy_timeout = 5000', 'cache_size = -64000', 'wal_autocheckpoint = 2000']) {
     try { db.exec(`PRAGMA ${pragma}`); } catch { /* best effort (e.g. WAL on :memory:) */ }
   }
   db.exec(`
@@ -262,10 +271,29 @@ function openLaunchStore(file) {
     metaGet: db.prepare('SELECT value FROM meta WHERE key = ?'),
     metaSet: db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'),
   };
+  // Which names might be in `recent`, held in memory (32 MB, four bits set per
+  // name). Nearly every certificate is for a name that was not registered in
+  // the last two weeks, and proving that from the table cost a read of a cold
+  // page per name: in production those reads held the detector's thread for
+  // 6 to 19 seconds a batch. A name the filter has never been given is answered
+  // without touching the disk; a name it may have been given is read as before.
+  // It only ever errs toward reading (rows pruned from the table stay set).
+  // It answers nothing until buildRecentFilter has walked the whole table.
+  const FILTER_BITS = 2 ** 28;
+  const filter = { bits: Buffer.alloc(FILTER_BITS / 8), ready: false, added: 0 };
+  const filterSlots = domain => {
+    const digest = crypto.createHash('sha1').update(String(domain)).digest();
+    return [digest.readUInt32BE(0) % FILTER_BITS, digest.readUInt32BE(4) % FILTER_BITS, digest.readUInt32BE(8) % FILTER_BITS, digest.readUInt32BE(12) % FILTER_BITS];
+  };
+  const filterAdd = domain => { for (const slot of filterSlots(domain)) filter.bits[slot >>> 3] |= 1 << (slot & 7); filter.added += 1; };
+  const filterMightHave = domain => { for (const slot of filterSlots(domain)) if (!(filter.bits[slot >>> 3] & (1 << (slot & 7)))) return false; return true; };
+  const recentPage = db.prepare('SELECT domain FROM recent WHERE domain > ? ORDER BY domain LIMIT ?');
+  const recentIn = new Map();
   const insertMany = (rows, day) => {
     db.exec('BEGIN');
     try {
       for (const [domain, kind, zone] of rows) {
+        filterAdd(domain);
         q.upsertRecent.run(domain, day, kind);
         if (zone) q.upsertZone.run(zone, day);
       }
@@ -283,9 +311,69 @@ function openLaunchStore(file) {
   const savedSeenAny = Number((q.metaGet.get('seen_any_rows') || {}).value);
   let seenAnyRows = Number.isFinite(savedSeenAny) && savedSeenAny >= 0 ? savedSeenAny : (Number(db.prepare('SELECT COUNT(*) AS n FROM seen_any').get().n) || 0);
   let deferredRows = Number(q.deferredCount.get().n) || 0;
+  let inBatch = false;
   return {
     db, driver,
-    recentOf: domain => q.recent.get(domain) || null,
+    /**
+     * Runs `work` as one transaction: every write it makes lands together or
+     * not at all. Certificate-log batches go through here, so a batch costs
+     * one commit instead of one per domain, and a failure part-way leaves the
+     * store exactly as it was (the batch is read again from the same
+     * position). A call made inside another joins the outer transaction.
+     */
+    batch: work => {
+      if (inBatch) return work();
+      const rowsBefore = seenAnyRows;
+      const deferredBefore = deferredRows;
+      inBatch = true;
+      db.exec('BEGIN');
+      try {
+        const result = work();
+        db.exec('COMMIT');
+        return result;
+      } catch (error) {
+        try { db.exec('ROLLBACK'); } catch { /* none open */ }
+        seenAnyRows = rowsBefore;
+        deferredRows = deferredBefore;
+        throw error;
+      } finally { inBatch = false; }
+    },
+    recentOf: domain => (filter.ready && !filterMightHave(domain) ? null : q.recent.get(domain) || null),
+    /** recentOf for many names at once: Map of every name asked -> row or null. One statement per 400 names the filter cannot rule out. */
+    recentMany: domains => {
+      const out = new Map();
+      const ask = [];
+      for (const domain of domains) {
+        if (out.has(domain)) continue;
+        out.set(domain, null);
+        if (!filter.ready || filterMightHave(domain)) ask.push(domain);
+      }
+      for (let i = 0; i < ask.length; i += 400) {
+        const part = ask.slice(i, i + 400);
+        let stmt = recentIn.get(part.length);
+        if (!stmt) { stmt = db.prepare(`SELECT domain, day, kind FROM recent WHERE domain IN (${part.map(() => '?').join(',')})`); if (part.length === 400) recentIn.set(400, stmt); }
+        for (const row of stmt.all(...part)) out.set(row.domain, { day: row.day, kind: row.kind });
+      }
+      return out;
+    },
+    /** Walks `recent` once, a page at a time with the loop free in between, and switches the filter on. */
+    buildRecentFilter: async ({ pageRows = 20000, pause = () => new Promise(resolve => setImmediate(resolve)) } = {}) => {
+      if (filter.ready || filter.building) return filter.building || true;
+      filter.building = (async () => {
+        let after = '';
+        for (;;) {
+          const rows = recentPage.all(after, pageRows);
+          for (const row of rows) filterAdd(row.domain);
+          if (rows.length < pageRows) break;
+          after = rows[rows.length - 1].domain;
+          await pause();
+        }
+        filter.ready = true;
+        return true;
+      })().finally(() => { filter.building = null; });
+      return filter.building;
+    },
+    recentFilter: () => ({ ready: filter.ready, added: filter.added }),
     hasZoneData: zone => !!q.zone.get(zone),
     isImported: (file, size, mtime) => { const row = q.imported.get(file); return !!row && row.size === size && row.mtime === mtime; },
     insertRecent: (rows, day) => insertMany(rows, day),
@@ -355,12 +443,12 @@ function openLaunchStore(file) {
     pruneEmitted: beforeMs => q.pruneEmitted.run(beforeMs).changes,
     /** Parks domains read before the index was ready; durable across restarts. */
     deferDomains: (rows, at) => {
-      db.exec('BEGIN');
+      if (!inBatch) db.exec('BEGIN');
       try {
         for (const row of rows) q.defer.run(row.domain, row.zone || null, row.ctLog || null, row.ctSeenAt ?? null, at);
-        db.exec('COMMIT');
+        if (!inBatch) db.exec('COMMIT');
       } catch (error) {
-        try { db.exec('ROLLBACK'); } catch { /* none open */ }
+        if (!inBatch) { try { db.exec('ROLLBACK'); } catch { /* none open */ } }
         throw error;
       }
       deferredRows += rows.length;
@@ -450,13 +538,13 @@ async function refreshRecentIndex({ store, universeDir, windowDays = 14, now = D
  * after the warm-up (ct-first-seen); any zone's first sighting once the
  * all-zone store has firstSeenHistoryDays of tailing history (ct-first-seen).
  */
-function evaluateLaunch({ domain, zone }, { store, config, nowMs, warmedUp, firstSeenReady = false, recordSeenAny = true }) {
+function evaluateLaunch({ domain, zone }, { store, config, nowMs, warmedUp, firstSeenReady = false, recordSeenAny = true, recentOf = null }) {
   if (store.isEmitted(domain)) return { launch: false, reason: 'duplicate' };
   const tld = lastLabel(domain);
   const zoneless = config.zonelessZones.includes('*') ? !store.hasZoneData(zone) : (config.zonelessZones.includes(zone) || config.zonelessZones.includes(tld));
   const firstSighting = zoneless ? store.markFirstSeen(domain, nowMs) : false;
   const anySighting = recordSeenAny && typeof store.markSeenAny === 'function' ? store.markSeenAny(domain, nowMs) : false;
-  const recent = store.recentOf(domain);
+  const recent = recentOf ? recentOf(domain) : store.recentOf(domain);
   const floor = shiftDay(utcDay(nowMs), -config.windowDays);
   if (recent && recent.day >= floor) return { launch: true, rule: recent.kind === 'went-live' ? 'went-live' : 'recent-add', addedDay: recent.day, source: LAUNCH_SOURCES.recentRegistration };
   if (zoneless) {
@@ -663,6 +751,10 @@ function createCtLaunchDetector(options = {}) {
   const controller = new AbortController();
   const errors = [];
   const counters = { entries: 0, parseErrors: 0, domains: 0, candidates: 0, duplicates: 0, deferred: 0, drained: 0, reasons: {} };
+  // Where the reading time goes, in wall-clock ms since start: waiting on the
+  // logs, parsing certificates, and applying them to the store. Published in
+  // health so a slow detector names its own limit.
+  const pace = { fetchMs: 0, parseMs: 0, storeMs: 0, reads: 0, readsDiscarded: 0 };
   const ruleCounts = {};
   const sourceCounts = {};
   const memo = new Map();
@@ -740,10 +832,15 @@ function createCtLaunchDetector(options = {}) {
     };
   }
 
+  // Set while a batch is being applied: the domains it added to the memo and
+  // the launches it claimed, so a batch that fails can be undone in full.
+  let applying = null;
+
   function remember(domain) {
     if (!config.memoSize) return false;
     if (memo.has(domain)) { memo.delete(domain); memo.set(domain, 1); return true; }
     memo.set(domain, 1);
+    if (applying) applying.remembered.push(domain);
     if (memo.size > config.memoSize) memo.delete(memo.keys().next().value);
     return false;
   }
@@ -761,6 +858,7 @@ function createCtLaunchDetector(options = {}) {
       try {
         verdict = evaluateLaunch({ domain, zone }, {
           store, config, nowMs, warmedUp: warmedUp(), firstSeenReady: ready, recordSeenAny: seenAnyRecording,
+          recentOf: applying?.recent ? name => (applying.recent.has(name) ? applying.recent.get(name) : store.recentOf(name)) : null,
         });
       } catch (error) {
         pauseSeenAny(`evidence write failed: ${error.code || error.message || error}`);
@@ -773,14 +871,41 @@ function createCtLaunchDetector(options = {}) {
       ruleCounts[verdict.rule] = (ruleCounts[verdict.rule] || 0) + 1;
       sourceCounts[job.source] = (sourceCounts[job.source] || 0) + 1;
       launches.push(job);
-      observer.enqueue(job);
+      if (applying) applying.jobs.push(job);
+      else observer.enqueue(job);
     }
     return launches;
+  }
+
+  /**
+   * Applies one batch of evidence as a unit. Its store writes are one
+   * transaction; its launches reach the observer only once that transaction
+   * has committed. If anything in it fails, the store is rolled back and the
+   * memo forgets the batch's domains, so reading the same entries again
+   * evaluates every one of them (a memo left in place would call them
+   * duplicates and the launches would be lost).
+   */
+  function applyBatch(work) {
+    if (applying) return work();
+    const batch = { remembered: [], jobs: [] };
+    applying = batch;
+    let result;
+    try {
+      result = typeof store.batch === 'function' ? store.batch(work) : work();
+    } catch (error) {
+      for (const domain of batch.remembered) memo.delete(domain);
+      throw error;
+    } finally { applying = null; }
+    for (const job of batch.jobs) observer.enqueue(job);
+    return result;
   }
 
   function processEntries(tail, entries) {
     const launches = [];
     const parked = [];
+    // Certificates are parsed first (no store access), then applied together.
+    const parsed = [];
+    const parseStart = performance.now();
     for (const entry of entries) {
       counters.entries += 1;
       if (tail) tail.entries += 1;
@@ -788,14 +913,30 @@ function createCtLaunchDetector(options = {}) {
       let domains;
       try { domains = ctLog.entryDomains(entry); }
       catch { counters.parseErrors += 1; if (tail) tail.parseErrors += 1; continue; }
-      if (tail && !indexReady) {
-        for (const d of domains) parked.push({ domain: d.domain, zone: d.zone, ctLog: tail.name || null, ctSeenAt: entry.timestamp || null });
-        continue;
-      }
-      launches.push(...processDomains(domains, { ctLog: tail?.name || null, ctSeenAt: entry.timestamp || null }));
+      parsed.push({ entry, domains });
     }
-    // Parked before the position advances, so a restart never skips them.
-    if (parked.length) { store.deferDomains(parked, clock()); counters.deferred += parked.length; }
+    const storeStart = performance.now();
+    pace.parseMs += storeStart - parseStart;
+    try {
+      applyBatch(() => {
+        // The recent-registration rows of every name in the batch, read together.
+        if (applying && typeof store.recentMany === 'function' && !(tail && !indexReady)) {
+          const names = [];
+          for (const { domains } of parsed) for (const d of domains) if (!memo.has(d.domain)) names.push(d.domain);
+          if (names.length) applying.recent = store.recentMany(names);
+        }
+        for (const { entry, domains } of parsed) {
+          if (tail && !indexReady) {
+            for (const d of domains) parked.push({ domain: d.domain, zone: d.zone, ctLog: tail.name || null, ctSeenAt: entry.timestamp || null });
+            continue;
+          }
+          launches.push(...processDomains(domains, { ctLog: tail?.name || null, ctSeenAt: entry.timestamp || null }));
+        }
+        // Parked before the position advances, so a restart never skips them.
+        if (parked.length) store.deferDomains(parked, clock());
+      });
+    } finally { pace.storeMs += performance.now() - storeStart; }
+    counters.deferred += parked.length;
     return launches;
   }
 
@@ -806,13 +947,12 @@ function createCtLaunchDetector(options = {}) {
       while (!controller.signal.aborted && indexReady) {
         const rows = store.takeDeferred(2000);
         if (!rows.length) break;
-        store.db.exec('BEGIN');
         try {
-          for (const row of rows) processDomains([{ domain: row.domain, zone: row.zone }], { ctLog: row.log, ctSeenAt: row.seen_at, at: Number(row.at) });
-          store.dropDeferred(rows[rows.length - 1].id);
-          store.db.exec('COMMIT');
+          applyBatch(() => {
+            for (const row of rows) processDomains([{ domain: row.domain, zone: row.zone }], { ctLog: row.log, ctSeenAt: row.seen_at, at: Number(row.at) });
+            store.dropDeferred(rows[rows.length - 1].id);
+          });
         } catch (error) {
-          try { store.db.exec('ROLLBACK'); } catch { /* none open */ }
           recordError('deferred', error);
           break;
         }
@@ -855,7 +995,7 @@ function createCtLaunchDetector(options = {}) {
       // out (a big answer over a slow path never completes), grown back as
       // reads succeed.
       batch: config.batch,
-      paceAt: null, paceLag: 0,
+      paceAt: null, paceLag: 0, served: null,
       lastError: null, lastErrorAt: null, lastHeadAt: null, lastReadAt: null, retired: false, controller: new AbortController(),
     };
   }
@@ -898,7 +1038,45 @@ function createCtLaunchDetector(options = {}) {
     return true;
   }
 
-  /** One pass of a log: refresh the head when caught up, else read one batch/tile. Returns the delay before the next step. */
+  /**
+   * Reads from the log's position: one batch when it is near the head, up to
+   * config.readAhead batches at once when it is behind. The reads are sent
+   * together and joined in order; the result is always one unbroken run of
+   * entries starting at the position. A later read that failed, came back
+   * short or does not line up is dropped along with everything after it and
+   * is simply asked for again on the next step. A failure of the first read
+   * is the step's failure, as before. A log already being asked for less
+   * than a full batch (it timed out) is never read ahead.
+   */
+  async function readAhead(tail) {
+    const tiled = tail.api === 'static' || tail.client?.api === 'static';
+    // A log that answers with fewer entries than asked is asked for that many
+    // from then on, so reads sent together still line up.
+    const span = tiled ? ctLog.TILE_WIDTH : Math.min(tail.batch, tail.served || tail.batch);
+    const starts = [tail.position];
+    if (config.readAhead > 1 && tail.batch >= config.batch && tail.consecutiveErrors === 0) {
+      let next = tiled ? (Math.floor(tail.position / span) + 1) * span : tail.position + span;
+      while (starts.length < config.readAhead && next < tail.treeSize) { starts.push(next); next += span; }
+    }
+    tail.requests += starts.length;
+    pace.reads += starts.length;
+    const asked = tiled ? tail.batch : span;
+    const results = await Promise.allSettled(starts.map(start => tail.client.read(start, tail.treeSize, asked)));
+    if (results[0].status === 'rejected') throw results[0].reason;
+    const first = results[0].value || [];
+    if (!tiled && first.length && first.length < span && tail.position + first.length < tail.treeSize) tail.served = first.length;
+    const entries = [];
+    let expected = tail.position;
+    for (let i = 0; i < results.length; i += 1) {
+      const got = results[i].status === 'fulfilled' ? results[i].value : null;
+      if (!got || !got.length || starts[i] !== expected || got[0].index !== expected) { pace.readsDiscarded += results.length - i; break; }
+      for (const entry of got) entries.push(entry);
+      expected = got[got.length - 1].index + 1;
+    }
+    return entries;
+  }
+
+  /** One pass of a log: refresh the head when caught up, else read from its position. Returns the delay before the next step. */
   async function stepTail(tail) {
     try {
       if (tail.position === null || tail.treeSize === null || tail.position >= tail.treeSize) {
@@ -927,17 +1105,28 @@ function createCtLaunchDetector(options = {}) {
       if (tail.position >= tail.treeSize) return config.pollMs;
       // Backpressure: never drop parked domains; pause reading instead.
       if (!indexReady && store.deferredRows() >= config.maxDeferred) return config.pollMs;
-      tail.requests += 1;
-      const entries = await tail.client.read(tail.position, tail.treeSize, tail.batch);
+      const stepStart = performance.now();
+      const entries = await readAhead(tail);
+      pace.fetchMs += performance.now() - stepStart;
       if (!entries.length) return config.pollMs;
       if (tail.batch < config.batch) tail.batch = Math.min(config.batch, Math.ceil(tail.batch * 1.25));
-      processEntries(tail, entries);
-      tail.position = entries[entries.length - 1].index + 1;
+      // Slice by slice, each one transaction. The position moves only past
+      // slices that committed: a failure leaves it at the start of the slice
+      // that failed, with nothing of that slice kept.
+      for (let i = 0; i < entries.length; i += config.applySlice) {
+        if (i) await yieldLoop();
+        const slice = entries.slice(i, i + config.applySlice);
+        processEntries(tail, slice);
+        tail.position = slice[slice.length - 1].index + 1;
+      }
       tail.lastReadAt = new Date(clock()).toISOString();
       tail.consecutiveErrors = 0;
       settleCatchUp(tail);
       persistPositions();
-      return Math.max(config.requestIntervalMs, (entries.length * 1000) / config.maxEntriesPerSec);
+      // The per-log entry rate is a ceiling on the whole step, so the time the
+      // read and the store already took counts toward the pause.
+      const owed = (entries.length * 1000) / config.maxEntriesPerSec - (performance.now() - stepStart);
+      return Math.max(config.requestIntervalMs, owed);
     } catch (error) {
       tail.errors += 1;
       tail.consecutiveErrors += 1;
@@ -1057,6 +1246,7 @@ function createCtLaunchDetector(options = {}) {
         lastHeadAt: tail.lastHeadAt, lastReadAt: tail.lastReadAt,
       })),
       counters: { ...counters, reasons: { ...counters.reasons }, rules: { ...ruleCounts }, sources: { ...sourceCounts } },
+      pace: { fetchMs: Math.round(pace.fetchMs), parseMs: Math.round(pace.parseMs), storeMs: Math.round(pace.storeMs), reads: pace.reads, readsDiscarded: pace.readsDiscarded, readAhead: config.readAhead, recentFilter: store.recentFilter?.() || null },
       ...obs,
       index, store: storeCounts,
       memory: { rssMb: Math.round(process.memoryUsage().rss / 1048576), heapUsedMb: Math.round(process.memoryUsage().heapUsed / 1048576), memo: memo.size },
@@ -1106,6 +1296,7 @@ function createCtLaunchDetector(options = {}) {
       });
     }
     refreshIndex().then(() => drainDeferred()).catch(error => recordError('zone index', error));
+    Promise.resolve(store.buildRecentFilter?.()).catch(error => recordError('recent filter', error));
     const synced = syncLogs().catch(error => recordError('log list', error));
     if (!resumed) await synced;
     await writeHealth();

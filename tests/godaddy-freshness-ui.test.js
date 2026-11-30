@@ -241,13 +241,16 @@ test('desktop GoDaddy pages can avoid all main-thread SQLite enrichment', () => 
   assert.match(server, /hydrateDb: isGoDaddy && GODADDY_MAIN_THREAD_ENRICHMENT_ENABLED/);
   assert.match(server, /domains = hydrateProviderSnapshotPage\(domains, \{/);
   assert.match(server, /DOMAINSCOUT_PROVIDER_NAMEVERSE_HYDRATION/);
-  assert.match(server, /extensionHydration: PROVIDER_NAMEVERSE_HYDRATION_ENABLED/);
+  // Extension evidence is read in a read lane before the hydration step, under the same switch.
+  assert.match(server, /if \(PROVIDER_NAMEVERSE_HYDRATION_ENABLED\) domains = await enrichPageTldCountsOffMain\(domains\);/);
+  assert.match(server, /extensionHydration: false,/);
   assert.match(server, /liveOverlay: isGoDaddy && GODADDY_MAIN_THREAD_ENRICHMENT_ENABLED/);
 });
 
 test('selected-TLD market views render verified positives without awaiting a whole-inventory sweep', () => {
   const serveStart = server.indexOf('async function serveGoDaddyViaWorker');
-  const serveEnd = server.indexOf('\nfunction buildGoDaddyCacheDomainsResponse', serveStart);
+  const serveEnd = server.indexOf('\nasync function buildGoDaddyCacheDomainsResponse', serveStart);
+  assert.ok(serveEnd > serveStart);
   const serve = server.slice(serveStart, serveEnd);
   assert.match(serve, /loadTakenInEvidenceProjection\(req\.query, \{ stream, meta \}\)/);
   assert.doesNotMatch(serve, /requireCompleteMarketSiblingCoverage/);
@@ -263,9 +266,15 @@ test('selected-TLD market views render verified positives without awaiting a who
 });
 
 test('provider page evidence avoids random probes for labels without complete receipts', () => {
+  // The reads live in server/page-extension-evidence.js (shared by the read lane and
+  // the in-place form); the request thread only materializes what they return.
   const start = server.indexOf('function enrichPageTldCounts');
   const end = server.indexOf('\nfunction overlayGoDaddyInventoryRows', start);
-  const projection = server.slice(start, end);
+  assert.ok(start > 0 && end > start);
+  const materialize = server.slice(start, end);
+  assert.doesNotMatch(materialize, /db\.prepare\(/, 'page evidence SQL stays in the shared reader');
+  assert.match(materialize, /readPageExtensionEvidence\(db, params/);
+  const projection = fs.readFileSync(path.join(__dirname, '../server/page-extension-evidence.js'), 'utf8') + materialize;
   assert.match(projection, /FROM base_tld_counts/);
   assert.match(projection, /source = 'nameverse-complete'/);
   assert.match(projection, /source = \?/);

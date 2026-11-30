@@ -143,4 +143,4 @@ function getZoneTruth() {
   return result;
 }
 
-module.exports = { getZoneTruth };
+module.exports = { getZoneTruth, zoneTruthDataDir: dataDir };
