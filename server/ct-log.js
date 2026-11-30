@@ -251,29 +251,56 @@ function selectLogs(list, { operators = DEFAULT_OPERATORS, max = 6, now = Date.n
 // ── HTTP clients ───────────────────────────────────────────────────────────
 
 class CtHttpError extends Error {
-  constructor(message, { status = null, retryAfter = null } = {}) {
+  constructor(message, { status = null, retryAfter = null, timeout = false } = {}) {
     super(message);
     this.name = 'CtHttpError';
     this.status = status;
     this.retryAfter = retryAfter;
+    this.timeout = timeout;
   }
 }
 
+/**
+ * One GET with a deadline on the whole exchange, body included. A log that
+ * sent its headers and then stopped sending left the old reader waiting on
+ * the body for good: no error, no retry, a tail that simply never moved
+ * (Cloudflare Nimbus from production, 2026-11-30). Whatever the transport
+ * does with the abort, the caller gets an answer or a `timeout` error within
+ * `timeoutMs`.
+ */
 async function httpGet(url, { fetchImpl = globalThis.fetch, timeoutMs = 20000, userAgent = DEFAULT_USER_AGENT, as = 'json' } = {}) {
-  let res;
-  try {
-    res = await fetchImpl(url, { headers: { 'user-agent': userAgent, accept: as === 'json' ? 'application/json' : '*/*' }, signal: AbortSignal.timeout(timeoutMs) });
-  } catch (error) {
-    throw new CtHttpError(`network: ${error?.message || error}`);
-  }
-  if (!res.ok) {
-    let snippet = '';
-    try { snippet = (await res.text()).replace(/\s+/g, ' ').trim().slice(0, 160); } catch { /* ignore */ }
-    throw new CtHttpError(`HTTP ${res.status}${snippet ? ` "${snippet}"` : ''} for ${url}`, { status: res.status, retryAfter: res.headers?.get?.('retry-after') || null });
-  }
-  if (as === 'json') return res.json();
-  if (as === 'text') return res.text();
-  return Buffer.from(await res.arrayBuffer());
+  const controller = new AbortController();
+  let deadline;
+  const expired = new Promise((_, reject) => {
+    deadline = setTimeout(() => {
+      reject(new CtHttpError(`network: no complete response in ${timeoutMs} ms (timeout)`, { timeout: true }));
+      controller.abort();
+    }, timeoutMs);
+  });
+  const exchange = (async () => {
+    let res;
+    try {
+      res = await fetchImpl(url, { headers: { 'user-agent': userAgent, accept: as === 'json' ? 'application/json' : '*/*' }, signal: controller.signal });
+    } catch (error) {
+      throw new CtHttpError(`network: ${error?.message || error}`);
+    }
+    if (!res.ok) {
+      let snippet = '';
+      try { snippet = (await res.text()).replace(/\s+/g, ' ').trim().slice(0, 160); } catch { /* ignore */ }
+      throw new CtHttpError(`HTTP ${res.status}${snippet ? ` "${snippet}"` : ''} for ${url}`, { status: res.status, retryAfter: res.headers?.get?.('retry-after') || null });
+    }
+    try {
+      if (as === 'json') return await res.json();
+      if (as === 'text') return await res.text();
+      return Buffer.from(await res.arrayBuffer());
+    } catch (error) {
+      throw new CtHttpError(`network: ${error?.message || error}`);
+    }
+  })();
+  // A late rejection of the abandoned exchange is nobody's to handle.
+  exchange.catch(() => {});
+  try { return await Promise.race([exchange, expired]); }
+  finally { clearTimeout(deadline); }
 }
 
 function createRfc6962Client(log, opts = {}) {
