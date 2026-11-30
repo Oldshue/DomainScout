@@ -651,7 +651,33 @@ function searchIds(db, { q, fromN, toN }) {
  * rows are the requested verdicts only. With q the rows are the names holding
  * every query word (whole words, name only) and matchCounts counts them.
  */
+// A sold row is shown only once it has been judged under the current rules.
+// After a rules change the worker re-judges stored rows over hours, newest
+// first; until it reaches a row, that row's 'sold' is the OLD rule's answer
+// (2026-11-30: delisted names stayed on the page as sales for hours). Such
+// rows are held back, never shown as sales. heldForRules says how many.
 function readLedgerDaily(db, query = {}) {
+  const out = readLedgerDailyStored(db, query);
+  if (!out || !Array.isArray(out.days)) return out;
+  let versionOf;
+  try { versionOf = db.prepare('SELECT version FROM sale_watch_assessments WHERE domain = ?'); } catch (_) { return out; }
+  const current = require('./sale-watch-evidence').VERSION;
+  let held = 0;
+  for (const d of out.days) {
+    if (!Array.isArray(d.rows)) continue;
+    d.rows = d.rows.filter(row => {
+      if (row.verdict !== 'sold') return true;
+      const stored = versionOf.get(row.domain);
+      if (!stored || stored.version === current) return true;
+      held += 1;
+      return false;
+    });
+  }
+  out.heldForRules = held;
+  return out;
+}
+
+function readLedgerDailyStored(db, query = {}) {
   const { from, to, verdicts, q = '', cursor = null } = query.scope === 'ledger' && Array.isArray(query.verdicts) ? query : normalizeLedgerQuery(query, { now: query.now || null });
   const base = { schema: LEDGER_SCHEMA, scope: 'ledger', from, to, q, verdicts, verdictOrder: VERDICTS.slice(), verdictLabels: VERDICT_LABELS, retentionDays: RETENTION_DAYS };
   if (!ledgerAvailable(db)) return { ...base, status: 'pending', detail: 'The ledger is being built by the indexer', days: [], pagination: { nextCursor: null } };

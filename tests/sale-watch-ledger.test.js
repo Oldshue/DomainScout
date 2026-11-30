@@ -144,6 +144,25 @@ test('the ledger holds every stored verdict at once: sold, lead, unknown, portfo
   db.close();
 });
 
+test('a sold row judged under an older rule is held back until it is re-judged; other verdicts are untouched', () => {
+  const db = buildDb();
+  const built = { discovery: { buyerUse: true, homepage: { active: true, status: 200, title: 'Modal Inference: serverless GPUs', finalUrl: 'https://modalinference.com/' } } };
+  insertCandidate(db, departure('modalinference.com', 20, built));
+  insertCandidate(db, departure('matrixinference.com', 20, { discovery: { buyerUse: true, homepage: { active: true, status: 200, title: 'Matrix Inference: model hosting', finalUrl: 'https://matrixinference.com/' } } }));
+  insertCandidate(db, departure('obsidianinference.com', 1));
+  store.storeAssessmentsSync(db, { now: NOW });
+  assert.deepEqual(names(read(db, { verdict: 'sold' })).sort(), ['matrixinference.com', 'modalinference.com']);
+  db.prepare("UPDATE sale_watch_assessments SET version = 'sale-evidence-v20' WHERE domain = 'matrixinference.com'").run();
+  const sold = read(db, { verdict: 'sold' });
+  assert.deepEqual(names(sold), ['modalinference.com']);
+  assert.equal(sold.heldForRules, 1);
+  const found = read(db, { verdict: 'sold', q: 'inference' });
+  assert.deepEqual(names(found), ['modalinference.com']);
+  assert.equal(found.heldForRules, 1);
+  assert.equal(read(db, { verdict: 'lead' }).heldForRules, 0);
+  db.close();
+});
+
 test('name-word search matches the name only: a site about inference under another name is not returned', () => {
   const db = buildDb();
   for (const name of ['matrixinference.com', 'modalinference.com', 'obsidianinference.com', 'inferencesoc.com']) insertCandidate(db, departure(name, 8));
