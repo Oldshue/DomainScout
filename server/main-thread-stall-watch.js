@@ -27,7 +27,7 @@
 const { Worker, isMainThread, workerData } = require('worker_threads');
 
 const DEFAULT_THRESHOLD_MS = 5000;
-const DEFAULT_REPEAT_MS = 30000;
+const DEFAULT_REPEAT_MS = 10000;
 const BEAT_MS = 250;
 const DEFAULT_PROBE_MS = 10000;
 const DEFAULT_PROBE_TIMEOUT_MS = 8000;

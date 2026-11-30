@@ -197,6 +197,9 @@ execBootSchema(`
     domains_new INTEGER DEFAULT 0,
     error TEXT
   );
+  -- "The latest run of one stream" is asked on every status read; without
+  -- this it scans the whole log, which is never pruned.
+  CREATE INDEX IF NOT EXISTS idx_scrape_log_stream_ran ON scrape_log(stream, ran_at DESC, id DESC);
 
   CREATE TABLE IF NOT EXISTS tld_check_cache (
     base_name  TEXT PRIMARY KEY,
