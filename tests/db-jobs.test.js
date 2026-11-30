@@ -7,10 +7,10 @@ const { runDbJob, JOBS } = require('../server/db-jobs');
 
 function fakeFork(script) {
   const calls = [];
-  const fork = (file, name, env) => {
+  const fork = (file, name, env, args) => {
     const child = new EventEmitter();
     child.kill = () => { child.killed = true; setImmediate(() => child.emit('exit', null, 'SIGKILL')); };
-    calls.push({ file, name, env, child });
+    calls.push({ file, name, env, args, child });
     script(child);
     return child;
   };
@@ -50,5 +50,10 @@ test('one job never runs twice at once; a job that dies or hangs resolves as a f
   assert.equal(hung.calls[0].child.killed, true);
 
   assert.equal((await runDbJob('no-such-job')).ok, false);
-  assert.deepEqual(Object.keys(JOBS).sort(), ['discovered-hygiene', 'fts-sync']);
+  assert.deepEqual(Object.keys(JOBS).sort(), ['availability-backlog', 'availability-candidates', 'discovered-hygiene', 'fts-sync']);
+
+  // Different arguments are different work and do not share a run.
+  const two = fakeFork(child => setImmediate(() => { child.emit('message', { ok: true, result: {} }); child.emit('exit', 0, null); }));
+  await Promise.all([runDbJob('availability-backlog', { fork: two.fork, args: { tlds: ['.ai'] } }), runDbJob('availability-backlog', { fork: two.fork })]);
+  assert.deepEqual(two.calls.map(call => call.args), [{ tlds: ['.ai'] }, {}]);
 });

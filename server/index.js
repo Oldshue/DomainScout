@@ -726,7 +726,15 @@ function scheduleExpiredAvailabilityCooldownRetry(reason = 'cooldown') {
   return cooldownRetrySnapshot();
 }
 
-function getExpiredAvailabilityStatus({ force = false } = {}) {
+// The backlog estimate counts the whole expired universe: in a child process,
+// never on the thread that answers requests (server/db-jobs.js).
+async function availabilityBacklogOffMain(options = {}) {
+  const done = await require('./db-jobs').runDbJob('availability-backlog', { args: options.tlds ? { tlds: options.tlds } : {}, timeoutMs: CONFIG_STATUS_READ_TIMEOUT_MS });
+  if (!done.ok) throw new Error(done.error);
+  return done.result;
+}
+
+async function getExpiredAvailabilityStatus({ force = false } = {}) {
   const ttlMs = Math.max(30_000, parseInt(process.env.DOMAINSCOUT_EXPIRED_STATUS_TTL_MS || '120000', 10) || 120_000);
   if (!force && expiredAvailabilityStatusCache && Date.now() - expiredAvailabilityStatusCache.ts < ttlMs) {
     const cachedValue = expiredAvailabilityStatusCache.value;
@@ -746,21 +754,21 @@ function getExpiredAvailabilityStatus({ force = false } = {}) {
     }
   }
 
-  const latestAttempt = db.prepare(`
+  const latestAttempt = (await dbReadQuery(`
     SELECT ran_at, domains_found, domains_new, error
     FROM scrape_log
     WHERE stream = 'expired-availability'
     ORDER BY ran_at DESC, id DESC
     LIMIT 1
-  `).get() || null;
-  const latest = db.prepare(`
+  `, [], CONFIG_STATUS_READ_TIMEOUT_MS))[0] || null;
+  const latest = (await dbReadQuery(`
     SELECT ran_at, domains_found, domains_new, error
     FROM scrape_log
     WHERE stream = 'expired-availability'
       AND (domains_found > 0 OR error IS NOT NULL)
     ORDER BY ran_at DESC, id DESC
     LIMIT 1
-  `).get() || latestAttempt;
+  `, [], CONFIG_STATUS_READ_TIMEOUT_MS))[0] || latestAttempt;
 
   const active = readActiveExpiredAvailabilityLock();
   const cooldowns = getAvailabilityCooldowns();
@@ -772,7 +780,10 @@ function getExpiredAvailabilityStatus({ force = false } = {}) {
   let dueEstimate = null;
   let error = null;
   try {
-    const rows = selectAvailabilityCandidates({ limit: sampleLimit });
+    // In a child process: the selector scans the expired universe (server/db-jobs.js).
+    const sampled = await require('./db-jobs').runDbJob('availability-candidates', { args: { limit: sampleLimit }, timeoutMs: CONFIG_STATUS_READ_TIMEOUT_MS });
+    if (!sampled.ok) throw new Error(sampled.error);
+    const rows = sampled.result;
     dueSample = {
       limit: sampleLimit,
       count: rows.length,
@@ -811,7 +822,7 @@ function getExpiredAvailabilityStatus({ force = false } = {}) {
   if (!dueEstimate) {
     try {
       const estimate = {
-        ...estimateAvailabilityBacklog(),
+        ...(await availabilityBacklogOffMain()),
         computedAt: new Date().toISOString(),
       };
       setPersistentCache('expired-availability-backlog', estimate);
@@ -6858,14 +6869,14 @@ app.post('/api/dropped-feed-sync', (req, res) => {
   res.json(result);
 });
 
-app.get('/api/expired-availability-backlog', (req, res) => {
+app.get('/api/expired-availability-backlog', async (req, res) => {
   const force = req.query.force === '1';
   const scopedTlds = parseScopedTlds(req.query.tlds || req.query.tld);
   if (scopedTlds.length) {
     const started = Date.now();
     try {
       const estimate = {
-        ...estimateAvailabilityBacklog({ tlds: scopedTlds }),
+        ...(await availabilityBacklogOffMain({ tlds: scopedTlds })),
         computedAt: new Date().toISOString(),
       };
       return res.json({
@@ -6907,7 +6918,7 @@ app.get('/api/expired-availability-backlog', (req, res) => {
   const started = Date.now();
   try {
     const estimate = {
-      ...estimateAvailabilityBacklog(),
+      ...(await availabilityBacklogOffMain()),
       computedAt: new Date().toISOString(),
     };
     setPersistentCache('expired-availability-backlog', estimate);
@@ -8316,7 +8327,7 @@ app.get('/api/config-status', (req, res) => {
 async function buildFullConfigStatus() {
   const zoneStats = getZoneIndexStats();
   await yieldToMainLoop();
-  const expiredAvailability = getExpiredAvailabilityStatus();
+  const expiredAvailability = await getExpiredAvailabilityStatus();
   const registrarAvailability = {
     ...getRegistrarAvailabilityConfig(),
     registrarBlockedBacklogTotal: expiredAvailability.dueEstimate?.blockedTotal ?? 0,
