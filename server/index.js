@@ -10400,7 +10400,7 @@ app.get('*', (req, res) => {
 if (RECON_ENABLED) saleWatchDailySnapshot.loadFromFile();
 app.listen(PORT, () => {
   // Names the code the web process is stuck in whenever it stops answering.
-  require('./main-thread-stall-watch').startMainThreadStallWatch();
+  require('./main-thread-stall-watch').startMainThreadStallWatch({ port: PORT });
   if (db.maintenanceDeferred) void require('./db-maintenance-child').startDbMaintenance();
   if (RECON_ENABLED) {
     const hook = process.env.DOMAINSCOUT_SALE_WATCH_WAVE_TEST_HOOKS === '1' ? (process.env.DOMAINSCOUT_SALE_WATCH_MIGRATION_TEST_HOOK || null) : null;
