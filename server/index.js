@@ -6791,7 +6791,10 @@ function scopedCooldowns(cooldowns, tlds) {
 
 // ── POST /api/expired-availability-refresh ─────────────────────────────────
 // Confirms due dropped/expired domains as registerable via RDAP + DNS.
-app.post('/api/expired-availability-refresh', (req, res) => {
+// The due-names preview reads the expired tables (9s on a cold disk, named by the
+// stall watch), so it runs as a database job and the handler awaits it.
+app.post('/api/expired-availability-refresh', (req, res, next) => { refreshExpiredAvailability(req, res).catch(next); });
+async function refreshExpiredAvailability(req, res) {
   const body = req.body && typeof req.body === 'object' ? req.body : {};
   const options = {};
   if (body.tlds || body.tld) {
@@ -6824,7 +6827,7 @@ app.post('/api/expired-availability-refresh', (req, res) => {
     try {
       const allCooldowns = getAvailabilityCooldowns();
       const cooldowns = scopedCooldowns(allCooldowns, scopedTlds);
-      const previewRows = selectAvailabilityCandidates(options);
+      const previewRows = await require('./db-jobs').runDbJob('availability-preview', { args: options, timeoutMs: 120000 });
       const previewLimit = options.limit || null;
       duePreview = {
         limit: previewLimit,
@@ -6875,7 +6878,7 @@ app.post('/api/expired-availability-refresh', (req, res) => {
       ? 'Expired availability refresh started in background'
       : result.message,
   });
-});
+}
 
 app.get('/api/expired-availability-refresh', (_req, res) => {
   res.json({
