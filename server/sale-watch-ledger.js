@@ -17,6 +17,9 @@
 //     and, for every departure it DOES admit, an 'unknown' row that waits for
 //     the assessment (src import), so a day's rows equal the day's departures
 //     from the moment the import ends. The assessment then takes that row over.
+// One more source writes 'sold' rows, for sales with no departure at all: the
+// listing sweep (server/sale-watch-listing-sweep.js), classification
+// 'listing-closed', dated the day the listing was first seen closed.
 // A destination on DNS shared by unrelated owners (a registrar's default
 // nameservers, a hosting / CDN DNS provider) is never 'moved' by volume alone:
 // see nameserver-classes.js learnedPlatformDecision.
@@ -57,7 +60,11 @@ const DEFAULT_VERDICTS = Object.freeze(['sold', 'lead']);
 const VERDICT_LABELS = Object.freeze({ sold: 'Sold / probably sold', lead: 'Lead', moved: 'Moved to another seller or parking', expired: 'Expired', unknown: 'Unknown', portfolio: 'Portfolio move' });
 // Classification codes stored in cls (append only: stored rows keep their code).
 const CLASSIFICATIONS = Object.freeze(['unconfirmed-move', 'likely-sale', 'transferred-and-built', 'transfer-completed', 'acquisition-candidate',
-  'seller-departure', 'transfer-in-progress', 'platform-destination', 'lander-migration', 'expiration', 'portfolio-kit', 'registry-hold', 'reported-sale']);
+  'seller-departure', 'transfer-in-progress', 'platform-destination', 'lander-migration', 'expiration', 'portfolio-kit', 'registry-hold', 'reported-sale',
+  // A sale that closed at Afternic while the name stayed on Afternic nameservers
+  // (server/sale-watch-listing-sweep.js). Not a departure: such a row is written
+  // by that lane alone and is left out of the departure completeness numbers.
+  'listing-closed']);
 const SRC_ASSESSMENT = 0;
 const SRC_IMPORT = 1;
 
@@ -662,11 +669,20 @@ function readLedgerDaily(db, query = {}) {
   let versionOf;
   try { versionOf = db.prepare('SELECT version FROM sale_watch_assessments WHERE domain = ?'); } catch (_) { return out; }
   const current = require('./sale-watch-evidence').VERSION;
+  const listing = require('./sale-watch-listing-sweep');
   let held = 0;
   for (const d of out.days) {
     if (!Array.isArray(d.rows)) continue;
     d.rows = d.rows.filter(row => {
       if (row.verdict !== 'sold') return true;
+      // A sale the listing sweep found: its own rule and evidence, not a stored assessment's.
+      const closed = listing.listingSale(db, row.domain);
+      if (row.classification === listing.CLASSIFICATION) {
+        if (closed) { row.reason = closed.reason; row.evidence = closed.evidence; }
+        return true;
+      }
+      // The same sale seen again when the buyer later repoints the name: listed once, on the day its listing closed.
+      if (closed && closed.day <= row.day) return false;
       // The ledger is for sales nobody reported; a reported sale stored before that rule is never listed.
       if (row.classification === 'reported-sale') return false;
       const stored = versionOf.get(row.domain);
@@ -694,7 +710,9 @@ function readLedgerDailyStored(db, query = {}) {
   const trimmedDay = dayn => floorN > 0 && dayn < floorN;
   const rebuild = assessmentRebuild(db);
   const readmit = readmissionStates(db, from, to, importRows.keys());
-  const checkOf = (dayn, day, rows) => completenessFor(importRows.get(day), rows, {
+  // Listing-closed sales are not departures: they stay out of the comparison with the movement import.
+  const listingDays = require('./sale-watch-listing-sweep').listingSaleDays(db, from, to);
+  const checkOf = (dayn, day, rows) => completenessFor(importRows.get(day), Math.max(0, rows - (listingDays.get(day) || 0)), {
     trimmed: trimmedDay(dayn), waiting: Number(countRows.get(dayn)?.w) || 0, rebuilding: rebuild.rebuilding, readmission: readmit.get(day) || null });
   const start = cursor ? decodeCursor(cursor) : null;
   const days = [];

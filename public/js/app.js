@@ -3431,6 +3431,7 @@ const app = {
   _saleWatchWhy(row) {
     const what = ({
       'transferred-and-built': 'Left its seller, changed registrar and runs a site', 'likely-sale': 'Left its seller and runs a site',
+      'listing-closed': 'Listing closed at Afternic, registry record changed',
     })[row.classification] || 'Left its seller and runs a site';
     return row.dest ? `${what} · now at ${row.dest}` : what;
   },
