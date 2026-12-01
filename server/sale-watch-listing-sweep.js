@@ -65,7 +65,7 @@ const ACTIVE_FLIPS = Object.freeze(['pending-confirm', 'pending-registry']);
 const HOUR = 3600000;
 const DAY = 86400000;
 const DEFAULTS = Object.freeze({
-  budgetMs: 8 * 60000, concurrency: 48, minConcurrency: 4, batch: 1000, timeoutMs: 8000,
+  budgetMs: 8 * 60000, concurrency: 64, minConcurrency: 4, batch: 1000, timeoutMs: 8000,
   // A new pass starts no sooner than this after the last one started.
   passIntervalMs: 20 * HOUR,
   // The second unlisted check comes at least this long after the first.
@@ -333,12 +333,17 @@ function createLanderClient(options = {}) {
 
 /**
  * Brings the lane's universe (every name on Afternic nameservers) up to the
- * newest stored day. Two producers, one table:
- *   * zone_ns_universe_hits (zone-ns-universe.js), when that store holds a
- *     complete day: its provider 'Afternic' rows, read by primary-key range;
- *   * the archived daily zone snapshots (universe-snapshots.js), every zone of
- *     the latest complete capture, read with the movement lane's own
- *     delegation reader.
+ * newest captured day.
+ *   * The live source is the daily zone capture: the archived zone snapshots
+ *     of the latest complete capture in the evidence store
+ *     (universe-snapshots.js; `<prefix>/latest.json`, the object the web
+ *     deployment itself materializes each day; connection from
+ *     DOMAINSCOUT_EVIDENCE_S3_*). Every zone is streamed through the movement
+ *     lane's own delegation reader, one name at a time: memory is one gunzip
+ *     window and a 5,000-name write batch, whatever the zone's size.
+ *   * zone_ns_universe_hits (zone-ns-universe.js) is a first-day seed only:
+ *     used once, when the lane has no universe yet and no capture can be read.
+ *     Production holds a single old day of it (2026-09-02).
  * A name keeps its listing state across days; only its universe day moves. A
  * name that is no longer on Afternic nameservers keeps an older day and the
  * sweep drops it. Returns { refreshed, day, names, source, zones, failed }.
@@ -379,14 +384,18 @@ async function refreshListingUniverse(db, options = {}) {
     const snapshots = require('./universe-snapshots');
     const prefix = options.prefix || snapshots.PREFIX;
     try {
+      metaSet('universe_error', null);
       let latest = await snapshots.getJson(store, `${prefix}/latest.json`);
       if (latest && latest.complete && !Array.isArray(latest.zones) && latest.runId) latest = await snapshots.getJson(store, `${prefix}/runs/${latest.day}/${latest.runId}/manifest.json`);
       if (latest && latest.complete && Array.isArray(latest.zones) && /^\d{4}-\d{2}-\d{2}$/.test(latest.day || '')) capture = latest;
     } catch (error) { metaSet('universe_error', `capture manifest: ${error.message}`); }
   }
-  const newest = [hitsDay, capture && capture.day].filter(Boolean).sort().at(-1) || null;
-  if (!newest) return { refreshed: false, reason: 'no-universe-source', day: have };
-  if (have && have >= newest) return { refreshed: false, reason: 'current', day: have };
+  if (!store) metaSet('universe_error', 'evidence store not configured (DOMAINSCOUT_EVIDENCE_S3_*): the daily zone capture cannot be read');
+  else if (!capture && !metaGet('universe_error')) metaSet('universe_error', 'no complete zone capture published in the evidence store');
+  // The capture is the source. The stored seller-nameserver day only seeds a lane that has nothing yet.
+  const newest = capture ? capture.day : (!have ? hitsDay : null);
+  if (!newest) return { refreshed: false, reason: have ? 'no-capture' : 'no-universe-source', day: have };
+  if (have && have >= newest) { if (capture) metaSet('universe_error', null); return { refreshed: false, reason: 'current', day: have }; }
   const uday = dayNumber(newest);
   const own = providerHosts(PROVIDER);
 
@@ -419,8 +428,7 @@ async function refreshListingUniverse(db, options = {}) {
     for (const row of rows) if (row.provider === PROVIDER) await put(row.domain, uday);
     after = rows[rows.length - 1].domain;
   }
-  metaSet('universe_error', null);
-  return finish(newest, 'zone-ns-universe', ['com'], []);
+  return finish(newest, 'zone-ns-universe-seed', ['com'], []);
 }
 
 // ── flips ─────────────────────────────────────────────────────────────────

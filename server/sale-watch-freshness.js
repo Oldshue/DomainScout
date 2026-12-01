@@ -422,7 +422,7 @@ function evaluateFreshness(parts, { now, supervisor = null, extraChecks = [] } =
     const runAge = ageH(ls.lastRunAt);
     if (ls.blocked) add(checks, 'listing-sweep', 'degraded', `blocked: ${ls.blocked.reason || 'checks unreadable'} since ${ls.blocked.at || 'unknown'}; ${detail}`);
     else if (!ls.universe.day) add(checks, 'listing-sweep', 'degraded', `no stored day of names on Afternic nameservers${ls.universe.error ? ` (${ls.universe.error})` : ''}`);
-    else if (universeAge != null && universeAge > LISTING_UNIVERSE_MAX_AGE_HOURS) add(checks, 'listing-sweep', 'degraded', `universe day is ${Math.round(universeAge / 24)} days old; ${detail}`);
+    else if (universeAge != null && universeAge > LISTING_UNIVERSE_MAX_AGE_HOURS) add(checks, 'listing-sweep', 'degraded', `universe day is ${Math.round(universeAge / 24)} days old${ls.universe.error ? ` (${ls.universe.error})` : ''}; ${detail}`);
     else if (runAge != null && runAge > LISTING_RUN_MAX_AGE_HOURS) add(checks, 'listing-sweep', 'degraded', `no sweep run for ${Math.round(runAge)} hours; ${detail}`);
     else if (passAge != null ? passAge > LISTING_PASS_MAX_AGE_HOURS : (firstPassAge != null && firstPassAge > LISTING_PASS_MAX_AGE_HOURS)) add(checks, 'listing-sweep', 'degraded', `no full pass in ${LISTING_PASS_MAX_AGE_HOURS} hours; ${detail}`);
     else add(checks, 'listing-sweep', 'ok', detail);
