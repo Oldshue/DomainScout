@@ -65,7 +65,9 @@ const ACTIVE_FLIPS = Object.freeze(['pending-confirm', 'pending-registry']);
 const HOUR = 3600000;
 const DAY = 86400000;
 const DEFAULTS = Object.freeze({
-  budgetMs: 8 * 60000, concurrency: 64, minConcurrency: 4, batch: 1000, timeoutMs: 8000,
+  // Measured 2026-12-01: the parking front holds about 256 connections from one address (about 130,000
+  // names a minute, sustained) and resets every connection above that; 512 and 1,024 were slower.
+  budgetMs: 8 * 60000, concurrency: 256, minConcurrency: 4, batch: 1000, timeoutMs: 8000,
   // A new pass starts no sooner than this after the last one started.
   // Owner 2026-12-01: as fast as possible. Passes run back to back; the front's own refusals (halved
   // rate, blocked flag) are the only brake.
@@ -78,7 +80,7 @@ const DEFAULTS = Object.freeze({
   renewalDays: 2,
   maxFlipsPerRun: 400, flipConcurrency: 4,
   // A batch with more than this share unreadable is a blocked batch: nothing is written and the cursor stays.
-  blockedShare: 0.5, blockedMinBatch: 20, maxBlockedBatches: 5, backoffMs: 15000, maxBackoffMs: 10 * 60000,
+  blockedShare: 0.5, blockedMinBatch: 20, maxBlockedBatches: 5, backoffMs: 2000, maxBackoffMs: 10 * 60000,
 });
 
 function ensureListingSchema(db) {
@@ -297,7 +299,8 @@ function createLanderClient(options = {}) {
   const min = Math.max(1, Math.min(max, Number(options.minConcurrency) || DEFAULTS.minConcurrency));
   const timeoutMs = Number(options.timeoutMs) || DEFAULTS.timeoutMs;
   const resolve4 = options.resolve4 || (name => dns.resolve4(name));
-  let concurrency = max;
+  // A run starts at the rate the last run ended on, so a refused rate is not retried from the top every run.
+  let concurrency = Math.max(min, Math.min(max, Number(options.startConcurrency) || max));
   let front = null; // { addresses, servername }
   let agent = null;
   let turn = 0;
@@ -568,6 +571,7 @@ async function runListingSweep(db, options = {}) {
   const universeDay = metaGet('universe_day');
   const finish = extra => {
     const ms = clock() - started;
+    if (client && counts.examined) { try { metaSet('concurrency', client.concurrency); } catch (_) { /* advisory */ } }
     const out = { ...counts, ...extra, cursor: metaGet('cursor') || '', ms, perMinute: ms > 0 ? Math.round(counts.checked / (ms / 60000)) : 0, concurrency: client ? client.concurrency : null };
     return out;
   };
@@ -576,7 +580,7 @@ async function runListingSweep(db, options = {}) {
   const udayNow = dayNumber(universeDay);
   const covered = new Set(parseJson(metaGet('universe_zones'), []));
   const wanted = o.zones === undefined ? sweptZones(o.env || process.env) : o.zones;
-  client = o.client || createLanderClient({ concurrency: o.concurrency, minConcurrency: o.minConcurrency, timeoutMs: o.timeoutMs });
+  client = o.client || createLanderClient({ concurrency: o.concurrency, minConcurrency: o.minConcurrency, timeoutMs: o.timeoutMs, startConcurrency: Number(metaGet('concurrency')) || undefined });
   const ownClient = !o.client;
   const page = db.prepare(`SELECT domain, uday, state, checked_at, listed_at, listed_state FROM ${TABLE} WHERE domain > ? ORDER BY domain LIMIT ?`);
   const save = db.prepare(`UPDATE ${TABLE} SET state = ?, checked_at = ?, listed_at = ?, listed_state = ? WHERE domain = ?`);
