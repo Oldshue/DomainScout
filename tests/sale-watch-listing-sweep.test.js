@@ -14,6 +14,7 @@ const recon = require('../server/sale-watch-reconstruction');
 const ledger = require('../server/sale-watch-ledger');
 const freshness = require('../server/sale-watch-freshness');
 const sweep = require('../server/sale-watch-listing-sweep');
+process.env.DOMAINSCOUT_SALE_WATCH_LISTING_SWEEP_ZONES = '*'; // these tests exercise every zone unless one says otherwise
 
 const T0 = Date.parse('2026-11-24T12:00:00Z');
 const HOUR = 3600000;
@@ -580,4 +581,15 @@ test('a zone with no published zone file joins the universe from its observed ca
   assert.deepEqual(JSON.parse(db.prepare(`SELECT value FROM ${sweep.META_TABLE} WHERE key = 'universe_zones'`).get().value), ['com', 'ai']);
   // .si is eight days behind and .io has no observed capture: both are named, neither is treated as covered.
   assert.deepEqual(r.failed.map(f => f.zone).sort(), ['io', 'si']);
+});
+
+test('by default only .com and .ai are swept; a name in any other zone is left out of the universe', async () => {
+  assert.deepEqual([...sweep.sweptZones({})].sort(), ['ai', 'com']);
+  assert.equal(sweep.sweptZones({ DOMAINSCOUT_SALE_WATCH_LISTING_SWEEP_ZONES: '*' }), null);
+  const db = new Database(':memory:');
+  recon.ensureReconstructionSchema(db);
+  const cap = captureStore('2026-11-29', { com: [ns('alpha.com', 'ns3.afternic.com'), ''].join('\n'), io: [ns('delta.io', 'ns3.afternic.com'), ''].join('\n') });
+  const r = await sweep.refreshListingUniverse(db, { store: cap.store, prefix: cap.prefix, observedZones: [], zones: sweep.sweptZones({}), clock: () => T0 });
+  assert.equal(r.refreshed, true);
+  assert.deepEqual(db.prepare(`SELECT domain FROM ${sweep.TABLE} ORDER BY domain`).all().map(x => x.domain), ['alpha.com']);
 });
