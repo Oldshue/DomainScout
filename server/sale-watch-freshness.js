@@ -415,7 +415,10 @@ function evaluateFreshness(parts, { now, supervisor = null, extraChecks = [] } =
   if (!ls) add(checks, 'listing-sweep', 'pending', 'the listing sweep has not run on this deployment');
   else {
     const ageH = at => (Number.isFinite(Date.parse(at)) ? (nowMs - Date.parse(at)) / 3600000 : null);
-    const detail = `last full pass ${ls.lastFullPassAt || 'none yet'}, ${ls.namesPerMinute == null ? 'rate unknown' : `${ls.namesPerMinute} names/min`}, universe ${ls.universe.day || 'none'} (${ls.universe.names} names), ${ls.flipsPendingSecondCheck} flips awaiting a second check, ${ls.flipsPendingRegistry} awaiting a registry change, ${ls.salesFound} sales found`;
+    // The rate is every source address together: the in-cloud sweep plus the remote workers reporting now.
+    const remote = (ls.remoteWorkers || []).filter(w => w.active);
+    const sources = remote.length ? ` (cloud ${ls.cloudNamesPerMinute || 0} + ${remote.map(w => `${w.worker} ${w.namesPerMinute || 0}${w.blocked ? ' blocked' : ''}`).join(' + ')})` : '';
+    const detail = `last full pass ${ls.lastFullPassAt || 'none yet'}, ${ls.namesPerMinute == null ? 'rate unknown' : `${ls.namesPerMinute} names/min${sources}`}, universe ${ls.universe.day || 'none'} (${ls.universe.names} names), ${ls.flipsPendingSecondCheck} flips awaiting a second check, ${ls.flipsPendingRegistry} awaiting a registry change, ${ls.salesFound} sales found`;
     const universeAge = ls.universe.day ? ageH(`${ls.universe.day}T00:00:00Z`) : null;
     const passAge = ageH(ls.lastFullPassAt);
     const firstPassAge = ageH(ls.passStartedAt);

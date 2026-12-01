@@ -22,6 +22,9 @@ const AGENT_TOKEN_POST_PATHS = Object.freeze([
   '/api/sale-watch/wave/run',
   // Agent desk writes Sale Watch insights (server/sale-watch-insights.js).
   '/api/sale-watch/insights',
+  // Listing sweep remote workers (bin/listing-sweep-worker.mjs): take a batch of the pass, report what was read.
+  '/api/sale-watch/listing-sweep/lease',
+  '/api/sale-watch/listing-sweep/results',
 ]);
 
 module.exports = { AGENT_TOKEN_POST_PATHS, UNIVERSE_TOKEN_POST_PATHS };

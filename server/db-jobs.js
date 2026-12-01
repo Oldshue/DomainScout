@@ -71,6 +71,19 @@ const JOBS = {
       try { db.close(); } catch { /* advisory */ }
     }
   },
+  // Listing sweep, remote workers: one exchange with the shared pass (hand out a lease, save a report),
+  // for the two endpoints in server/sale-watch-listing-remote.js. The report arrives as the job's input.
+  'sale-watch-listing-remote': async (_domainsDb, args) => {
+    const Database = require('better-sqlite3');
+    const db = new Database(args.saleWatchDbPath);
+    try {
+      db.pragma('busy_timeout = 30000');
+      require('./sale-watch-reconstruction').configureSaleWatchDb(db);
+      return require('./sale-watch-listing-remote').remoteExchange(db, args.request || {});
+    } finally {
+      try { db.close(); } catch { /* advisory */ }
+    }
+  },
   // The listing sweep's universe: every name on Afternic nameservers, from the
   // newest stored day (the seller-nameserver store, or the archived zone snapshots).
   'sale-watch-listing-universe': async (_domainsDb, args) => {
@@ -115,12 +128,13 @@ const JOBS = {
 const DEFAULT_TIMEOUT_MS = 30 * 60_000;
 const LOCK_WAIT_MS = Math.max(15_000, parseInt(process.env.DOMAINSCOUT_DB_JOB_LOCK_WAIT_MS || '600000', 10) || 600_000);
 
-async function runChild(name, rawArgs) {
+async function runChild(name, rawArgs, input) {
   let result;
   try {
     const job = JOBS[name];
     if (!job) throw new Error(`unknown job ${name}`);
-    const args = rawArgs ? JSON.parse(rawArgs) : {};
+    // Input (anything too large for a command line) arrives as a message and joins the arguments.
+    const args = { ...(rawArgs ? JSON.parse(rawArgs) : {}), ...(input || {}) };
     let db = null;
     // A job waits for whoever holds the write lock (boot maintenance can hold
     // it for minutes): nothing is waiting on this process, unlike the server,
@@ -140,15 +154,21 @@ async function runChild(name, rawArgs) {
 
 const running = new Map();
 
-function defaultFork(file, name, env, args) {
-  return child_process.fork(file, ['--job', name, JSON.stringify(args || {})], { env, stdio: ['ignore', 'inherit', 'inherit', 'ipc'], serialization: 'json' });
+function defaultFork(file, name, env, args, input) {
+  return child_process.fork(file, ['--job', name, JSON.stringify(args || {}), ...(input === undefined ? [] : ['--input'])], { env, stdio: ['ignore', 'inherit', 'inherit', 'ipc'], serialization: 'json' });
 }
 
-function runDbJob(name, { args = {}, timeoutMs = DEFAULT_TIMEOUT_MS, fork = defaultFork, env = process.env } = {}) {
+let inputRuns = 0;
+/**
+ * `input` is an object handed to the child as a message once it has started and merged into its
+ * arguments (a command line holds about 128 KB; a message has no such limit). A job given input is
+ * its own work and never shares a run.
+ */
+function runDbJob(name, { args = {}, input, timeoutMs = DEFAULT_TIMEOUT_MS, fork = defaultFork, env = process.env } = {}) {
   if (!JOBS[name]) return Promise.resolve({ ok: false, job: name, error: `unknown job ${name}` });
   // One copy of a job (with the same arguments) at a time: a caller arriving
   // while it runs shares its result.
-  const key = `${name} ${JSON.stringify(args)}`;
+  const key = input === undefined ? `${name} ${JSON.stringify(args)}` : `${name} input ${inputRuns += 1}`;
   if (running.has(key)) return running.get(key);
   const started = Date.now();
   const promise = new Promise(resolve => {
@@ -169,7 +189,8 @@ function runDbJob(name, { args = {}, timeoutMs = DEFAULT_TIMEOUT_MS, fork = defa
     timer.unref?.();
     try {
       // The child opens the database the way the server does: cheap schema only.
-      child = fork(__filename, name, { ...env, DOMAINSCOUT_DEFER_DB_MAINTENANCE: '1' }, args);
+      child = fork(__filename, name, { ...env, DOMAINSCOUT_DEFER_DB_MAINTENANCE: '1' }, args, input);
+      if (input !== undefined) child.send({ input }, error => { if (error) settle({ ok: false, error: `input not delivered: ${error.message}` }); });
     } catch (error) {
       settle({ ok: false, error: `spawn failed: ${error.message}` });
       return;
@@ -182,6 +203,9 @@ function runDbJob(name, { args = {}, timeoutMs = DEFAULT_TIMEOUT_MS, fork = defa
   return promise;
 }
 
-if (require.main === module && process.argv[2] === '--job') runChild(process.argv[3], process.argv[4]);
+if (require.main === module && process.argv[2] === '--job') {
+  if (process.argv[5] === '--input') process.once('message', message => runChild(process.argv[3], process.argv[4], message && message.input));
+  else runChild(process.argv[3], process.argv[4]);
+}
 
 module.exports = { runDbJob, JOBS };

@@ -3152,7 +3152,8 @@ const SESSION_SECRET = process.env.SESSION_SECRET || require('crypto').randomByt
 app.use(cors());
 // The My names bulk replace (server/owner-names.js) parses its own larger body
 // after auth; every other route keeps the default JSON parser and limit.
-const OWNER_NAMES_OWN_BODY_PATHS = require('./owner-names').OWNER_NAMES_BODY_PATHS;
+// The listing sweep's remote workers report up to 20,000 results in one body, parsed after auth the same way.
+const OWNER_NAMES_OWN_BODY_PATHS = [...require('./owner-names').OWNER_NAMES_BODY_PATHS, ...require('./sale-watch-listing-remote').LISTING_REMOTE_BODY_PATHS];
 const defaultJsonBody = express.json();
 app.use((req, res, next) => (OWNER_NAMES_OWN_BODY_PATHS.includes(req.path) ? next() : defaultJsonBody(req, res, next)));
 app.use(express.urlencoded({ extended: false }));
@@ -9317,7 +9318,9 @@ async function runListingSweepLoop() {
       });
       const counts = result && result.result ? result.result : result;
       console.log(`[SaleWatchListingSweep] ${JSON.stringify(counts)}`);
-      if (!counts || counts.idle || counts.blocked || !counts.checked) pauseMs = 10 * 60_000; // nothing due, or blocked: look again in ten minutes
+      // Every name of the pass is handed out and a remote worker has yet to report: the pass closes on the next look.
+      if (counts && counts.draining) pauseMs = 15_000;
+      else if (!counts || counts.idle || counts.blocked || !counts.checked) pauseMs = 10 * 60_000; // nothing due, or blocked: look again in ten minutes
     } catch (err) {
       console.warn('[SaleWatchListingSweep] run failed:', err.message);
       pauseMs = 60_000;
@@ -9326,6 +9329,14 @@ async function runListingSweepLoop() {
   }
 }
 if (LISTING_SWEEP_ENABLED) { const timer = setTimeout(() => { runListingSweepLoop(); }, 6 * 60_000); timer.unref?.(); }
+// Remote workers add source addresses to the same pass (server/sale-watch-listing-remote.js). Each
+// exchange is a child process with its own connection; the cloud's own sweep never waits on one.
+require('./sale-watch-listing-remote').registerListingSweepRemoteRoutes(app, {
+  enabled: LISTING_SWEEP_ENABLED,
+  ready: () => saleWatchMigration.assertMigrationReady(),
+  parseBody: express.json({ limit: require('./sale-watch-listing-remote').BODY_LIMIT }),
+  runJob: request => require('./db-jobs').runDbJob('sale-watch-listing-remote', { args: { saleWatchDbPath: path.join(DATA_BASE_PATH, 'sale_watch.db') }, input: { request }, timeoutMs: 3 * 60_000 }),
+});
 
 async function runRegClustersSequence(reason) {
   // In a child process: both steps walk sale_watch.db and zone_index.db with

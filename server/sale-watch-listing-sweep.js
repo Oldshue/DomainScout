@@ -37,13 +37,27 @@
 //   sale_watch_listing_flips   names that went from listed to unlisted (few)
 //   sale_watch_listing_sales   the sales this lane found, with their evidence
 //   sale_watch_listing_meta    cursor, universe day, pass and health numbers
-// Runs in child processes (db-jobs 'sale-watch-listing-sweep' and
-// 'sale-watch-listing-universe'), never on the request thread.
+//   sale_watch_listing_leases  batches of the pass handed out and not yet reported
+// Runs in child processes (db-jobs 'sale-watch-listing-sweep',
+// 'sale-watch-listing-universe' and 'sale-watch-listing-remote'), never on the
+// request thread.
+//
+// More than one source address: the parking front limits each address, so the
+// pass is shared. Every checker, the in-cloud sweep and any remote worker
+// (bin/listing-sweep-worker.mjs, through server/sale-watch-listing-remote.js),
+// takes its names with claimListingBatch (a lease: the shared cursor moves on at
+// once, so no two checkers read the same names) and saves what it read with
+// applyListingResults (the one place a listing state is saved and a flip is
+// opened). The cloud never waits on a remote worker: a lease not reported
+// within leaseTtlMs is dropped and its names are read on the next pass.
 
 const TABLE = 'sale_watch_listing_sweep';
 const FLIPS_TABLE = 'sale_watch_listing_flips';
 const SALES_TABLE = 'sale_watch_listing_sales';
 const META_TABLE = 'sale_watch_listing_meta';
+const LEASES_TABLE = 'sale_watch_listing_leases';
+// The in-cloud sweep's name as a checker; any other name is a remote worker.
+const CLOUD_WORKER = 'cloud';
 const PROVIDER = 'Afternic';
 const CLASSIFICATION = 'listing-closed';
 const REASON = 'listing closed at Afternic, registry record changed';
@@ -65,9 +79,13 @@ const ACTIVE_FLIPS = Object.freeze(['pending-confirm', 'pending-registry']);
 const HOUR = 3600000;
 const DAY = 86400000;
 const DEFAULTS = Object.freeze({
-  // Measured 2026-12-01: the parking front holds about 256 connections from one address (about 130,000
-  // names a minute, sustained) and resets every connection above that; 512 and 1,024 were slower.
-  budgetMs: 8 * 60000, concurrency: 256, minConcurrency: 4, batch: 1000, timeoutMs: 8000,
+  // Measured 2026-12-01 from one home address: the parking front caps one source address at about 370
+  // open connections (190 + 180 over its two addresses) and resets every new connection above that; an
+  // established connection is never reset. Throughput follows the connections in flight: about 105,000
+  // names a minute at 256, about 150,000 at the cap. The client holds exactly `concurrency` connections.
+  // New connections are a second limit: opened hundreds in one second, many handshakes are reset even
+  // below the cap; opened 8 to 25 a second, 2-6% are. The client opens at most openRate a second.
+  budgetMs: 8 * 60000, concurrency: 256, minConcurrency: 4, batch: 1000, timeoutMs: 8000, openRate: 16,
   // A new pass starts no sooner than this after the last one started.
   // Owner 2026-12-01: as fast as possible. Passes run back to back; the front's own refusals (halved
   // rate, blocked flag) are the only brake.
@@ -81,6 +99,11 @@ const DEFAULTS = Object.freeze({
   maxFlipsPerRun: 400, flipConcurrency: 4,
   // A batch with more than this share unreadable is a blocked batch: nothing is written and the cursor stays.
   blockedShare: 0.5, blockedMinBatch: 20, maxBlockedBatches: 5, backoffMs: 2000, maxBackoffMs: 10 * 60000,
+  // A lease not reported within this long is dropped: its names are read on the next pass.
+  leaseTtlMs: 5 * 60000,
+  // Remote workers: the largest lease, the lease a worker whose last report was mostly unreadable gets,
+  // and how long after its last report a worker still counts toward the lane's rate.
+  maxLease: 20000, blockedLease: 100, workerActiveMs: 3 * 60000,
 });
 
 function ensureListingSchema(db) {
@@ -100,6 +123,10 @@ function ensureListingSchema(db) {
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS idx_${SALES_TABLE}_day ON ${SALES_TABLE}(day);
     CREATE TABLE IF NOT EXISTS ${META_TABLE} (key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS ${LEASES_TABLE} (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, worker TEXT NOT NULL, after_domain TEXT NOT NULL, last_domain TEXT NOT NULL,
+      names INTEGER NOT NULL, leased_at INTEGER NOT NULL
+    );
   `);
 }
 
@@ -304,13 +331,47 @@ function createLanderClient(options = {}) {
   let front = null; // { addresses, servername }
   let agent = null;
   let turn = 0;
+  // One pool over every front address: a request is made to the front's name and each new connection
+  // takes the next address. The pool then holds at most `max` connections in all. (A pool per address
+  // held up to `max` each, and tripped the front's per-source connection cap by itself.)
+  const lookupAmong = addresses => (_hostname, opts, callback) => {
+    const address = addresses[(turn += 1) % addresses.length];
+    if (typeof opts === 'function') return opts(null, address, 4);
+    return opts && opts.all ? callback(null, [{ address, family: 4 }]) : callback(null, address, 4);
+  };
   let ceiling = max;
   let probeIn = 0;
-  const requestOnce = (address, servername, domain) => new Promise(resolve => {
+  // New connections are opened at most openRate a second. A request starts at once when a connection
+  // the pool holds is free (or the pool is full and it will queue for one); otherwise it waits for
+  // whichever comes first, a connection another request frees or its turn to open a new one.
+  const openGapMs = 1000 / Math.max(1, Number(options.openRate) || DEFAULTS.openRate);
+  let inFlight = 0; // requests started (a request admitted from the wait counts from that moment)
+  let lastOpenAt = 0;
+  let opener = null;
+  const waiting = [];
+  const held = () => { let n = 0; for (const pools of [agent.sockets, agent.freeSockets]) for (const key in pools) n += pools[key].length; return n; };
+  const connectionFree = () => { const sockets = held(); return inFlight < sockets || sockets >= max; };
+  const admitNext = () => { inFlight += 1; waiting.shift()(); };
+  const admit = () => {
+    if (!waiting.length) {
+      if (connectionFree()) { inFlight += 1; return null; }
+      if (Date.now() - lastOpenAt >= openGapMs) { lastOpenAt = Date.now(); inFlight += 1; return null; }
+    }
+    if (!opener) {
+      opener = setInterval(() => {
+        if (waiting.length) { lastOpenAt = Date.now(); admitNext(); }
+        if (!waiting.length) { clearInterval(opener); opener = null; }
+      }, openGapMs);
+      if (opener.unref) opener.unref();
+    }
+    return new Promise(resolve => waiting.push(resolve));
+  };
+  const leave = () => { inFlight -= 1; if (waiting.length && agent && connectionFree()) admitNext(); };
+  const requestOnce = (addresses, servername, domain, again = false) => new Promise(resolve => {
     let done = false;
     const finish = value => { if (!done) { done = true; resolve(value); } };
     const req = https.request({
-      host: address, port: 443, method: 'GET', path: '/lander', servername, agent, timeout: timeoutMs,
+      host: servername, lookup: lookupAmong(addresses), port: 443, method: 'GET', path: '/lander', servername, agent, timeout: timeoutMs,
       headers: { Host: domain, 'User-Agent': 'Mozilla/5.0 (compatible; DomainScout/1.0)', Accept: '*/*', Connection: 'keep-alive' },
     }, res => {
       const status = res.statusCode || 0;
@@ -320,7 +381,12 @@ function createLanderClient(options = {}) {
       res.on('error', () => finish({ status, location }));
     });
     req.on('timeout', () => { req.destroy(new Error('timeout')); });
-    req.on('error', error => finish({ status: 0, location: null, error: error.code || error.message }));
+    req.on('error', error => {
+      // A kept-alive connection the front closed while it sat idle fails the request written to it. That is
+      // not a refusal: the name is read once more, on another connection.
+      if (!again && !done && req.reusedSocket && (error.code === 'ECONNRESET' || error.code === 'EPIPE')) { done = true; resolve(requestOnce(addresses, servername, domain, true)); return; }
+      finish({ status: 0, location: null, error: error.code || error.message });
+    });
     req.end();
   });
   const interpret = (domain, answer) => {
@@ -330,9 +396,11 @@ function createLanderClient(options = {}) {
   return {
     get concurrency() { return concurrency; },
     get front() { return front; },
+    /** Connections held (busy and idle), requests in flight, and requests waiting to open a connection. */
+    get stats() { let idle = 0; if (agent) for (const key in agent.freeSockets) idle += agent.freeSockets[key].length; return { connections: agent ? held() : 0, idle, inFlight, opening: waiting.length }; },
     halve() { concurrency = Math.max(min, Math.floor(concurrency / 2)); return concurrency; },
-    // The front's ceiling differs by source address (2026-12-01: about 256 connections from one network,
-    // about 64 from production), so the client finds it: a few more connections after every clean batch,
+    // The front's ceiling differs by source address (2026-12-01: new connections are reset from about 340
+    // on one home address, far lower from production), so the client finds it: a few more connections after every clean batch,
     // a quarter fewer when connections are refused, and the refused rate is not tried again for 100 batches.
     recover() { probeIn -= 1; if (probeIn <= 0) ceiling = max; concurrency = Math.max(min, Math.min(max, ceiling, concurrency + 4)); return concurrency; },
     ease() { ceiling = Math.max(min, concurrency - 4); probeIn = 100; concurrency = Math.max(min, Math.floor(concurrency * 0.75)); return concurrency; },
@@ -344,17 +412,19 @@ function createLanderClient(options = {}) {
         let addresses = [];
         try { addresses = await resolve4(name); } catch (_) { addresses = []; }
         if (!addresses.length) continue;
-        const answer = await requestOnce(addresses[0], name, name);
+        const answer = await requestOnce(addresses, name, name);
         if (answer.status >= 300 && answer.status < 400 && parseLanderLocation(answer.location, name).code) { front = { addresses, servername: name }; return front; }
       }
       return null;
     },
     async check(domain) {
       if (!front) return { state: 'unknown', code: null, status: 0, error: 'no-front' };
-      turn += 1;
-      return interpret(domain, await requestOnce(front.addresses[turn % front.addresses.length], front.servername, domain));
+      const wait = admit();
+      if (wait) await wait;
+      if (!front) { leave(); return { state: 'unknown', code: null, status: 0, error: 'no-front' }; } // closed while it waited
+      try { return interpret(domain, await requestOnce(front.addresses, front.servername, domain)); } finally { leave(); }
     },
-    close() { try { agent && agent.destroy(); } catch (_) { /* advisory */ } agent = null; front = null; },
+    close() { try { agent && agent.destroy(); } catch (_) { /* advisory */ } agent = null; front = null; if (opener) { clearInterval(opener); opener = null; } while (waiting.length) admitNext(); },
   };
 }
 
@@ -572,20 +642,354 @@ async function processFlips(db, deps, options = {}) {
 
 // ── the sweep ─────────────────────────────────────────────────────────────
 
+// A refused answer: the connection was reset or timed out, or the front said 403 or 429.
+const refusedAnswer = r => !r || (!r.code && (r.error || r.blocked || !r.status));
+
 /**
- * Sweeps for up to budgetMs: follows the open flips, then walks the universe
- * from the saved cursor, one /lander read per name. Returns the run's counts.
+ * One batch of /lander reads at the client's current rate. Refused connections
+ * (reset, timed out, 403, 429) are the front's ceiling: the client eases off
+ * and those names are read again at the lower rate, so a refusal costs a retry
+ * and never a lost batch. Returns { results, unreadable } (results in the
+ * order of names). Used by the in-cloud sweep and by remote workers.
+ */
+async function checkBatch(client, names, options = {}) {
+  const sleep = options.sleep || (ms => new Promise(resolve => setTimeout(resolve, ms)));
+  const results = await mapLimit(names, client.concurrency, name => client.check(name));
+  const refused = [];
+  results.forEach((r, i) => { if (refusedAnswer(r)) refused.push(i); });
+  if (!refused.length) client.recover();
+  else {
+    // A handful of refusals are read again at once; a real share of the batch is the ceiling: ease off first.
+    if (refused.length / names.length > 0.02) { (client.ease || client.halve).call(client); await sleep(500); }
+    const again = await mapLimit(refused, client.concurrency, i => client.check(names[i]));
+    refused.forEach((i, k) => { results[i] = again[k]; });
+  }
+  return { results, unreadable: results.filter(r => !r || r.state === 'unknown' && !r.code).length };
+}
+
+/**
+ * A standing pool of checks: up to client.concurrency names in flight at every moment, taken in order
+ * from the jobs handed to it. checkBatch waits for the slowest name of a batch (a dropped handshake
+ * takes the full timeout) while every other connection idles; here a slow name holds one connection and
+ * the names behind it keep flowing. A refused name is read once more, as in checkBatch, and the front's
+ * ceiling is found the same way, per job: recover() after a job with no refusal, ease() after one with
+ * more than 2% refused.
+ *   add(names) -> Promise<{ results, unreadable }>   resolves when every name of the job has an answer
+ *   done                                              names answered since the pool was made
+ * `client` may be a function returning the client to use (a worker replaces its client now and then).
+ */
+function createCheckPool(client, options = {}) {
+  const current = typeof client === 'function' ? client : () => client;
+  // Connections are opened a few at a time, never all at once.
+  const rampStep = Math.max(1, Number(options.rampStep) || 16);
+  const rampMs = options.rampMs == null ? 50 : Number(options.rampMs);
+  const jobs = [];
+  let active = 0;
+  let done = 0;
+  let ramping = false;
+  const next = () => {
+    for (const job of jobs) {
+      if (job.retry.length) return { job, i: job.retry.pop(), again: true };
+      if (job.next < job.names.length) { job.next += 1; return { job, i: job.next - 1, again: false }; }
+    }
+    return null;
+  };
+  const waiting = () => jobs.some(job => job.retry.length || job.next < job.names.length);
+  const settle = job => {
+    const c = current();
+    if (!job.refused) c.recover(); else if (job.refused / job.names.length > 0.02) (c.ease || c.halve).call(c);
+    jobs.splice(jobs.indexOf(job), 1);
+    job.resolve({ results: job.results, unreadable: job.results.filter(r => !r || r.state === 'unknown' && !r.code).length });
+    fill();
+  };
+  const run = async () => {
+    active += 1;
+    try {
+      for (;;) {
+        if (active > current().concurrency) return; // the client eased off: this slot closes
+        const task = next();
+        if (!task) return;
+        const { job, i, again } = task;
+        let answer;
+        try { answer = await current().check(job.names[i]); } catch (error) { answer = { state: 'unknown', code: null, status: 0, error: String((error && error.message) || error) }; }
+        if (refusedAnswer(answer) && !again) { job.refused += 1; job.retry.push(i); continue; }
+        job.results[i] = answer;
+        job.left -= 1;
+        done += 1;
+        if (!job.left) settle(job);
+      }
+    } finally { active -= 1; }
+  };
+  function fill() {
+    let opened = 0;
+    while (active < current().concurrency && waiting() && opened < rampStep) { run(); opened += 1; }
+    if (!ramping && waiting() && active < current().concurrency) {
+      ramping = true;
+      const timer = setTimeout(() => { ramping = false; fill(); }, rampMs);
+      if (timer.unref) timer.unref();
+    }
+  }
+  return {
+    get active() { return active; },
+    get done() { return done; },
+    get jobs() { return jobs.length; },
+    add(names) {
+      if (!names.length) return Promise.resolve({ results: [], unreadable: 0 });
+      return new Promise(resolve => {
+        jobs.push({ names, results: new Array(names.length), next: 0, left: names.length, refused: 0, retry: [], resolve });
+        fill();
+      });
+    },
+  };
+}
+
+// The statements the pass shares, prepared once per connection.
+const stores = new WeakMap();
+function listingStore(db) {
+  let st = stores.get(db);
+  if (st) return st;
+  ensureListingSchema(db);
+  st = {
+    metaGet: metaReader(db),
+    metaSet: metaWriter(db),
+    page: db.prepare(`SELECT domain, uday FROM ${TABLE} WHERE domain > ? ORDER BY domain LIMIT ?`),
+    range: db.prepare(`SELECT domain, uday, state, checked_at, listed_at, listed_state FROM ${TABLE} WHERE domain > ? AND domain <= ? ORDER BY domain`),
+    save: db.prepare(`UPDATE ${TABLE} SET state = ?, checked_at = ?, listed_at = ?, listed_state = ? WHERE domain = ?`),
+    drop: db.prepare(`DELETE FROM ${TABLE} WHERE domain = ?`),
+    flipGet: db.prepare(`SELECT status FROM ${FLIPS_TABLE} WHERE domain = ?`),
+    flipOpen: db.prepare(`INSERT INTO ${FLIPS_TABLE}(domain, status, listed_state, listed_at, first_unlisted_at, updated_at) VALUES (?, 'pending-confirm', ?, ?, ?, ?)
+      ON CONFLICT(domain) DO UPDATE SET status = 'pending-confirm', listed_state = excluded.listed_state, listed_at = excluded.listed_at, first_unlisted_at = excluded.first_unlisted_at,
+        confirmed_at = NULL, lander_checked_at = NULL, registry_checked_at = NULL, registry_json = NULL, note = NULL, updated_at = excluded.updated_at
+      WHERE ${FLIPS_TABLE}.status NOT IN ('sold', 'pending-confirm', 'pending-registry')`),
+    flipClose: db.prepare(`UPDATE ${FLIPS_TABLE} SET status = ?, note = ?, updated_at = ? WHERE domain = ? AND status IN ('pending-confirm', 'pending-registry')`),
+    leaseAdd: db.prepare(`INSERT INTO ${LEASES_TABLE}(worker, after_domain, last_domain, names, leased_at) VALUES (?, ?, ?, ?, ?)`),
+    leaseGet: db.prepare(`SELECT * FROM ${LEASES_TABLE} WHERE id = ?`),
+    leaseDelete: db.prepare(`DELETE FROM ${LEASES_TABLE} WHERE id = ?`),
+    leasesOut: db.prepare(`SELECT COUNT(*) AS n FROM ${LEASES_TABLE}`),
+    leasesExpired: db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(names), 0) AS names FROM ${LEASES_TABLE} WHERE leased_at < ?`),
+    leasesExpire: db.prepare(`DELETE FROM ${LEASES_TABLE} WHERE leased_at < ?`),
+  };
+  st.bump = (key, n) => st.metaSet(key, (Number(st.metaGet(key)) || 0) + n);
+  stores.set(db, st);
+  return st;
+}
+
+// What the lane knows of a remote worker: when it was last seen and how fast it reports (the names of
+// its last reports over the time they span).
+function touchWorker(st, worker, at, { names = 0, blocked, concurrency } = {}) {
+  const all = parseJson(st.metaGet('remote_workers'), {}) || {};
+  const w = all[worker] || { firstSeenAt: new Date(at).toISOString(), names: 0, recent: [], perMinute: null, blocked: false };
+  w.lastSeenAt = new Date(at).toISOString();
+  if (concurrency != null && Number.isFinite(Number(concurrency))) w.concurrency = Number(concurrency);
+  if (blocked !== undefined) w.blocked = !!blocked;
+  if (names) {
+    w.names = (Number(w.names) || 0) + names;
+    const recent = Array.isArray(w.recent) ? w.recent : [];
+    if (recent.length && at - recent[recent.length - 1][0] > 2 * 60000) recent.length = 0; // a pause is not a slow minute
+    recent.push([at, names]);
+    while (recent.length > 24) recent.shift();
+    w.recent = recent;
+    const span = at - recent[0][0];
+    if (recent.length > 1 && span > 0) w.perMinute = Math.round(recent.slice(1).reduce((sum, r) => sum + r[1], 0) / (span / 60000));
+  }
+  all[worker] = w;
+  for (const [name, seen] of Object.entries(all)) if (!(at - Date.parse(seen.lastSeenAt) <= 7 * DAY)) delete all[name];
+  st.metaSet('remote_workers', JSON.stringify(all));
+}
+
+// A lease handed back unread: when nobody took names after it, the cursor steps back and the names are
+// read next; otherwise they wait for the next pass.
+function giveBack(st, lease) {
+  st.leaseDelete.run(lease.id);
+  if ((st.metaGet('cursor') || '') === lease.last_domain) st.metaSet('cursor', lease.after_domain);
+  else st.bump('pass_abandoned', lease.names);
+}
+
+/**
+ * Hands the next batch of the pass to one checker and moves the shared cursor
+ * past it, in one transaction, so the in-cloud sweep and remote workers never
+ * read the same names. Names that left Afternic nameservers (not in the newest
+ * universe day of a zone that day covers) or sit in a zone this lane does not
+ * sweep are dropped here and never handed out.
+ * options: worker (default the in-cloud sweep), count, clock.
+ * Returns one of
+ *   { leaseId, names, examined, dropped }  names to check (leaseId null when every name read was dropped)
+ *   { idle }                               no universe yet, or the pass interval has not elapsed
+ *   { draining, leasesOut }                every name is handed out; leases are still unreported
+ *   { passCompleted, lastPass }            the pass is done and its numbers are saved
+ */
+function claimListingBatch(db, options = {}) {
+  const o = { ...DEFAULTS, ...options };
+  const clock = typeof o.clock === 'function' ? o.clock : Date.now;
+  const st = listingStore(db);
+  const worker = String(o.worker || CLOUD_WORKER);
+  return lockRetrySync(() => db.transaction(() => {
+    const now = clock();
+    const universeDay = st.metaGet('universe_day');
+    if (!universeDay) return { idle: 'no-universe' };
+    // A lease that never reported back: its names are read on the next pass.
+    const expired = st.leasesExpired.get(now - o.leaseTtlMs);
+    if (expired.n) { st.leasesExpire.run(now - o.leaseTtlMs); st.bump('pass_abandoned', expired.names); }
+    const remote = worker !== CLOUD_WORKER;
+    const known = remote ? (parseJson(st.metaGet('remote_workers'), {}) || {})[worker] : null;
+    if (remote) touchWorker(st, worker, now, { concurrency: o.concurrency });
+    const cursor = st.metaGet('cursor') || '';
+    if (!cursor) {
+      // A pass starts no sooner than passIntervalMs after the last one started (0: back to back).
+      const lastStart = Date.parse(st.metaGet('pass_started_at') || '');
+      if (Number.isFinite(lastStart) && st.metaGet('pass_completed_at') && now - lastStart < o.passIntervalMs) return { idle: 'pass-current' };
+      st.metaSet('pass_started_at', new Date(now).toISOString());
+      st.metaSet('pass_checked', 0);
+      st.metaSet('pass_abandoned', 0);
+      st.metaSet('pass_workers', '{}');
+    }
+    // A worker whose last report was mostly unreadable gets a small lease until it reads cleanly again.
+    const want = Math.max(1, Math.min(o.maxLease, known && known.blocked ? o.blockedLease : o.maxLease, Math.floor(Number(o.count)) || o.batch));
+    const rows = st.page.all(cursor, want);
+    if (!rows.length) {
+      const leasesOut = st.leasesOut.get().n;
+      if (leasesOut) return { draining: true, leasesOut };
+      const passStart = Date.parse(st.metaGet('pass_started_at') || '') || now;
+      const minutes = Math.max(1 / 60, (now - passStart) / 60000);
+      const names = Number(st.metaGet('pass_checked')) || 0;
+      const lastPass = {
+        startedAt: new Date(passStart).toISOString(), completedAt: new Date(now).toISOString(), names, minutes: Math.round(minutes), perMinute: Math.round(names / minutes), universeDay,
+        // Names handed out and never reported (read on the next pass), and who read the rest.
+        abandoned: Number(st.metaGet('pass_abandoned')) || 0, workers: parseJson(st.metaGet('pass_workers'), {}) || {},
+      };
+      st.metaSet('cursor', '');
+      st.metaSet('pass_completed_at', lastPass.completedAt);
+      st.metaSet('last_pass', JSON.stringify(lastPass));
+      return { passCompleted: true, lastPass };
+    }
+    const udayNow = dayNumber(universeDay);
+    const covered = new Set(parseJson(st.metaGet('universe_zones'), []));
+    const wanted = o.zones === undefined ? sweptZones(o.env || process.env) : o.zones;
+    const names = [];
+    let dropped = 0;
+    for (const row of rows) {
+      if ((row.uday < udayNow && covered.has(lastLabel(row.domain))) || (wanted && !wanted.has(lastLabel(row.domain)))) {
+        st.drop.run(row.domain);
+        st.flipClose.run('left', 'left Afternic nameservers', now, row.domain);
+        dropped += 1;
+      } else names.push(row.domain);
+    }
+    const last = rows[rows.length - 1].domain;
+    const leaseId = names.length ? Number(st.leaseAdd.run(worker, cursor, last, names.length, now).lastInsertRowid) : null;
+    st.metaSet('cursor', last);
+    return { leaseId, names, examined: rows.length, dropped };
+  }).immediate());
+}
+
+/**
+ * Saves one lease's checks: the listing state of every name read, a flip
+ * opened for a name that went from listed to unlisted, a flip cancelled for a
+ * name listed again. The in-cloud sweep and the remote workers' results both
+ * come through here; nothing else writes a listing state.
+ *   results  [{ domain, state, code }] (parseLanderLocation's answer per name)
+ * A name outside the lease, or no longer in the universe, is rejected. A state
+ * is taken only when it is the verified meaning of its code. A batch that is
+ * mostly unreadable is a blocked batch: nothing is written and the lease is
+ * given back. Returns { ok, blocked, accepted, rejected, checked, listed,
+ * unlisted, unknown, opened, cancelled, codes, unknownCodes } or
+ * { ok: false, error: 'unknown-lease' } (a late report is taken for as long
+ * as its lease has not been dropped by a later claim).
+ */
+function applyListingResults(db, options = {}) {
+  const o = { ...DEFAULTS, ...options };
+  const clock = typeof o.clock === 'function' ? o.clock : Date.now;
+  const st = listingStore(db);
+  const worker = String(o.worker || CLOUD_WORKER);
+  const remote = worker !== CLOUD_WORKER;
+  const reported = Array.isArray(o.results) ? o.results : [];
+  return lockRetrySync(() => db.transaction(() => {
+    const at = clock();
+    const lease = st.leaseGet.get(Number(o.leaseId) || 0);
+    // No such lease: never handed out, another worker's, reported already, or dropped as unreported.
+    if (!lease || lease.worker !== worker) {
+      if (remote) touchWorker(st, worker, at, { concurrency: o.concurrency });
+      return { ok: false, error: 'unknown-lease' };
+    }
+    const counts = { ok: true, blocked: false, accepted: 0, rejected: 0, checked: 0, listed: 0, unlisted: 0, unknown: 0, opened: 0, cancelled: 0, codes: {}, unknownCodes: {} };
+    const rows = new Map(st.range.all(lease.after_domain, lease.last_domain).map(row => [row.domain, row]));
+    const checks = [];
+    let unreadable = 0;
+    for (const raw of reported) {
+      const domain = String((raw && raw.domain) || '').toLowerCase();
+      const row = rows.get(domain);
+      if (!row) { counts.rejected += 1; continue; } // not leased, not in the universe, or reported twice
+      rows.delete(domain);
+      const code = raw.code ? String(raw.code).slice(0, 64) : null;
+      const meaning = code && Object.prototype.hasOwnProperty.call(LANDER_CODES, code) ? LANDER_CODES[code] : 'unknown';
+      if (!code) unreadable += 1;
+      checks.push({ row, result: { state: raw.state === meaning ? meaning : 'unknown', code } });
+    }
+    counts.accepted = checks.length;
+    if (checks.length >= o.blockedMinBatch && unreadable / checks.length > o.blockedShare) {
+      giveBack(st, lease);
+      if (remote) touchWorker(st, worker, at, { blocked: true, concurrency: o.concurrency });
+      return { ...counts, blocked: true, unreadable };
+    }
+    for (const { row, result } of checks) {
+      if (result.code) counts.codes[result.code] = (counts.codes[result.code] || 0) + 1;
+      const step = nextListingState(row, result, at);
+      if (!step.changed) {
+        counts.unknown += 1;
+        if (result.code) counts.unknownCodes[result.code] = (counts.unknownCodes[result.code] || 0) + 1;
+        continue;
+      }
+      counts.checked += 1;
+      if (step.row.state === S_UNLISTED) counts.unlisted += 1; else counts.listed += 1;
+      st.save.run(step.row.state, step.row.checked_at, step.row.listed_at, step.row.listed_state, row.domain);
+      if (step.flip === 'open') {
+        const held = st.flipGet.get(row.domain);
+        if (!held || !['sold', ...ACTIVE_FLIPS].includes(held.status)) { st.flipOpen.run(row.domain, row.listed_state, row.listed_at, at, at); counts.opened += 1; }
+      } else if (step.flip === 'cancel') {
+        counts.cancelled += Number(st.flipClose.run('cancelled', 'listed again', at, row.domain).changes) || 0;
+      }
+    }
+    st.leaseDelete.run(lease.id);
+    st.bump('pass_checked', counts.accepted);
+    const by = parseJson(st.metaGet('pass_workers'), {}) || {};
+    by[worker] = (by[worker] || 0) + counts.accepted;
+    st.metaSet('pass_workers', JSON.stringify(by));
+    if (remote) {
+      touchWorker(st, worker, at, { names: counts.accepted, blocked: false, concurrency: o.concurrency });
+      // Codes this lane does not know, counted since the lane started (recordRun does the same for the in-cloud sweep).
+      if (Object.keys(counts.unknownCodes).length) {
+        const seen = parseJson(st.metaGet('unknown_codes'), {}) || {};
+        for (const [code, n] of Object.entries(counts.unknownCodes)) seen[code] = (seen[code] || 0) + n;
+        st.metaSet('unknown_codes', JSON.stringify(seen));
+      }
+    }
+    return counts;
+  }).immediate());
+}
+
+/** Hands a lease back unread (a checker that stops before reporting). */
+function releaseListingLease(db, options = {}) {
+  const st = listingStore(db);
+  return lockRetrySync(() => db.transaction(() => {
+    const lease = st.leaseGet.get(Number(options.leaseId) || 0);
+    if (!lease || lease.worker !== String(options.worker || CLOUD_WORKER)) return false;
+    giveBack(st, lease);
+    return true;
+  }).immediate());
+}
+
+/**
+ * Sweeps for up to budgetMs: follows the open flips, then takes batch after
+ * batch of the shared pass, one /lander read per name. Returns the run's counts.
  * options: client (createLanderClient), resolveNs, inspectRdap, clock, sleep.
  */
 async function runListingSweep(db, options = {}) {
   const o = { ...DEFAULTS, ...options };
   const clock = typeof o.clock === 'function' ? o.clock : Date.now;
   const sleep = o.sleep || (ms => new Promise(resolve => setTimeout(resolve, ms)));
-  ensureListingSchema(db);
-  const metaGet = metaReader(db);
-  const metaSet = metaWriter(db);
+  const st = listingStore(db);
+  const { metaGet, metaSet } = st;
   const started = clock();
-  const counts = { examined: 0, checked: 0, listed: 0, unlisted: 0, unknown: 0, opened: 0, cancelled: 0, dropped: 0, blockedBatches: 0, blocked: false, passCompleted: false, idle: null, codes: {}, unknownCodes: {}, flips: null };
+  const counts = { examined: 0, checked: 0, listed: 0, unlisted: 0, unknown: 0, opened: 0, cancelled: 0, dropped: 0, blockedBatches: 0, blocked: false, passCompleted: false, draining: false, idle: null, codes: {}, unknownCodes: {}, flips: null };
   const universeDay = metaGet('universe_day');
   const finish = extra => {
     const ms = clock() - started;
@@ -595,24 +999,12 @@ async function runListingSweep(db, options = {}) {
   };
   let client = null;
   if (!universeDay) return finish({ idle: 'no-universe' });
-  const udayNow = dayNumber(universeDay);
-  const covered = new Set(parseJson(metaGet('universe_zones'), []));
-  const wanted = o.zones === undefined ? sweptZones(o.env || process.env) : o.zones;
   client = o.client || createLanderClient({ concurrency: o.concurrency, minConcurrency: o.minConcurrency, timeoutMs: o.timeoutMs, startConcurrency: Number(metaGet('concurrency')) || undefined });
   const ownClient = !o.client;
-  const page = db.prepare(`SELECT domain, uday, state, checked_at, listed_at, listed_state FROM ${TABLE} WHERE domain > ? ORDER BY domain LIMIT ?`);
-  const save = db.prepare(`UPDATE ${TABLE} SET state = ?, checked_at = ?, listed_at = ?, listed_state = ? WHERE domain = ?`);
-  const drop = db.prepare(`DELETE FROM ${TABLE} WHERE domain = ?`);
-  const flipGet = db.prepare(`SELECT status FROM ${FLIPS_TABLE} WHERE domain = ?`);
-  const flipOpen = db.prepare(`INSERT INTO ${FLIPS_TABLE}(domain, status, listed_state, listed_at, first_unlisted_at, updated_at) VALUES (?, 'pending-confirm', ?, ?, ?, ?)
-    ON CONFLICT(domain) DO UPDATE SET status = 'pending-confirm', listed_state = excluded.listed_state, listed_at = excluded.listed_at, first_unlisted_at = excluded.first_unlisted_at,
-      confirmed_at = NULL, lander_checked_at = NULL, registry_checked_at = NULL, registry_json = NULL, note = NULL, updated_at = excluded.updated_at
-    WHERE ${FLIPS_TABLE}.status NOT IN ('sold', 'pending-confirm', 'pending-registry')`);
-  const flipClose = db.prepare(`UPDATE ${FLIPS_TABLE} SET status = ?, note = ?, updated_at = ? WHERE domain = ? AND status IN ('pending-confirm', 'pending-registry')`);
+  let held = null;
   try {
-    let cursor = metaGet('cursor') || '';
     // Names from three places in the walk, so a run of dead names at the cursor cannot hide the front.
-    const front = await client.ensureFront([...new Set([cursor, '', 'm'].flatMap(from => page.all(from, 12).map(r => r.domain)))]);
+    const front = await client.ensureFront([...new Set([metaGet('cursor') || '', '', 'm'].flatMap(from => st.page.all(from, 12).map(r => r.domain)))]);
     if (!front) {
       counts.blocked = true;
       metaSet('blocked', JSON.stringify({ at: new Date(clock()).toISOString(), reason: 'parking front not reachable' }));
@@ -621,52 +1013,30 @@ async function runListingSweep(db, options = {}) {
     // Open flips first: they are few, and a sale waits on them.
     if (o.resolveNs && o.inspectRdap) counts.flips = await processFlips(db, { checkLander: domain => client.check(domain), resolveNs: o.resolveNs, inspectRdap: o.inspectRdap }, o);
 
-    // A pass starts no sooner than passIntervalMs after the last one started (0: back to back).
-    if (!cursor) {
-      const lastStart = Date.parse(metaGet('pass_started_at') || '');
-      if (Number.isFinite(lastStart) && metaGet('pass_completed_at') && clock() - lastStart < o.passIntervalMs) return finish({ idle: 'pass-current' });
-      metaSet('pass_started_at', new Date(clock()).toISOString());
-      metaSet('pass_checked', 0);
-    }
     let blockedRun = 0;
-    let passChecked = Number(metaGet('pass_checked')) || 0;
+    // A sweep the front was refusing takes small batches until one reads cleanly: with other checkers on
+    // the pass, a refused batch cannot always be handed back, and its names would wait for the next pass.
+    let probing = !!metaGet('blocked');
     while (clock() - started < o.budgetMs) {
-      const rows = page.all(cursor, o.batch);
-      if (!rows.length) {
-        const passStart = Date.parse(metaGet('pass_started_at') || '') || started;
-        const minutes = Math.max(1 / 60, (clock() - passStart) / 60000);
-        metaSet('cursor', '');
-        metaSet('pass_completed_at', new Date(clock()).toISOString());
-        metaSet('last_pass', JSON.stringify({ startedAt: new Date(passStart).toISOString(), completedAt: new Date(clock()).toISOString(), names: passChecked, minutes: Math.round(minutes), perMinute: Math.round(passChecked / minutes), universeDay }));
-        counts.passCompleted = true;
-        break;
-      }
-      counts.examined += rows.length;
-      const stale = [];
-      const due = [];
-      for (const row of rows) {
-        // Not in the newest universe day of a zone that day covers: the name left Afternic nameservers.
-        // A name in a zone this lane does not sweep is dropped the same way.
-        if ((row.uday < udayNow && covered.has(lastLabel(row.domain))) || (wanted && !wanted.has(lastLabel(row.domain)))) stale.push(row); else due.push(row);
-      }
-      const results = await mapLimit(due, client.concurrency, row => client.check(row.domain));
-      // Refused connections (reset, timed out, 403, 429) are the front's ceiling: ease off and read those
-      // names again at the lower rate, so a refusal costs a retry and never a lost batch.
-      const refused = [];
-      results.forEach((r, i) => { if (!r || (!r.code && (r.error || r.blocked || !r.status))) refused.push(i); });
-      if (!refused.length) client.recover();
-      else {
-        if (refused.length / due.length > 0.02) (client.ease || client.halve).call(client);
-        await sleep(500);
-        const again = await mapLimit(refused, client.concurrency, i => client.check(due[i].domain));
-        refused.forEach((i, k) => { results[i] = again[k]; });
-      }
-      const unreadable = results.filter(r => !r || r.state === 'unknown' && !r.code).length;
-      if (due.length >= o.blockedMinBatch && unreadable / due.length > o.blockedShare) {
-        // Blocked or failing: nothing is written, the cursor stays, the rate is halved.
+      const lease = claimListingBatch(db, { ...o, worker: CLOUD_WORKER, count: probing ? Math.min(o.batch, o.blockedLease) : o.batch, concurrency: undefined });
+      if (lease.idle) return finish({ idle: lease.idle });
+      if (lease.passCompleted) { counts.passCompleted = true; break; }
+      // Every name of the pass is handed out and a remote worker has yet to report: the next run closes the pass.
+      if (lease.draining) { counts.draining = true; break; }
+      counts.examined += lease.examined;
+      counts.dropped += lease.dropped;
+      if (!lease.leaseId) continue;
+      held = lease.leaseId;
+      const { results, unreadable } = await checkBatch(client, lease.names, { sleep });
+      const applied = applyListingResults(db, { ...o, worker: CLOUD_WORKER, leaseId: lease.leaseId, concurrency: undefined, results: lease.names.map((domain, i) => ({ domain, state: results[i] ? results[i].state : 'unknown', code: results[i] ? results[i].code : null })) });
+      held = null;
+      // A lease dropped while its names were read (applied.ok false) leaves them to the next pass.
+      if (applied.blocked || (!applied.ok && lease.names.length >= o.blockedMinBatch && unreadable / lease.names.length > o.blockedShare)) {
+        // Blocked or failing: nothing was written, the names were handed back, the rate is halved.
         counts.blockedBatches += 1;
         blockedRun += 1;
         counts.blocked = true;
+        probing = true;
         const statuses = {};
         for (const r of results) { const k = r && (r.error || r.status) || 'none'; statuses[k] = (statuses[k] || 0) + 1; }
         metaSet('blocked', JSON.stringify({ at: new Date(clock()).toISOString(), reason: 'most checks unreadable', statuses, concurrency: client.halve() }));
@@ -674,43 +1044,17 @@ async function runListingSweep(db, options = {}) {
         await sleep(Math.min(o.maxBackoffMs, o.backoffMs * 2 ** (blockedRun - 1)));
         continue;
       }
-      if (blockedRun) { blockedRun = 0; }
-      const at = clock();
-      lockRetrySync(() => db.transaction(() => {
-        for (const row of stale) {
-          drop.run(row.domain);
-          flipClose.run('left', 'left Afternic nameservers', at, row.domain);
-          counts.dropped += 1;
-        }
-        due.forEach((row, i) => {
-          const result = results[i];
-          if (result && result.code) counts.codes[result.code] = (counts.codes[result.code] || 0) + 1;
-          const step = nextListingState(row, result, at);
-          if (!step.changed) {
-            counts.unknown += 1;
-            if (result && result.code) counts.unknownCodes[result.code] = (counts.unknownCodes[result.code] || 0) + 1;
-            return;
-          }
-          counts.checked += 1;
-          if (step.row.state === S_UNLISTED) counts.unlisted += 1; else counts.listed += 1;
-          save.run(step.row.state, step.row.checked_at, step.row.listed_at, step.row.listed_state, row.domain);
-          if (step.flip === 'open') {
-            const held = flipGet.get(row.domain);
-            if (!held || !['sold', ...ACTIVE_FLIPS].includes(held.status)) { flipOpen.run(row.domain, row.listed_state, row.listed_at, at, at); counts.opened += 1; }
-          } else if (step.flip === 'cancel') {
-            counts.cancelled += Number(flipClose.run('cancelled', 'listed again', at, row.domain).changes) || 0;
-          }
-        });
-        cursor = rows[rows.length - 1].domain;
-        metaSet('cursor', cursor);
-        passChecked += due.length;
-        metaSet('pass_checked', passChecked);
-      }).immediate());
+      blockedRun = 0;
+      probing = false;
+      if (!applied.ok) continue;
+      for (const key of ['checked', 'listed', 'unlisted', 'unknown', 'opened', 'cancelled']) counts[key] += applied[key];
+      for (const key of ['codes', 'unknownCodes']) for (const [code, n] of Object.entries(applied[key])) counts[key][code] = (counts[key][code] || 0) + n;
       await new Promise(resolve => setImmediate(resolve));
     }
     if (!counts.blocked) metaSet('blocked', null);
     return finish({});
   } finally {
+    if (held) { try { releaseListingLease(db, { leaseId: held, worker: CLOUD_WORKER }); } catch (_) { /* the lease runs out by itself */ } }
     if (ownClient) client.close();
   }
 }
@@ -733,17 +1077,30 @@ function recordRun(db, result, at = Date.now()) {
  * flips' status index and the sales table (both small). null when the lane
  * has never run on this database.
  */
-function listingSweepStatus(db) {
+function listingSweepStatus(db, nowMs = Date.now()) {
   let meta;
   try { meta = Object.fromEntries(db.prepare(`SELECT key, value FROM ${META_TABLE}`).all().map(r => [r.key, r.value])); } catch (_) { return null; }
   const count = (sql, ...args) => { try { return Number(db.prepare(sql).get(...args).n) || 0; } catch (_) { return 0; } };
   const lastRun = parseJson(meta.last_run);
+  const cloudPerMinute = lastRun && lastRun.perMinute != null ? lastRun.perMinute : null;
+  // Remote workers (bin/listing-sweep-worker.mjs): who, last seen, names a minute. One that has not
+  // reported for workerActiveMs adds nothing to the lane's rate.
+  const remoteWorkers = Object.entries(parseJson(meta.remote_workers, {}) || {}).map(([worker, w]) => {
+    const active = Number.isFinite(Date.parse(w.lastSeenAt)) && nowMs - Date.parse(w.lastSeenAt) <= DEFAULTS.workerActiveMs;
+    return { worker, lastSeenAt: w.lastSeenAt || null, namesPerMinute: w.perMinute == null ? null : w.perMinute, names: Number(w.names) || 0, concurrency: w.concurrency == null ? null : w.concurrency, blocked: !!w.blocked, active };
+  }).sort((x, y) => String(y.lastSeenAt).localeCompare(String(x.lastSeenAt)));
+  const remotePerMinute = remoteWorkers.reduce((sum, w) => sum + (w.active && w.namesPerMinute ? w.namesPerMinute : 0), 0);
   return {
     universe: { day: meta.universe_day || null, names: Number(meta.universe_names) || 0, source: meta.universe_source || null, refreshedAt: meta.universe_refreshed_at || null, failedZones: parseJson(meta.universe_failed_zones, []).length, error: meta.universe_error || null },
     passStartedAt: meta.pass_started_at || null,
     lastFullPassAt: meta.pass_completed_at || null,
     lastPass: parseJson(meta.last_pass),
-    namesPerMinute: lastRun && lastRun.perMinute != null ? lastRun.perMinute : null,
+    // Every source address together: the in-cloud sweep's last run plus the remote workers reporting now.
+    namesPerMinute: cloudPerMinute == null && !remotePerMinute ? null : (cloudPerMinute || 0) + remotePerMinute,
+    cloudNamesPerMinute: cloudPerMinute,
+    remoteNamesPerMinute: remotePerMinute,
+    remoteWorkers,
+    leasesOut: count(`SELECT COUNT(*) AS n FROM ${LEASES_TABLE}`),
     lastRunAt: lastRun ? lastRun.at : null,
     blocked: parseJson(meta.blocked),
     unknownCodes: parseJson(meta.unknown_codes, {}),
@@ -776,8 +1133,8 @@ function listingSaleDays(db, from, to) {
 }
 
 module.exports = {
-  sweptZones, TABLE, FLIPS_TABLE, SALES_TABLE, META_TABLE, PROVIDER, CLASSIFICATION, REASON, DEFAULTS, LANDER_CODES, ACTIVE_FLIPS,
+  sweptZones, TABLE, FLIPS_TABLE, SALES_TABLE, META_TABLE, LEASES_TABLE, CLOUD_WORKER, PROVIDER, CLASSIFICATION, REASON, DEFAULTS, LANDER_CODES, ACTIVE_FLIPS,
   S_UNSEEN, S_BUY_NOW, S_MAKE_OFFER, S_UNLISTED,
   ensureListingSchema, parseLanderLocation, nextListingState, registryChange, onProviderNameservers, saleDecision,
-  createLanderClient, refreshListingUniverse, processFlips, runListingSweep, recordRun, listingSweepStatus, listingSale, listingSaleDays,
+  createLanderClient, checkBatch, createCheckPool, refreshListingUniverse, processFlips, claimListingBatch, applyListingResults, releaseListingLease, runListingSweep, recordRun, listingSweepStatus, listingSale, listingSaleDays,
 };
