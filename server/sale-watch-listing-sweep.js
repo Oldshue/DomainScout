@@ -443,7 +443,14 @@ async function refreshListingUniverse(db, options = {}) {
   // The capture is the source. The stored seller-nameserver day only seeds a lane that has nothing yet.
   const newest = capture ? capture.day : (!have ? hitsDay : null);
   if (!newest) return { refreshed: false, reason: have ? 'no-capture' : 'no-universe-source', day: have };
-  if (have && have >= newest) { if (capture) metaSet('universe_error', null); return { refreshed: false, reason: 'current', day: have }; }
+  // A zone that was not readable when the day was loaded (a capture that finished later, a failed read)
+  // joins the same day: only the zones still missing are read.
+  const loaded = new Set(have && have >= newest ? parseJson(metaGet('universe_zones'), []) : []);
+  if (have && have >= newest) {
+    const late = capture && capture.day === have ? capture.zones.filter(zone => zone && zone.tld && zone.snapshot && (!wanted || wanted.has(zone.tld)) && !loaded.has(zone.tld)) : [];
+    if (!late.length) { if (capture) metaSet('universe_error', null); return { refreshed: false, reason: 'current', day: have }; }
+    names = Number(metaGet('universe_names')) || 0;
+  }
   const uday = dayNumber(newest);
   const own = providerHosts(PROVIDER);
 
@@ -452,18 +459,23 @@ async function refreshListingUniverse(db, options = {}) {
     const { delegations } = require('./zone-ns-movement');
     const zones = [];
     const failed = [];
+    let added = 0;
     for (const zone of capture.zones) {
       if (!zone || !zone.tld || !zone.snapshot) continue;
       if (wanted && !wanted.has(zone.tld)) continue;
+      if (loaded.has(zone.tld)) { zones.push(zone.tld); continue; }
+      added += 1;
       try {
         const source = await snapshots.verifiedObjectStream(store, zone.snapshot, options.signal);
         for await (const entry of delegations(source, { zone: zone.tld, signal: options.signal })) {
           if (entry.ns.some(host => own.has(host))) await put(entry.name, uday);
         }
         zones.push(zone.tld);
-      } catch (error) { failed.push({ zone: zone.tld, error: String(error && error.message || error).slice(0, 200) }); }
+      } catch (error) { added -= 1; failed.push({ zone: zone.tld, error: String(error && error.message || error).slice(0, 200) }); }
     }
     // A capture whose zones could not be read is not a universe day.
+    // A retry of the day's missing zones that read none of them changes nothing.
+    if (loaded.size && !added) { metaSet('universe_failed_zones', JSON.stringify([...failed, ...observedMissing])); metaSet('universe_error', null); return { refreshed: false, reason: 'current', day: have, failed: [...failed, ...observedMissing] }; }
     if (!zones.length) { metaSet('universe_error', `no zone of ${newest} could be read`); return { refreshed: false, reason: 'capture-unreadable', day: have, failed }; }
     metaSet('universe_error', null);
     return finish(newest, 'zone-snapshots', zones, [...failed, ...observedMissing]);
