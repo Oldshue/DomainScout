@@ -643,3 +643,25 @@ test('a busy database is waited out: the universe refresh still reads the zone',
   assert.deepEqual(db.prepare(`SELECT domain FROM ${sweep.TABLE}`).all().map(x => x.domain), ['alpha.com']);
   db.close();
 });
+
+test('the client finds the front ceiling: fewer connections when refused, a slow climb back, the refused rate not retried at once', () => {
+  const client = sweep.createLanderClient({ concurrency: 256, startConcurrency: 128 });
+  assert.equal(client.concurrency, 128);
+  assert.equal(client.ease(), 96);
+  for (let i = 0; i < 20; i += 1) client.recover();
+  assert.equal(client.concurrency, 124, 'stops just under the refused rate');
+  for (let i = 0; i < 100; i += 1) client.recover();
+  assert.ok(client.concurrency > 128, 'probes above it again later');
+  assert.ok(client.concurrency <= 256);
+});
+
+test('a refused check is read again in the same batch instead of losing the batch', async () => {
+  const db = buildDb(['a.com', 'b.com']);
+  const w = world(db, {});
+  let first = true;
+  w.client.check = async domain => { w.asked.push(domain); if (domain === 'a.com' && first) { first = false; return { state: 'unknown', code: null, status: 0, error: 'ECONNRESET' }; } return { ...BUY, status: 307 }; };
+  const r = await w.run();
+  assert.equal(r.blockedBatches, 0);
+  assert.equal(r.listed, 2);
+  assert.deepEqual(w.asked.filter(d => d === 'a.com').length, 2);
+});

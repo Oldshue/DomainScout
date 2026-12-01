@@ -289,8 +289,8 @@ async function mapLimit(values, limit, mapper) {
  * Reads /lander redirects over kept-alive connections to the parking front.
  * The front's addresses are resolved from a name in the universe (never
  * hardcoded); every request goes to one of them with the name in the Host
- * header. Concurrency is this source's own: halve() after a blocked batch,
- * recover() after a clean one.
+ * header. Concurrency is this source's own: ease() when connections are refused,
+ * halve() after a blocked batch, recover() after a clean one.
  */
 function createLanderClient(options = {}) {
   const https = require('node:https');
@@ -304,6 +304,8 @@ function createLanderClient(options = {}) {
   let front = null; // { addresses, servername }
   let agent = null;
   let turn = 0;
+  let ceiling = max;
+  let probeIn = 0;
   const requestOnce = (address, servername, domain) => new Promise(resolve => {
     let done = false;
     const finish = value => { if (!done) { done = true; resolve(value); } };
@@ -329,7 +331,11 @@ function createLanderClient(options = {}) {
     get concurrency() { return concurrency; },
     get front() { return front; },
     halve() { concurrency = Math.max(min, Math.floor(concurrency / 2)); return concurrency; },
-    recover() { concurrency = Math.min(max, Math.max(concurrency + 1, Math.ceil(concurrency * 1.25))); return concurrency; },
+    // The front's ceiling differs by source address (2026-12-01: about 256 connections from one network,
+    // about 64 from production), so the client finds it: a few more connections after every clean batch,
+    // a quarter fewer when connections are refused, and the refused rate is not tried again for 100 batches.
+    recover() { probeIn -= 1; if (probeIn <= 0) ceiling = max; concurrency = Math.max(min, Math.min(max, ceiling, concurrency + 4)); return concurrency; },
+    ease() { ceiling = Math.max(min, concurrency - 4); probeIn = 100; concurrency = Math.max(min, Math.floor(concurrency * 0.75)); return concurrency; },
     /** Finds the front from the first candidate name that resolves and answers a lander redirect. */
     async ensureFront(candidates) {
       if (front) return front;
@@ -644,6 +650,17 @@ async function runListingSweep(db, options = {}) {
         if ((row.uday < udayNow && covered.has(lastLabel(row.domain))) || (wanted && !wanted.has(lastLabel(row.domain)))) stale.push(row); else due.push(row);
       }
       const results = await mapLimit(due, client.concurrency, row => client.check(row.domain));
+      // Refused connections (reset, timed out, 403, 429) are the front's ceiling: ease off and read those
+      // names again at the lower rate, so a refusal costs a retry and never a lost batch.
+      const refused = [];
+      results.forEach((r, i) => { if (!r || (!r.code && (r.error || r.blocked || !r.status))) refused.push(i); });
+      if (!refused.length) client.recover();
+      else {
+        if (refused.length / due.length > 0.02) (client.ease || client.halve).call(client);
+        await sleep(500);
+        const again = await mapLimit(refused, client.concurrency, i => client.check(due[i].domain));
+        refused.forEach((i, k) => { results[i] = again[k]; });
+      }
       const unreadable = results.filter(r => !r || r.state === 'unknown' && !r.code).length;
       if (due.length >= o.blockedMinBatch && unreadable / due.length > o.blockedShare) {
         // Blocked or failing: nothing is written, the cursor stays, the rate is halved.
@@ -658,7 +675,6 @@ async function runListingSweep(db, options = {}) {
         continue;
       }
       if (blockedRun) { blockedRun = 0; }
-      client.recover();
       const at = clock();
       lockRetrySync(() => db.transaction(() => {
         for (const row of stale) {
