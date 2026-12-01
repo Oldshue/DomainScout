@@ -1,0 +1,613 @@
+'use strict';
+
+// The listing sweep read from more than one address: the in-cloud sweep and
+// remote workers share one pass through leases, and every result is saved by
+// the same function.
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const http = require('node:http');
+const express = require('express');
+const Database = require('better-sqlite3');
+const recon = require('../server/sale-watch-reconstruction');
+const ledger = require('../server/sale-watch-ledger');
+const freshness = require('../server/sale-watch-freshness');
+const sweep = require('../server/sale-watch-listing-sweep');
+const remote = require('../server/sale-watch-listing-remote');
+const { AGENT_TOKEN_POST_PATHS, UNIVERSE_TOKEN_POST_PATHS } = require('../server/universe-token-paths');
+process.env.DOMAINSCOUT_SALE_WATCH_LISTING_SWEEP_ZONES = '*';
+
+const T0 = Date.parse('2026-12-01T12:00:00Z');
+const MIN = 60000;
+const HOUR = 60 * MIN;
+const DAY = 24 * HOUR;
+const iso = ms => new Date(ms).toISOString();
+const BUY = { state: 'buy_now', code: 'TDFS_BINNS' };
+const OFFER = { state: 'make_offer', code: 'TDFS_BINNS2' };
+const GONE = { state: 'unlisted', code: 'TDFS_DASLNC' };
+const TIMEOUT = { state: 'unknown', code: null, status: 0, error: 'timeout' };
+const AFTERNIC = ['ns3.afternic.com', 'ns4.afternic.com'];
+const seq = (n, prefix = 'name') => Array.from({ length: n }, (_, i) => `${prefix}${String(i).padStart(3, '0')}.com`);
+
+function seed(db, names, universeDay = '2026-12-01') {
+  recon.ensureReconstructionSchema(db);
+  ledger.ensureLedgerSchema(db);
+  sweep.ensureListingSchema(db);
+  const uday = Math.floor(Date.parse(`${universeDay}T00:00:00Z`) / DAY);
+  const add = db.prepare(`INSERT INTO ${sweep.TABLE}(domain, uday) VALUES (?, ?)`);
+  for (const name of names) add.run(name, uday);
+  const set = db.prepare(`INSERT INTO ${sweep.META_TABLE}(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`);
+  set.run('universe_day', universeDay);
+  set.run('universe_zones', JSON.stringify(['com']));
+  return db;
+}
+const buildDb = names => seed(new Database(':memory:'), names);
+const meta = (db, key) => (db.prepare(`SELECT value FROM ${sweep.META_TABLE} WHERE key = ?`).get(key) || {}).value;
+const row = (db, domain) => db.prepare(`SELECT * FROM ${sweep.TABLE} WHERE domain = ?`).get(domain);
+const flip = (db, domain) => db.prepare(`SELECT * FROM ${sweep.FLIPS_TABLE} WHERE domain = ?`).get(domain);
+const leases = db => db.prepare(`SELECT * FROM ${sweep.LEASES_TABLE} ORDER BY id`).all();
+const answers = (names, answer) => names.map(domain => ({ domain, state: answer.state, code: answer.code }));
+// The in-cloud sweep against a scripted front.
+function cloud(db, t) {
+  const asked = [];
+  const client = {
+    concurrency: 8, front: { addresses: ['192.0.2.1'], servername: 'x' },
+    async ensureFront() { return this.front; },
+    async check(domain) { asked.push(domain); return t.listings[domain] || TIMEOUT; },
+    halve() { this.concurrency = Math.max(1, Math.floor(this.concurrency / 2)); return this.concurrency; }, recover() { return this.concurrency; }, close() {},
+  };
+  const run = (extra = {}) => sweep.runListingSweep(db, {
+    client, clock: () => t.now, budgetMs: 1, sleep: async () => {}, confirmGapMs: HOUR,
+    resolveNs: async () => AFTERNIC, inspectRdap: async domain => (t.registry && t.registry[domain]) || { events: [], statuses: [], checkedAt: iso(t.now) }, ...extra,
+  });
+  return { asked, run, client };
+}
+
+test('a lease moves the shared cursor at once: the in-cloud sweep and a remote worker never read the same names', async () => {
+  const names = seq(50);
+  const db = buildDb(names);
+  const t = { now: T0, listings: Object.fromEntries(names.map(n => [n, BUY])) };
+  const c = cloud(db, t);
+
+  const first = sweep.claimListingBatch(db, { worker: 'mini', count: 20, clock: () => t.now });
+  assert.deepEqual(first.names, names.slice(0, 20));
+  assert.equal(meta(db, 'cursor'), 'name019.com', 'the cursor is past the lease before anything is read');
+  assert.equal(meta(db, 'pass_started_at'), iso(T0), 'the first lease starts the pass, whoever takes it');
+  const second = sweep.claimListingBatch(db, { worker: 'office', count: 5, clock: () => t.now });
+  assert.deepEqual(second.names, names.slice(20, 25));
+
+  // The in-cloud sweep runs while both leases are out: it reads only what is left, then waits for nobody.
+  t.now = T0 + MIN;
+  const run = await c.run({ batch: 10 });
+  assert.deepEqual([...c.asked].sort(), names.slice(25));
+  assert.equal(run.checked, 25);
+  assert.equal(run.passCompleted, false, 'names are still out: the pass is not complete');
+  assert.equal(run.draining, true);
+  assert.equal(run.blocked, false);
+  assert.equal(meta(db, 'pass_completed_at'), undefined);
+
+  // Both workers report; the next claim (anybody's) closes the pass with every name counted once.
+  t.now = T0 + 2 * MIN;
+  const a = sweep.applyListingResults(db, { worker: 'mini', leaseId: first.leaseId, results: answers(first.names, BUY), clock: () => t.now });
+  assert.equal(a.ok, true);
+  assert.equal(a.checked, 20);
+  const b = sweep.applyListingResults(db, { worker: 'office', leaseId: second.leaseId, results: answers(second.names, BUY), clock: () => t.now });
+  assert.equal(b.accepted, 5);
+  assert.equal(leases(db).length, 0);
+  t.now = T0 + 5 * MIN;
+  const closing = sweep.claimListingBatch(db, { worker: 'mini', count: 20, clock: () => t.now });
+  assert.equal(closing.passCompleted, true);
+  assert.deepEqual(closing.lastPass, { startedAt: iso(T0), completedAt: iso(T0 + 5 * MIN), names: 50, minutes: 5, perMinute: 10, universeDay: '2026-12-01', abandoned: 0, workers: { cloud: 25, mini: 20, office: 5 } });
+  assert.equal(meta(db, 'cursor'), '');
+  assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM ${sweep.TABLE} WHERE state = ${sweep.S_BUY_NOW} AND checked_at > 0`).get().n, 50);
+  const status = sweep.listingSweepStatus(db, t.now);
+  assert.equal(status.lastFullPassAt, iso(T0 + 5 * MIN));
+  assert.equal(status.lastPass.names, 50);
+
+  // The next pass starts from the top with the next lease.
+  const again = sweep.claimListingBatch(db, { worker: 'mini', count: 3, clock: () => t.now });
+  assert.deepEqual(again.names, names.slice(0, 3));
+  assert.equal(meta(db, 'pass_checked'), '0');
+});
+
+test('a lease that never reports back holds nothing up: it is dropped and its names are read on the next pass', async () => {
+  const names = seq(30);
+  const db = buildDb(names);
+  const t = { now: T0, listings: Object.fromEntries(names.map(n => [n, OFFER])) };
+  const c = cloud(db, t);
+  const lost = sweep.claimListingBatch(db, { worker: 'mini', count: 10, clock: () => t.now });
+  const run = await c.run();
+  assert.equal(run.checked, 20);
+  assert.equal(run.draining, true);
+
+  // Within the lease's time the pass stays open; after it the next look closes the pass without those names.
+  t.now = T0 + sweep.DEFAULTS.leaseTtlMs - 1000;
+  assert.equal((await c.run()).draining, true);
+  t.now = T0 + sweep.DEFAULTS.leaseTtlMs + 1000;
+  const closed = await c.run();
+  assert.equal(closed.passCompleted, true);
+  const last = sweep.listingSweepStatus(db, t.now).lastPass;
+  assert.equal(last.names, 20);
+  assert.equal(last.abandoned, 10);
+  assert.deepEqual(last.workers, { cloud: 20 });
+  assert.equal(row(db, 'name003.com').state, sweep.S_UNSEEN);
+
+  // A report that arrives after the lease was dropped is refused and changes nothing.
+  const late = sweep.applyListingResults(db, { worker: 'mini', leaseId: lost.leaseId, results: answers(lost.names, OFFER), clock: () => t.now });
+  assert.deepEqual(late, { ok: false, error: 'unknown-lease' });
+  assert.equal(row(db, 'name003.com').state, sweep.S_UNSEEN);
+
+  // The next pass reads them.
+  t.now = T0 + HOUR;
+  const next = await c.run();
+  assert.equal(next.checked, 30);
+  assert.equal(row(db, 'name003.com').state, sweep.S_MAKE_OFFER);
+});
+
+test('remote results are saved by the same step as the in-cloud sweep: a remote check opens the flip, the cloud confirms the sale', async () => {
+  const names = seq(6);
+  const db = buildDb(names);
+  const t = { now: T0, listings: Object.fromEntries(names.map(n => [n, BUY])), registry: {} };
+  const c = cloud(db, t);
+  assert.equal((await c.run()).checked, 6); // pass 1, in the cloud: every name listed
+
+  // Pass 2, read by a remote worker: one name is no longer listed, one is unreadable, one carries a code nobody verified.
+  t.now = T0 + 2 * HOUR;
+  const lease = sweep.claimListingBatch(db, { worker: 'mini', count: 100, clock: () => t.now });
+  assert.equal(lease.names.length, 6);
+  const results = answers(names, BUY);
+  results[1] = { domain: 'name001.com', state: 'unlisted', code: 'TDFS_DASLNC' };
+  results[2] = { domain: 'name002.com', state: 'unknown', code: null };
+  results[3] = { domain: 'name003.com', state: 'unlisted', code: 'TDFS_SOMETHING' }; // a state its code does not carry
+  const applied = sweep.applyListingResults(db, { worker: 'mini', leaseId: lease.leaseId, results, clock: () => t.now });
+  assert.equal(applied.ok, true);
+  assert.equal(applied.opened, 1);
+  assert.equal(applied.unknown, 2);
+  assert.deepEqual(applied.unknownCodes, { TDFS_SOMETHING: 1 });
+  assert.equal(row(db, 'name003.com').state, sweep.S_BUY_NOW, 'an unverified code changes no state');
+  assert.equal(row(db, 'name002.com').checked_at, T0);
+  assert.equal(flip(db, 'name001.com').status, 'pending-confirm');
+  assert.equal(flip(db, 'name001.com').first_unlisted_at, t.now);
+  assert.equal(flip(db, 'name001.com').listed_at, T0);
+  assert.equal(sweep.listingSweepStatus(db, t.now).unknownCodes.TDFS_SOMETHING, 1);
+
+  // The cloud follows the flip: second check, nameservers, registry. No remote worker is involved in a sale.
+  t.now = T0 + 4 * HOUR;
+  t.listings['name001.com'] = GONE;
+  t.registry['name001.com'] = { events: [{ action: 'registration', date: '2018-07-08T10:00:00Z' }, { action: 'last changed', date: iso(T0 + HOUR) }, { action: 'expiration', date: '2027-07-08T10:00:00Z' }], statuses: [], registrar: 'GoDaddy.com, LLC', checkedAt: iso(t.now) };
+  const run = await c.run();
+  assert.equal(run.flips.sold, 1);
+  assert.equal(flip(db, 'name001.com').status, 'sold');
+  assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM ${sweep.SALES_TABLE}`).get().n, 1);
+});
+
+test('results for names not leased, not in the universe, reported twice, or under another worker\'s lease are rejected', () => {
+  const names = seq(40);
+  const db = buildDb(names);
+  const now = () => T0;
+  const mine = sweep.claimListingBatch(db, { worker: 'mini', count: 10, clock: now });
+  const theirs = sweep.claimListingBatch(db, { worker: 'office', count: 10, clock: now });
+  const results = [
+    ...answers(mine.names.slice(0, 4), BUY),
+    { domain: 'name000.com', ...GONE },              // reported twice
+    { domain: theirs.names[0], ...BUY },             // leased to another worker
+    { domain: 'name035.com', ...BUY },               // in the universe, not handed out
+    { domain: 'name0005.com', ...BUY },              // inside the lease's range, not in the universe
+    { domain: 'elsewhere.org', ...BUY },
+  ];
+  assert.deepEqual(sweep.applyListingResults(db, { worker: 'office', leaseId: mine.leaseId, results, clock: now }), { ok: false, error: 'unknown-lease' });
+  assert.deepEqual(sweep.applyListingResults(db, { worker: 'mini', leaseId: 999, results, clock: now }), { ok: false, error: 'unknown-lease' });
+  const applied = sweep.applyListingResults(db, { worker: 'mini', leaseId: mine.leaseId, results, clock: now });
+  assert.equal(applied.accepted, 4);
+  assert.equal(applied.rejected, 5);
+  assert.equal(row(db, 'name000.com').state, sweep.S_BUY_NOW, 'the first report of a name stands');
+  assert.equal(row(db, theirs.names[0]).state, sweep.S_UNSEEN);
+  assert.equal(row(db, 'name035.com').state, sweep.S_UNSEEN);
+  assert.equal(row(db, 'name0005.com'), undefined);
+  assert.equal(row(db, 'elsewhere.org'), undefined);
+  assert.equal(meta(db, 'pass_checked'), '4');
+  // A lease is reported once.
+  assert.deepEqual(sweep.applyListingResults(db, { worker: 'mini', leaseId: mine.leaseId, results: answers(mine.names, GONE), clock: now }), { ok: false, error: 'unknown-lease' });
+  assert.equal(row(db, 'name001.com').state, sweep.S_BUY_NOW);
+  assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM ${sweep.FLIPS_TABLE}`).get().n, 0);
+});
+
+test('a mostly unreadable remote report writes nothing, hands its names back, and the worker gets a small lease until it reads cleanly', () => {
+  const names = seq(400);
+  const db = buildDb(names);
+  let now = T0;
+  const clock = () => now;
+  const lease = sweep.claimListingBatch(db, { worker: 'mini', count: 200, clock });
+  const results = answers(lease.names, BUY).map((r, i) => (i % 4 ? { domain: r.domain, state: 'unknown', code: null } : r));
+  const applied = sweep.applyListingResults(db, { worker: 'mini', leaseId: lease.leaseId, results, clock });
+  assert.equal(applied.blocked, true);
+  assert.equal(applied.checked, 0);
+  assert.equal(row(db, 'name000.com').state, sweep.S_UNSEEN);
+  assert.equal(meta(db, 'cursor'), '', 'nobody took names after it: the cursor steps back and they are read next');
+  assert.equal(leases(db).length, 0);
+  assert.equal(sweep.listingSweepStatus(db, now).remoteWorkers[0].blocked, true);
+  assert.equal(sweep.listingSweepStatus(db, now).blocked, null, 'the lane itself is not blocked: the cloud reads on');
+
+  const small = sweep.claimListingBatch(db, { worker: 'mini', count: 200, clock });
+  assert.equal(small.names.length, sweep.DEFAULTS.blockedLease);
+  assert.equal(sweep.claimListingBatch(db, { worker: 'office', count: 200, clock }).names.length, 200, 'another worker is not held back');
+  assert.equal(sweep.applyListingResults(db, { worker: 'mini', leaseId: small.leaseId, results: answers(small.names, BUY), clock }).checked, 100);
+  assert.equal(sweep.listingSweepStatus(db, now).remoteWorkers.find(w => w.worker === 'mini').blocked, false);
+  assert.equal(sweep.claimListingBatch(db, { worker: 'mini', count: 50, clock }).names.length, 50);
+
+  // Names taken after a blocked lease: it cannot step the cursor back, so its names wait for the next pass.
+  const db2 = buildDb(names);
+  const blockedLease = sweep.claimListingBatch(db2, { worker: 'mini', count: 100, clock });
+  sweep.claimListingBatch(db2, { worker: 'office', count: 100, clock });
+  sweep.applyListingResults(db2, { worker: 'mini', leaseId: blockedLease.leaseId, results: blockedLease.names.map(domain => ({ domain, state: 'unknown', code: null })), clock });
+  assert.equal(meta(db2, 'cursor'), 'name199.com');
+  assert.equal(meta(db2, 'pass_abandoned'), '100');
+  now += MIN;
+});
+
+test('an in-cloud sweep the front refuses takes small batches until it reads cleanly, so it does not use up names other checkers could read', async () => {
+  const names = seq(900);
+  const db = buildDb(names);
+  const t = { now: T0, listings: {} };
+  const refused = { state: 'unknown', code: null, status: 0, error: 'ECONNRESET' };
+  for (const n of names) t.listings[n] = refused;
+  const c = cloud(db, t);
+  const blocked = await c.run({ batch: 300 });
+  assert.equal(blocked.blocked, true);
+  assert.equal(blocked.blockedBatches, sweep.DEFAULTS.maxBlockedBatches);
+  assert.equal(meta(db, 'cursor'), '', 'alone on the pass, every refused batch is handed back');
+  // A remote worker is on the pass now; the cloud is still refused.
+  const lease = sweep.claimListingBatch(db, { worker: 'mini', count: 200, clock: () => t.now });
+  c.asked.length = 0;
+  t.now += MIN;
+  await c.run({ batch: 300, maxBlockedBatches: 1 });
+  assert.equal(new Set(c.asked).size, sweep.DEFAULTS.blockedLease, 'a small batch, not a full one');
+  // The front lets the cloud back in: one clean small batch, then full batches again.
+  for (const n of names) t.listings[n] = BUY;
+  c.asked.length = 0;
+  t.now += MIN;
+  const clean = await c.run({ batch: 300 });
+  assert.equal(clean.blocked, false);
+  assert.deepEqual(c.asked.slice(0, 101), names.slice(200, 301), 'the small batch first, then on from there');
+  assert.equal(sweep.listingSweepStatus(db, t.now).blocked, null);
+  assert.equal(sweep.applyListingResults(db, { worker: 'mini', leaseId: lease.leaseId, results: answers(lease.names, BUY), clock: () => t.now }).checked, 200);
+  assert.equal(sweep.claimListingBatch(db, { worker: 'mini', count: 10, clock: () => t.now }).passCompleted, true);
+  assert.deepEqual(sweep.listingSweepStatus(db, t.now).lastPass.workers, { cloud: 700, mini: 200 });
+  assert.equal(sweep.listingSweepStatus(db, t.now).lastPass.abandoned, 0);
+});
+
+test('a name that left Afternic nameservers is dropped when its batch is claimed and is never handed out', () => {
+  const db = buildDb(['gone.com', 'kept.com', 'other.net']);
+  db.prepare(`UPDATE ${sweep.TABLE} SET uday = uday - 1 WHERE domain = 'gone.com'`).run();
+  db.prepare(`INSERT INTO ${sweep.FLIPS_TABLE}(domain, status, listed_state, listed_at, first_unlisted_at, updated_at) VALUES ('gone.com', 'pending-confirm', 1, 1, 2, 2)`).run();
+  const lease = sweep.claimListingBatch(db, { worker: 'mini', count: 10, clock: () => T0, zones: new Set(['com']) });
+  assert.deepEqual(lease.names, ['kept.com']);
+  assert.equal(lease.dropped, 2);
+  assert.equal(row(db, 'gone.com'), undefined);
+  assert.equal(row(db, 'other.net'), undefined);
+  assert.equal(flip(db, 'gone.com').status, 'left');
+});
+
+test('the lane reports its remote workers (who, last seen, names a minute) and the rate of every address together', () => {
+  const names = seq(3000);
+  const db = buildDb(names);
+  let now = T0;
+  const clock = () => now;
+  for (let i = 0; i < 6; i += 1) {
+    const lease = sweep.claimListingBatch(db, { worker: 'mini', count: 500, concurrency: 256, clock });
+    now += 20000;
+    sweep.applyListingResults(db, { worker: 'mini', leaseId: lease.leaseId, results: answers(lease.names, BUY), concurrency: 240, clock });
+  }
+  sweep.recordRun(db, { perMinute: 18000, unknownCodes: {} }, now);
+  const status = sweep.listingSweepStatus(db, now);
+  assert.deepEqual(status.remoteWorkers, [{ worker: 'mini', lastSeenAt: iso(now), namesPerMinute: 1500, names: 3000, concurrency: 240, blocked: false, active: true }]);
+  assert.equal(status.cloudNamesPerMinute, 18000);
+  assert.equal(status.namesPerMinute, 19500);
+  const check = at => freshness.evaluateFreshness({ now: iso(at), listingSweep: sweep.listingSweepStatus(db, at) }, { now: iso(at) }).checks.find(c => c.name === 'listing-sweep');
+  assert.equal(check(now).status, 'ok');
+  assert.match(check(now).detail, /, 19500 names\/min \(cloud 18000 \+ mini 1500\), universe /);
+
+  // A worker that has gone quiet adds nothing to the rate; the cloud's own number stands.
+  const later = now + sweep.DEFAULTS.workerActiveMs + 1000;
+  const quiet = sweep.listingSweepStatus(db, later);
+  assert.equal(quiet.remoteWorkers[0].active, false);
+  assert.equal(quiet.namesPerMinute, 18000);
+  assert.match(check(later).detail, /, 18000 names\/min, universe /);
+});
+
+// ── the endpoints ─────────────────────────────────────────────────────────
+
+async function serve(db, options = {}) {
+  const app = express();
+  const state = { ready: true, jobs: 0, hold: null, fail: false };
+  remote.registerListingSweepRemoteRoutes(app, {
+    parseBody: express.json({ limit: remote.BODY_LIMIT }),
+    ready: () => { if (!state.ready) throw new Error('migration pending'); },
+    runJob: async request => {
+      state.jobs += 1;
+      if (state.hold) await state.hold;
+      if (state.fail) return { ok: false, error: 'database is locked' };
+      return { ok: true, result: JSON.parse(JSON.stringify(remote.remoteExchange(db, JSON.parse(JSON.stringify(request))))) };
+    },
+    ...options,
+  });
+  const server = http.createServer(app);
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = async (route, body) => {
+    const res = await fetch(`${base}${route}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    return { status: res.status, retryAfter: res.headers.get('retry-after'), body: await res.json() };
+  };
+  return { base, post, state, close: () => new Promise(resolve => server.close(resolve)) };
+}
+
+test('the two endpoints: a lease, then its results (and the next lease in the same request)', async () => {
+  const names = seq(30);
+  const db = buildDb(names);
+  const s = await serve(db);
+  try {
+    const lease = await s.post(remote.LEASE_PATH, { worker: 'Mini', count: 10, concurrency: 256 });
+    assert.equal(lease.status, 200);
+    assert.deepEqual(lease.body.lease.names, names.slice(0, 10));
+    const done = await s.post(remote.RESULTS_PATH, { worker: 'mini', leaseId: lease.body.lease.leaseId, results: answers(names.slice(0, 10), OFFER), claim: 15 });
+    assert.equal(done.status, 200);
+    assert.equal(done.body.report.checked, 10);
+    assert.deepEqual(done.body.lease.names, names.slice(10, 25));
+    assert.equal(row(db, 'name004.com').state, sweep.S_MAKE_OFFER);
+    assert.equal(sweep.listingSweepStatus(db).remoteWorkers[0].worker, 'mini');
+
+    // Refused: a lease this worker does not hold, names it was not given.
+    const again = await s.post(remote.RESULTS_PATH, { worker: 'mini', leaseId: lease.body.lease.leaseId, results: answers(names.slice(0, 10), GONE) });
+    assert.equal(again.status, 409);
+    assert.equal(again.body.error, 'unknown-lease');
+    assert.equal(row(db, 'name004.com').state, sweep.S_MAKE_OFFER);
+    const stray = await s.post(remote.RESULTS_PATH, { worker: 'mini', leaseId: done.body.lease.leaseId, results: [...answers(['name010.com'], BUY), ...answers(['name029.com', 'nowhere.com'], BUY)] });
+    assert.equal(stray.status, 200);
+    assert.equal(stray.body.report.accepted, 1);
+    assert.equal(stray.body.report.rejected, 2);
+    assert.equal(row(db, 'name029.com').state, sweep.S_UNSEEN);
+
+    // Malformed requests never reach the database.
+    const jobs = s.state.jobs;
+    for (const [route, body] of [
+      [remote.LEASE_PATH, {}], [remote.LEASE_PATH, { worker: 'cloud' }], [remote.LEASE_PATH, { worker: 'bad name!' }],
+      [remote.RESULTS_PATH, { worker: 'mini', results: [] }], [remote.RESULTS_PATH, { worker: 'mini', leaseId: 1, results: 'x' }],
+      [remote.RESULTS_PATH, { worker: 'mini', leaseId: 1, results: [{ state: 'unlisted' }] }],
+      [remote.RESULTS_PATH, { worker: 'mini', leaseId: 1, results: Array.from({ length: sweep.DEFAULTS.maxLease + 1 }, () => ({ domain: 'a.com' })) }],
+    ]) assert.equal((await s.post(route, body)).status, 400, JSON.stringify(body).slice(0, 80));
+    assert.equal(s.state.jobs, jobs);
+
+    // The end of the pass through the endpoint.
+    const rest = await s.post(remote.LEASE_PATH, { worker: 'mini', count: 100 });
+    assert.deepEqual(rest.body.lease.names, names.slice(25));
+    assert.equal((await s.post(remote.LEASE_PATH, { worker: 'mini', count: 100 })).body.lease.draining, true);
+    await s.post(remote.RESULTS_PATH, { worker: 'mini', leaseId: rest.body.lease.leaseId, results: answers(names.slice(25), BUY) });
+    assert.equal((await s.post(remote.LEASE_PATH, { worker: 'mini', count: 100 })).body.lease.passCompleted, true);
+  } finally { await s.close(); }
+});
+
+test('the endpoints ask a worker to come back while the server is not ready, busy, or failing; nothing is handed out', async () => {
+  const db = buildDb(seq(10));
+  const s = await serve(db, { maxInFlight: 1 });
+  try {
+    s.state.ready = false;
+    const booting = await s.post(remote.LEASE_PATH, { worker: 'mini', count: 5 });
+    assert.equal(booting.status, 503);
+    assert.equal(booting.retryAfter, '60');
+    assert.equal(booting.body.retryAfterMs, 60000);
+    assert.equal(s.state.jobs, 0);
+    s.state.ready = true;
+
+    s.state.fail = true;
+    const failing = await s.post(remote.LEASE_PATH, { worker: 'mini', count: 5 });
+    assert.equal(failing.status, 503);
+    assert.match(failing.body.detail, /database is locked/);
+    s.state.fail = false;
+
+    let release;
+    s.state.hold = new Promise(resolve => { release = resolve; });
+    const slow = s.post(remote.LEASE_PATH, { worker: 'mini', count: 5 });
+    while (s.state.jobs < 2) await new Promise(resolve => setTimeout(resolve, 5));
+    const busy = await s.post(remote.LEASE_PATH, { worker: 'office', count: 5 });
+    assert.equal(busy.status, 429);
+    release();
+    assert.equal((await slow).status, 200);
+    assert.equal(meta(db, 'cursor'), 'name004.com', 'only the exchange that ran moved the cursor');
+
+    const off = await serve(db, { enabled: false });
+    try { assert.equal((await off.post(remote.LEASE_PATH, { worker: 'mini' })).status, 503); } finally { await off.close(); }
+  } finally { await s.close(); }
+});
+
+test('the endpoints are token-protected like the other agent writes, parse their own larger body, and never touch the database on the main thread', () => {
+  for (const route of [remote.LEASE_PATH, remote.RESULTS_PATH]) {
+    assert.ok(AGENT_TOKEN_POST_PATHS.includes(route), `${route} is admitted with the agent token`);
+    assert.ok(!UNIVERSE_TOKEN_POST_PATHS.includes(route), 'the universe-import token does not open it');
+  }
+  assert.deepEqual([...remote.LISTING_REMOTE_BODY_PATHS], [remote.LEASE_PATH, remote.RESULTS_PATH]);
+  const index = fs.readFileSync(path.join(__dirname, '..', 'server', 'index.js'), 'utf8');
+  const at = index.indexOf('registerListingSweepRemoteRoutes(app');
+  assert.ok(at > index.indexOf('app.use(requireAuth);'), 'registered behind the auth gate');
+  const block = index.slice(at, index.indexOf('});', at));
+  assert.match(block, /runDbJob\('sale-watch-listing-remote'/);
+  assert.match(block, /assertMigrationReady/);
+  assert.doesNotMatch(fs.readFileSync(path.join(__dirname, '..', 'server', 'sale-watch-listing-remote.js'), 'utf8'), /require\('better-sqlite3'\)/);
+  // One implementation: the in-cloud sweep saves through the same two functions the endpoints use.
+  const source = fs.readFileSync(path.join(__dirname, '..', 'server', 'sale-watch-listing-sweep.js'), 'utf8');
+  const run = source.slice(source.indexOf('async function runListingSweep'), source.indexOf('function recordRun'));
+  assert.match(run, /claimListingBatch\(db/);
+  assert.match(run, /applyListingResults\(db/);
+  assert.doesNotMatch(run, /db\.prepare\(|UPDATE |INSERT /);
+});
+
+test('an exchange runs in a child process with its own connection; the report reaches it as a message, not a command line', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'listing-remote-'));
+  const file = path.join(dir, 'sale_watch.db');
+  const names = seq(3000);
+  const db = seed(new Database(file), names);
+  recon.configureSaleWatchDb(db);
+  try {
+    const { runDbJob } = require('../server/db-jobs');
+    const run = request => runDbJob('sale-watch-listing-remote', { args: { saleWatchDbPath: file }, input: { request }, timeoutMs: 60000 });
+    const [a, b] = await Promise.all([run({ worker: 'mini', claim: 1500 }), run({ worker: 'mini', claim: 1500 })]);
+    assert.equal(a.ok, true, a.error);
+    assert.equal(b.ok, true, b.error);
+    const got = [...a.result.lease.names, ...b.result.lease.names].sort();
+    assert.deepEqual(got, [...names].sort(), 'two exchanges at once are two leases, never one shared answer');
+    // 1,500 results are well past what a command line holds.
+    const results = answers(a.result.lease.names, GONE);
+    assert.ok(JSON.stringify(results).length > 80000);
+    const done = await run({ worker: 'mini', report: { leaseId: a.result.lease.leaseId, results }, claim: 10 });
+    assert.equal(done.ok, true, done.error);
+    assert.equal(done.result.report.checked, 1500);
+    assert.equal(done.result.lease.draining, true);
+    assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM ${sweep.TABLE} WHERE state = ${sweep.S_UNLISTED}`).get().n, 1500);
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ── the standing pool of checks ───────────────────────────────────────────
+
+test('the check pool keeps every connection reading: a slow name holds one connection, not the names behind it', async () => {
+  const names = seq(600);
+  let inFlight = 0;
+  let most = 0;
+  const calls = new Map();
+  const moves = [];
+  const client = {
+    concurrency: 20,
+    async check(domain) {
+      inFlight += 1; most = Math.max(most, inFlight);
+      calls.set(domain, (calls.get(domain) || 0) + 1);
+      // One name's handshake is dropped (it answers only after everything else); one is reset once; one stays refused.
+      await new Promise(resolve => setTimeout(resolve, domain === 'name003.com' ? 150 : 1));
+      inFlight -= 1;
+      if (domain === 'name010.com' && calls.get(domain) === 1) return { state: 'unknown', code: null, status: 0, error: 'ECONNRESET' };
+      if (domain === 'name011.com') return { state: 'unknown', code: null, status: 0, error: 'ECONNRESET' };
+      return { ...BUY, status: 302 };
+    },
+    recover() { moves.push('recover'); }, ease() { moves.push('ease'); this.concurrency = 15; },
+  };
+  const pool = sweep.createCheckPool(client, { rampMs: 1 });
+  const order = [];
+  const first = pool.add(names.slice(0, 300)).then(r => { order.push('first'); return r; });
+  const second = pool.add(names.slice(300)).then(r => { order.push('second'); return r; });
+  const [a, b] = await Promise.all([first, second]);
+  assert.deepEqual(order, ['second', 'first'], 'the second job finished while the first still waited on its slow name');
+  assert.ok(most <= 20, `never more in flight than the client holds connections (${most})`);
+  assert.equal(a.results.length, 300);
+  assert.deepEqual(a.results[3], { ...BUY, status: 302 }, 'answers stay in the order of the names');
+  assert.equal(calls.get('name010.com'), 2, 'a refused name is read once more');
+  assert.equal(a.results[10].code, 'TDFS_BINNS');
+  assert.equal(calls.get('name011.com'), 2);
+  assert.equal(a.results[11].error, 'ECONNRESET');
+  assert.equal(a.unreadable, 1);
+  assert.equal(b.unreadable, 0);
+  assert.equal(pool.done, 600);
+  assert.deepEqual(moves.sort(), ['recover'], 'a clean job recovers; two refusals in 300 names (under 2%) change nothing');
+
+  // More than 2% of a job refused is the front's ceiling: the client eases and the pool closes slots to match.
+  moves.length = 0;
+  const refusing = { concurrency: 20, async check(domain) { await new Promise(resolve => setImmediate(resolve)); return Number(domain.slice(4, 7)) % 10 === 0 ? { state: 'unknown', code: null, status: 0, error: 'ECONNRESET' } : { ...GONE, status: 302 }; }, recover() { moves.push('recover'); }, ease() { moves.push('ease'); this.concurrency = 15; } };
+  const eased = sweep.createCheckPool(refusing, { rampMs: 1 });
+  const c = await eased.add(names.slice(0, 200));
+  assert.equal(c.unreadable, 20);
+  assert.deepEqual(moves, ['ease']);
+  const d = eased.add(names.slice(200, 400));
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.ok(eased.active <= 15, `slots follow the client down (${eased.active})`);
+  await d;
+});
+
+// ── the worker ────────────────────────────────────────────────────────────
+
+test('the worker loops lease, check, report until told to stop, and backs off while the server restarts', async () => {
+  const { runWorker, workerConfig } = await import('../bin/listing-sweep-worker.mjs');
+  const names = seq(1200);
+  const db = buildDb(names);
+  const s = await serve(db);
+  const checked = [];
+  const client = {
+    concurrency: 16, front: null,
+    async ensureFront(candidates) { this.front = { addresses: ['192.0.2.1'], servername: candidates[0] }; return this.front; },
+    async check(domain) { checked.push(domain); return domain === 'name007.com' ? { state: 'unknown', code: 'TDFS_NEW', status: 302 } : (domain.endsWith('5.com') ? GONE : BUY); },
+    recover() { return this.concurrency; }, ease() { return this.concurrency; }, halve() { return this.concurrency; }, close() {},
+  };
+  const signal = { aborted: false };
+  const lines = [];
+  let calls = 0;
+  let outages = 0;
+  let readInPass = 0;
+  const seenToken = new Set();
+  const fetchThrough = async (url, init) => {
+    calls += 1;
+    seenToken.add(init.headers['X-DomainScout-Token']);
+    // The server restarts twice mid-pass: once refusing connections, once answering 503.
+    if (calls === 3) { outages += 1; throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } }); }
+    if (calls === 6) { outages += 1; return new Response(JSON.stringify({ error: 'sale_watch.db is not ready yet (boot schema check)', retryAfterMs: 60000 }), { status: 503, headers: { 'Content-Type': 'application/json' } }); }
+    const res = await fetch(url, init);
+    const text = await res.text();
+    // The pass is done: the worker is told to stop (it still reads whatever it had already taken of the next pass).
+    if (text.includes('"passCompleted":true') && !signal.aborted) { signal.aborted = true; readInPass = checked.length; }
+    return new Response(text, { status: res.status, headers: { 'Content-Type': 'application/json' } });
+  };
+  const naps = [];
+  let ahead = 0; // sleeping moves the worker's clock, so a 60 s wait costs the test nothing
+  try {
+    const config = workerConfig({ DOMAINSCOUT_URL: `${s.base}/`, DOMAINSCOUT_TOKEN: 't'.repeat(32), LISTING_WORKER_NAME: 'Test Mini', LISTING_WORKER_BATCH: '100' });
+    assert.equal(config.name, 'test-mini');
+    assert.equal(config.concurrency, 256);
+    const totals = await runWorker(config, { fetch: fetchThrough, client, signal, log: line => lines.push(line), clock: () => Date.now() + ahead, sleep: async ms => { naps.push(ms); ahead += ms; await new Promise(resolve => setImmediate(resolve)); } });
+    assert.equal(outages, 2);
+    assert.ok(naps.some(ms => ms >= 2000) || lines.some(l => /next try in/.test(l)), 'an outage is waited out');
+    assert.ok(lines.some(l => /next try in 60 s/.test(l)), 'the server\'s own retry time is honoured');
+    assert.deepEqual([...seenToken], ['t'.repeat(32)]);
+    // Every name of the pass was read once, by this worker, and saved by the cloud.
+    assert.equal(new Set(checked.slice(0, readInPass)).size, readInPass, 'no name is read twice in a pass');
+    const status = sweep.listingSweepStatus(db);
+    assert.equal(status.lastPass.names + status.lastPass.abandoned, 1200);
+    assert.deepEqual(Object.keys(status.lastPass.workers), ['test-mini']);
+    assert.ok(totals.reported >= status.lastPass.names);
+    assert.ok(status.lastPass.names >= 1000, `most of the pass was saved despite two outages (${status.lastPass.names})`);
+    for (const r of db.prepare(`SELECT domain, state FROM ${sweep.TABLE} WHERE checked_at > 0`).all()) {
+      assert.equal(r.state, r.domain.endsWith('5.com') ? sweep.S_UNLISTED : sweep.S_BUY_NOW, r.domain);
+    }
+    assert.equal(row(db, 'name007.com').state, sweep.S_UNSEEN, 'an unverified code saves nothing');
+    assert.equal(status.remoteWorkers[0].worker, 'test-mini');
+  } finally { await s.close(); }
+});
+
+test('a worker the front refuses halves its connections, pauses, and leaves the names to others', async () => {
+  const { runWorker } = await import('../bin/listing-sweep-worker.mjs');
+  const names = seq(900);
+  const db = buildDb(names);
+  const s = await serve(db);
+  let concurrency = 64;
+  let ahead = 0;
+  const client = {
+    get concurrency() { return concurrency; }, front: { addresses: ['192.0.2.1'], servername: 'x' },
+    async ensureFront() { return this.front; },
+    async check() { return { state: 'unknown', code: null, status: 403, blocked: true }; },
+    recover() {}, ease() {}, halve() { concurrency = Math.max(4, concurrency / 2); return concurrency; }, close() {},
+  };
+  const signal = { aborted: false };
+  const lines = [];
+  const naps = [];
+  try {
+    const totals = await runWorker({ url: s.base, token: 't'.repeat(32), name: 'mini', concurrency: 64, batch: 100, maxRunMs: 0 }, {
+      fetch, client, signal, log: line => { lines.push(line); if (lines.filter(l => /blocked lease/.test(l)).length >= 3) signal.aborted = true; },
+      clock: () => Date.now() + ahead, sleep: async ms => { naps.push(ms); ahead += ms; await new Promise(resolve => setImmediate(resolve)); },
+    });
+    assert.ok(totals.blockedBatches >= 3);
+    assert.equal(totals.reported, 0);
+    assert.ok(concurrency <= 8, 'connections are halved on every blocked batch');
+    assert.ok(lines.some(l => /pause 2 s/.test(l)) && lines.some(l => /pause 4 s/.test(l)), 'the pause grows');
+    assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM ${sweep.TABLE} WHERE checked_at > 0`).get().n, 0, 'nothing unreadable is saved');
+    assert.equal(sweep.listingSweepStatus(db).remoteWorkers[0].blocked, true);
+  } finally { await s.close(); }
+});
