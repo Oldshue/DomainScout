@@ -585,6 +585,33 @@ test('a zone with no published zone file joins the universe from its observed ca
   assert.deepEqual(r.failed.map(f => f.zone).sort(), ['io', 'si']);
 });
 
+test('an observed capture that finishes after the day was loaded joins the same day without re-reading the loaded zones', async () => {
+  const db = new Database(':memory:');
+  recon.ensureReconstructionSchema(db);
+  const cap = captureStore('2026-11-29', { com: [ns('alpha.com', 'ns3.afternic.com', 'ns4.afternic.com'), ''].join('\n') });
+  const body = zlib.gzipSync(Buffer.from([ns('brand.ai', 'ns1.afternic.com', 'ns2.afternic.com'), ''].join('\n')));
+  const snapshot = { key: 'snap/observed-ai.gz', bytes: body.length, sha256: crypto.createHash('sha256').update(body).digest('hex') };
+  const extra = new Map();
+  const reads = [];
+  const store = {
+    async get(key) { return extra.has(key) ? extra.get(key) : cap.store.get(key); },
+    async getStream(key) { reads.push(key); return extra.has(key) ? Readable.from([extra.get(key)]) : cap.store.getStream(key); },
+  };
+  const first = await sweep.refreshListingUniverse(db, { store, prefix: cap.prefix, observedZones: ['ai'], clock: () => T0 });
+  assert.equal(first.refreshed, true);
+  assert.deepEqual(first.failed.map(f => f.zone), ['ai']);
+  extra.set('snap/observed-ai.gz', body);
+  extra.set(`${cap.prefix}/observed/ai/latest.json`, Buffer.from(JSON.stringify({ tld: 'ai', day: '2026-11-29', complete: true, receipt: { tld: 'ai', snapshot } })));
+  reads.length = 0;
+  const second = await sweep.refreshListingUniverse(db, { store, prefix: cap.prefix, observedZones: ['ai'], clock: () => T0 });
+  assert.equal(second.refreshed, true);
+  assert.equal(second.names, 2);
+  assert.deepEqual(reads, ['snap/observed-ai.gz'], 'only the late zone is read');
+  assert.deepEqual(db.prepare(`SELECT domain FROM ${sweep.TABLE} ORDER BY domain`).all().map(x => x.domain), ['alpha.com', 'brand.ai']);
+  assert.deepEqual(JSON.parse(db.prepare(`SELECT value FROM ${sweep.META_TABLE} WHERE key = 'universe_zones'`).get().value), ['com', 'ai']);
+  assert.equal((await sweep.refreshListingUniverse(db, { store, prefix: cap.prefix, observedZones: ['ai'], clock: () => T0 })).reason, 'current');
+});
+
 test('by default only .com and .ai are swept; a name in any other zone is left out of the universe', async () => {
   assert.deepEqual([...sweep.sweptZones({})].sort(), ['ai', 'com']);
   assert.equal(sweep.sweptZones({ DOMAINSCOUT_SALE_WATCH_LISTING_SWEEP_ZONES: '*' }), null);
