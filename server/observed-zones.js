@@ -270,7 +270,12 @@ function openReadonlyDatabase(file) {
   return db;
 }
 
-function createStoreFeeder({ dataDir, queries = STORE_QUERIES, openDatabase = openReadonlyDatabase, exists = fs.existsSync } = {}) {
+// The scans are synchronous sqlite reads that take minutes on the production
+// volume. The worker's lease heartbeat runs on the same thread, and a lease
+// without a heartbeat for five minutes is reaped (SIGTERM), so the feeder
+// hands the thread back between rows at least every yieldMs (through a timer,
+// so due timers such as the heartbeat run before the scan continues).
+function createStoreFeeder({ dataDir, queries = STORE_QUERIES, openDatabase = openReadonlyDatabase, exists = fs.existsSync, yieldMs = 250, clock = Date.now } = {}) {
   return {
     name: 'stores',
     async collect({ tld }) {
@@ -279,6 +284,7 @@ function createStoreFeeder({ dataDir, queries = STORE_QUERIES, openDatabase = op
       const detail = {};
       const absent = [];
       const errors = [];
+      let yieldedAt = clock();
       const byFile = new Map();
       for (const [file, label, sql] of queries) {
         if (!byFile.has(file)) byFile.set(file, []);
@@ -297,6 +303,7 @@ function createStoreFeeder({ dataDir, queries = STORE_QUERIES, openDatabase = op
                 names.add(row.name);
                 if (row.at !== undefined && row.at !== null) freshAt.set(row.name, Number(row.at));
                 count += 1;
+                if (clock() - yieldedAt >= yieldMs) { await new Promise(resolve => setTimeout(resolve, 0)); yieldedAt = clock(); }
               }
               detail[label] = count;
             } catch (error) {
