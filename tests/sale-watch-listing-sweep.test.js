@@ -13,6 +13,8 @@ const Database = require('better-sqlite3');
 const recon = require('../server/sale-watch-reconstruction');
 const ledger = require('../server/sale-watch-ledger');
 const freshness = require('../server/sale-watch-freshness');
+const path = require('node:path');
+const os = require('node:os');
 const sweep = require('../server/sale-watch-listing-sweep');
 process.env.DOMAINSCOUT_SALE_WATCH_LISTING_SWEEP_ZONES = '*'; // these tests exercise every zone unless one says otherwise
 
@@ -592,4 +594,25 @@ test('by default only .com and .ai are swept; a name in any other zone is left o
   const r = await sweep.refreshListingUniverse(db, { store: cap.store, prefix: cap.prefix, observedZones: [], zones: sweep.sweptZones({}), clock: () => T0 });
   assert.equal(r.refreshed, true);
   assert.deepEqual(db.prepare(`SELECT domain FROM ${sweep.TABLE} ORDER BY domain`).all().map(x => x.domain), ['alpha.com']);
+});
+
+test('a busy database is waited out: the universe refresh still reads the zone', async () => {
+  const file = path.join(os.tmpdir(), `listing-busy-${process.pid}-${Date.now()}.db`);
+  const db = new Database(file);
+  recon.ensureReconstructionSchema(db);
+  sweep.ensureListingSchema(db);
+  db.pragma('busy_timeout = 50');
+  const other = new Database(file);
+  other.exec('BEGIN IMMEDIATE');
+  // The holder lets go from another thread's timer: the lane's synchronous waits block this one.
+  const { Worker } = require('node:worker_threads');
+  other.exec('COMMIT'); other.close();
+  const holder = new Worker(`const D=require(${JSON.stringify(require.resolve('better-sqlite3'))});const d=new D(${JSON.stringify(file)});d.exec('BEGIN IMMEDIATE');require('node:worker_threads').parentPort.postMessage('held');setTimeout(()=>{d.exec('COMMIT');d.close()},900);`, { eval: true });
+  await new Promise(resolve => holder.once('message', resolve));
+  const cap = captureStore('2026-11-29', { com: [ns('alpha.com', 'ns3.afternic.com'), ''].join('\n') });
+  const r = await sweep.refreshListingUniverse(db, { store: cap.store, prefix: cap.prefix, observedZones: [], clock: () => T0 });
+  assert.equal(r.refreshed, true);
+  assert.deepEqual(r.failed, []);
+  assert.deepEqual(db.prepare(`SELECT domain FROM ${sweep.TABLE}`).all().map(x => x.domain), ['alpha.com']);
+  db.close();
 });
