@@ -193,34 +193,6 @@ test('pluggable feeders merge and dedupe; a failing feeder is recorded and never
   assert.deepEqual(loaded.cursors, roster.cursors);
 });
 
-test('the crt.sh feeder resumes a failed window instead of skipping it', async () => {
-  const calls = [];
-  let failing = true;
-  const feeder = oz.createCtFeeder({
-    config: { ctWindowDays: 7, ctMinWindowDays: 7, ctMaxWindows: 3, ctBackfillDays: 30, ctPaceMs: 0, ctRetryDelayMs: 0 },
-    sleep: async () => {},
-    log: { error() {} },
-    fetchWindow: async (tld, from, to) => {
-      calls.push(`${from}..${to}`);
-      if (failing && calls.length >= 2) throw new Error('crt.sh 502');
-      return [`w${calls.length}.si`];
-    },
-  });
-  const now = () => new Date('2026-10-14T12:00:00Z');
-  const first = await feeder.collect({ tld: 'si', cursor: null, now });
-  assert.match(first.error, /crt\.sh 502/);
-  assert.equal(calls.length, 3, 'the failed window was retried once');
-  assert.equal(first.cursor.newest, '2026-10-14');
-  assert.equal(first.cursor.oldest, '2026-10-07');
-  assert.match(first.cursor.lastError.message, /crt\.sh 502/);
-  failing = false;
-  calls.length = 0;
-  const second = await feeder.collect({ tld: 'si', cursor: first.cursor, now });
-  assert.equal(calls[0], '2026-09-30..2026-10-07');
-  assert.equal(second.error, null);
-  assert.equal(second.cursor.lastError, undefined);
-});
-
 test('store feeder reads every name of the zone from the data-volume databases', async t => {
   const Database = require('better-sqlite3');
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'observed-stores-'));
@@ -259,7 +231,7 @@ test('store feeder reports a missing database or table as absent, never as an er
   });
   const r = await feeder.collect({ tld: 'si' });
   assert.deepEqual([...r.names].sort(), ['a.si', 'b.si']);
-  assert.deepEqual(opened.sort(), ['domains.db', 'sale_watch.db']);
+  assert.deepEqual(opened.sort(), ['domains.db', 'launches.db', 'sale_watch.db']);
   assert.equal(r.detail.research_prefix_hits, 'absent');
   assert.equal(r.detail.sibling_tld_status, 'absent');
   assert.deepEqual(r.absent.sort(), ['research_prefix_hits', 'sibling_tld_status']);
@@ -273,49 +245,6 @@ test('store feeder reports a missing database or table as absent, never as an er
   assert.ok(report.stores.absent.includes('research_prefix_hits'));
 });
 
-test('crt.sh: a failing window is retried once after a delay, then split into smaller windows; logs carry the HTTP status', async () => {
-  const calls = [], sleeps = [], logs = [];
-  const feeder = oz.createCtFeeder({
-    config: { ctWindowDays: 8, ctMinWindowDays: 2, ctMaxWindows: 2, ctBackfillDays: 0, ctPaceMs: 5, ctRetryDelayMs: 777 },
-    sleep: async ms => { sleeps.push(ms); },
-    log: { error: m => logs.push(m) },
-    fetchWindow: async (tld, from, to) => {
-      calls.push(`${from}..${to}`);
-      if ((Date.parse(to) - Date.parse(from)) / 86400000 > 2) throw Object.assign(new Error('HTTP 404 body "Not Found"'), { status: 404 });
-      return ['small.si'];
-    },
-  });
-  const r = await feeder.collect({ tld: 'si', cursor: null, now: () => new Date('2026-10-14T12:00:00Z') });
-  assert.deepEqual(calls, ['2026-10-06..2026-10-14', '2026-10-06..2026-10-14', '2026-10-10..2026-10-14', '2026-10-10..2026-10-14', '2026-10-12..2026-10-14']);
-  assert.equal(sleeps.filter(ms => ms === 777).length, 2, 'one delayed retry per failed window');
-  assert.equal(r.error, null);
-  assert.deepEqual(r.names, ['small.si']);
-  assert.equal(r.cursor.newest, '2026-10-14');
-  assert.equal(r.detail.windowDays, 2);
-  assert.equal(r.detail.windows.filter(w => w.failed).length, 2);
-  assert.ok(logs.some(m => /attempt 1\/2 failed: HTTP 404 body "Not Found"/.test(m)), logs.join('\n'));
-});
-
-test('crt.sh: a window failing at the minimum size is an error, keeps the cursor, and is retried on a later day', async () => {
-  let failing = true;
-  const calls = [];
-  const feeder = oz.createCtFeeder({
-    config: { ctWindowDays: 2, ctMinWindowDays: 2, ctMaxWindows: 4, ctBackfillDays: 30, ctPaceMs: 0, ctRetryDelayMs: 0 },
-    sleep: async () => {}, log: { error() {} },
-    fetchWindow: async (tld, from, to) => { calls.push(`${from}..${to}`); if (failing) throw Object.assign(new Error('Request failed with status code 404'), { status: 404 }); return []; },
-  });
-  const cursor = { newest: '2026-10-10', oldest: '2026-10-03' };
-  const r = await feeder.collect({ tld: 'si', cursor, now: () => new Date('2026-10-14T12:00:00Z') });
-  assert.equal(r.error, 'crt.sh 2026-10-10..2026-10-12: HTTP 404: Request failed with status code 404');
-  assert.equal(r.cursor.newest, '2026-10-10');
-  assert.equal(r.cursor.oldest, '2026-10-03');
-  failing = false;
-  calls.length = 0;
-  const next = await feeder.collect({ tld: 'si', cursor: r.cursor, now: () => new Date('2026-10-15T12:00:00Z') });
-  assert.equal(calls[0], '2026-10-10..2026-10-12', 'the failed window is retried, never skipped');
-  assert.equal(next.error, null);
-});
-
 test('crt.sh scraper failures carry HTTP status and a short body snippet', () => {
   const { describeCrtshFailure, bodySnippet } = require('../scrapers/crtsh');
   const e = describeCrtshFailure(Object.assign(new Error('Request failed with status code 404'), { response: { status: 404, data: '<html><body><h1>Not   Found</h1></body></html>' } }));
@@ -325,265 +254,202 @@ test('crt.sh scraper failures carry HTTP status and a short body snippet', () =>
   assert.match(describeCrtshFailure(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' })).message, /^ECONNRESET: socket hang up/);
 });
 
-test('registrableName keeps only the label directly under the TLD', () => {
-  const r = v => oz.registrableName(v, 'si');
-  assert.equal(r('https://www.Example.SI/path?q=1'), 'example.si');
-  assert.equal(r('http://a.b.shop.si:8080/x'), 'shop.si');
-  assert.equal(r('HTTP://user:pw@Foo.Si:443'), 'foo.si');
-  assert.equal(r('Shop.SI:80'), 'shop.si');
-  assert.equal(r('example.si./'), 'example.si');
-  assert.equal(r('https://www.xn--80ak6aa92e.si/'), 'xn--80ak6aa92e.si', 'IDN punycode passes through');
-  assert.match(r('https://www.žaba.si/'), /^xn--[a-z0-9-]+\.si$/);
-  for (const bad of ['https://example.com/a.si', 'https://si/', 'https://bad_label.si/', 'https://[::1]:80/', '', null, 'https://-x.si/']) assert.equal(r(bad), null, String(bad));
+test('crt.sh scraper sends no date window: crt.sh ignores one and returns the same capped slice', async t => {
+  const axios = require('axios');
+  const { fetchDiscoveryForTLD } = require('../scrapers/crtsh');
+  const urls = [];
+  t.mock.method(axios, 'get', async url => { urls.push(url); return { status: 200, data: [{ name_value: 'alpha.ai\nwww.alpha.ai\n*.beta.ai' }] }; });
+  const rows = await fetchDiscoveryForTLD('.ai', { notBefore: '2026-10-01', notAfter: '2026-10-08' });
+  assert.deepEqual(urls, ['https://crt.sh/?q=%25.ai&output=json']);
+  assert.deepEqual(rows.map(r => r.domain), ['alpha.ai', 'beta.ai']);
+  assert.equal(rows[0].source, 'crt.sh discovery');
 });
 
-function fakeCdx({ crawls, pages, fail = () => null }) {
-  const calls = [];
-  const reply = (status, text, headers = {}) => ({ ok: status >= 200 && status < 300, status, text: async () => text, headers: { get: k => headers[k.toLowerCase()] ?? null } });
-  const fetchImpl = async (url) => {
-    calls.push(url);
-    const f = fail(url);
-    if (f) return reply(f.status, f.body || '', f.headers || {});
-    if (url.endsWith('/collinfo.json')) return reply(200, JSON.stringify(crawls.map(id => ({ id, name: id }))));
-    const u = new URL(url);
-    assert.equal(u.searchParams.get('url'), '*.si');
-    assert.equal(u.searchParams.get('output'), 'json');
-    assert.equal(u.searchParams.get('fl'), 'url');
-    const id = u.pathname.slice(1).replace(/-index$/, '');
-    assert.ok(Number(u.searchParams.get('pageSize')) >= 1, 'every CDX query carries pageSize');
-    if (u.searchParams.get('showNumPages') === 'true') return reply(200, JSON.stringify({ pages: pages[id].length, pageSize: Number(u.searchParams.get('pageSize')), blocks: 1 }));
-    return reply(200, pages[id][Number(u.searchParams.get('page'))].map(x => JSON.stringify({ url: x })).join('\n') + '\n');
+test('store feeder offers the zone names held by DomainScout\'s own certificate-transparency tail', async t => {
+  const Database = require('better-sqlite3');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'observed-ct-store-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, 'universe', 'ct'), { recursive: true });
+  const db = new Database(path.join(dir, 'universe', 'ct', 'launches.db'));
+  // The schema server/ct-launches.js creates for its first-seen store.
+  db.exec("CREATE TABLE first_seen (domain TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID; INSERT INTO first_seen VALUES ('alpha.ai', 1), ('beta.ai', 2), ('back.ai', 1796083200000), ('gone.ai', 1790000000000), ('shop.com.ai', 3), ('gamma.io', 4), ('notai', 5);");
+  db.close();
+  const result = await oz.createStoreFeeder({ dataDir: dir }).collect({ tld: 'ai' });
+  assert.equal(result.detail.ct_first_seen, 5);
+  assert.equal(result.error, null);
+  const roster = oz.emptyRoster('ai');
+  const merged = oz.mergeIntoRoster(roster, result.names, { source: 'stores', day: '2026-12-01' });
+  assert.deepEqual([...roster.names.keys()].sort(), ['alpha.ai', 'back.ai', 'beta.ai', 'gone.ai'], 'only names directly under the zone join the roster');
+  assert.equal(merged.added, 4);
+
+  // A retired name comes back only when the tail saw a certificate after it retired.
+  const aged = oz.emptyRoster('ai');
+  aged.retired.set('back.ai', '2026-11-20'); // certificate first seen 2026-12-01
+  aged.retired.set('gone.ai', '2026-11-20'); // certificate first seen 2026-09-21
+  const report = await oz.runFeeders(aged, [oz.createStoreFeeder({ dataDir: dir })], { day: '2026-12-01', now: () => new Date('2026-12-01T00:00:00Z'), log: { error() {} } });
+  assert.equal(aged.names.has('back.ai'), true);
+  assert.equal(aged.retired.has('back.ai'), false);
+  assert.equal(aged.names.has('gone.ai'), false);
+  assert.equal(report.stores.skippedRetired, 1);
+  assert.ok(fs.readFileSync(path.join(__dirname, '../server/ct-launches.js'), 'utf8').includes('CREATE TABLE IF NOT EXISTS first_seen (domain TEXT PRIMARY KEY'), 'the CT tail still stores first_seen(domain)');
+});
+
+// ── Common Crawl web graph ──────────────────────────────────────────────────
+const ccConfig = extra => ({ ccDataBase: 'https://cc.test', ccGraphs: 2, ccLookbackMonths: 12, ccRetries: 2, ccBackoffMs: 10, ccBackoffMaxMs: 120000, ccTimeoutMs: 5000, ...extra });
+const ccQuiet = { error() {} };
+const vertices = keys => zlib.gzipSync(keys.map((key, i) => `${i}\t${key}\t1`).join('\n') + '\n');
+// Sorted by reversed name, as the published vertex lists are.
+const GRAPH_ROWS = ['ag.one', 'ai-labs.com', 'ai.alpha', 'ai.beta', 'ai.com.shop', 'ai.under_score', 'ai.xn--80ak6aa92e', 'aig.other', 'com.example', 'si.delta'];
+function fakeGraphHost({ graphs, fail = () => null } = {}) {
+  const requests = [];
+  const fetchImpl = async (url, init) => {
+    requests.push(url);
+    assert.ok(init.signal, 'every read carries a timeout signal');
+    const m = /^https:\/\/cc\.test\/projects\/hyperlinkgraph\/([a-z0-9-]+)\/domain\/\1-domain-vertices\.txt\.gz$/.exec(url);
+    assert.ok(m, `unexpected url ${url}`);
+    const failure = fail(m[1], requests.length);
+    if (failure === 'network') throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'UND_ERR_SOCKET' } });
+    if (failure) return new Response('<Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message></Error>', { status: failure });
+    if (!graphs[m[1]]) return new Response('<Error><Code>NoSuchKey</Code></Error>', { status: 404 });
+    return new Response(graphs[m[1]]);
   };
-  return { fetchImpl, calls };
+  return { fetchImpl, requests };
 }
 
-const ccConfig = extra => ({ ccIndexBase: 'https://cc.test', ccCrawls: 2, ccPaceMs: 1000, ccRetries: 2, ccBackoffMs: 10, ccGatewayBackoffMs: 10, ccBackoffMaxMs: 120000, ccPageSize: 1, ccTimeoutMs: 1000, ccBudgetMs: Infinity, ccCheckpointPages: 1, ...extra });
-const CC_PAGES = {
-  'CC-MAIN-2026-40': [['https://www.alpha.si/', 'http://shop.alpha.si:8080/x', 'https://BETA.SI/'], ['https://x.y.gamma.si/a', 'https://example.com/z']],
-  'CC-MAIN-2026-35': [['https://delta.si/', 'https://www.xn--80ak6aa92e.si/']],
-  'CC-MAIN-2026-30': [['https://old.si/']],
-};
-
-test('Common Crawl: reads every page of the newest N crawls politely, retries 503/429 with backoff, and reduces URLs', async () => {
-  const sleeps = [];
-  let failedOnce = false, limited = false;
-  const cdx = fakeCdx({
-    crawls: ['CC-MAIN-2026-30', 'CC-MAIN-2026-40', 'CC-MAIN-2026-35'], pages: CC_PAGES,
-    fail: url => {
-      if (!failedOnce && url.includes('CC-MAIN-2026-40-index') && url.endsWith('&page=1')) { failedOnce = true; return { status: 503, body: '<h1>Slow down</h1>' }; }
-      if (!limited && url.includes('CC-MAIN-2026-35-index') && url.endsWith('&page=0')) { limited = true; return { status: 429, headers: { 'retry-after': '3' } }; }
-      return null;
-    },
-  });
-  const checkpoints = [];
-  const feeder = oz.createCommonCrawlFeeder({ config: ccConfig(), fetchImpl: cdx.fetchImpl, sleep: async ms => { sleeps.push(ms); } });
-  const r = await feeder.collect({ tld: 'si', cursor: null, log: { error() {} }, checkpoint: async c => { checkpoints.push(JSON.parse(JSON.stringify(c))); } });
-  assert.equal(r.error, null);
-  assert.equal(r.status, 'ok');
-  const names = new Set([...checkpoints.flatMap(c => c.names), ...r.names]);
-  assert.deepEqual([...names].sort(), ['alpha.si', 'beta.si', 'delta.si', 'gamma.si', 'xn--80ak6aa92e.si']);
-  assert.equal(cdx.calls.some(u => u.includes('CC-MAIN-2026-30')), false, 'only the newest 2 crawls are read');
-  assert.equal(cdx.calls.filter(u => u.includes('showNumPages=true')).length, 2);
-  assert.equal(r.detail.pagesRead, 3);
-  assert.equal(r.detail.retries, 2);
-  assert.ok(sleeps.includes(10), 'exponential backoff after 503');
-  assert.ok(sleeps.includes(3000), 'Retry-After honoured on 429');
-  assert.equal(sleeps.filter(ms => ms === 1000).length, cdx.calls.length - 1 - 2, 'about one request per second (paced except retries)');
-  assert.deepEqual(Object.keys(r.cursor.crawls).sort(), ['CC-MAIN-2026-35', 'CC-MAIN-2026-40']);
-  assert.ok(Object.values(r.cursor.crawls).every(c => c.done && c.next === c.pages));
-  assert.equal(checkpoints.length, 3, 'cursor checkpointed every ccCheckpointPages pages');
-
-  // Finished crawls are done: a later run only lists collections; a new crawl is read from page 0.
-  const later = fakeCdx({ crawls: ['CC-MAIN-2026-40', 'CC-MAIN-2026-35', 'CC-MAIN-2026-44'], pages: { ...CC_PAGES, 'CC-MAIN-2026-44': [['https://epsilon.si/']] } });
-  const again = await oz.createCommonCrawlFeeder({ config: ccConfig(), fetchImpl: later.fetchImpl, sleep: async () => {} }).collect({ tld: 'si', cursor: r.cursor, log: { error() {} } });
-  assert.deepEqual(later.calls.map(u => u.replace('https://cc.test', '')), [
-    '/collinfo.json',
-    '/CC-MAIN-2026-44-index?url=*.si&output=json&fl=url&pageSize=1&showNumPages=true',
-    '/CC-MAIN-2026-44-index?url=*.si&output=json&fl=url&pageSize=1&page=0',
-  ]);
-  assert.deepEqual(again.names, ['epsilon.si']);
-  assert.equal(again.cursor.crawls['CC-MAIN-2026-40'].done, true);
+test('Common Crawl graph names follow the release calendar, across a year boundary too', () => {
+  const ids = (now, n) => oz.commonCrawlGraphCandidates(new Date(now), n).map(c => c.id);
+  assert.deepEqual(ids('2026-12-01T00:00:00Z', 3), ['cc-main-2026-oct-nov-dec', 'cc-main-2026-sep-oct-nov', 'cc-main-2026-aug-sep-oct']);
+  assert.deepEqual(ids('2026-02-10T00:00:00Z', 4), ['cc-main-2025-26-dec-jan-feb', 'cc-main-2025-26-nov-dec-jan', 'cc-main-2025-oct-nov-dec', 'cc-main-2025-sep-oct-nov']);
 });
 
-test('Common Crawl: a failed page is recorded, the other pages are kept, and a restart retries it from the stored cursor', async () => {
-  let broken = true;
-  const cdx = fakeCdx({
-    crawls: ['CC-MAIN-2026-40', 'CC-MAIN-2026-35'], pages: CC_PAGES,
-    fail: url => (broken && url.includes('CC-MAIN-2026-40-index') && url.endsWith('&page=1') ? { status: 500, body: 'Internal Server Error' } : null),
-  });
-  const feeder = oz.createCommonCrawlFeeder({ config: ccConfig({ ccRetries: 1 }), fetchImpl: cdx.fetchImpl, sleep: async () => {} });
-  const roster = oz.emptyRoster('si');
-  let saves = 0;
-  const ctx = { day: '2026-10-15', now: () => new Date('2026-10-15T08:00:00Z'), log: { error() {} }, save: async () => { saves += 1; } };
-  const report = await oz.runFeeders(roster, [feeder], ctx);
+test('Common Crawl: reads the zone\'s rows from the newest non-overlapping web graphs on the data host and stops past the zone', async () => {
+  const host = fakeGraphHost({ graphs: {
+    'cc-main-2026-sep-oct-nov': vertices(GRAPH_ROWS),
+    'cc-main-2026-aug-sep-oct': vertices(['ai.overlapping']),
+    'cc-main-2026-jun-jul-aug': vertices(['ai.alpha', 'ai.older']),
+    'cc-main-2026-mar-apr-may': vertices(['ai.too-old']),
+  } });
+  const now = () => new Date('2026-12-01T12:00:00Z');
+  const feeder = oz.createCommonCrawlFeeder({ config: ccConfig(), fetchImpl: host.fetchImpl, sleep: async () => {} });
+  const r = await feeder.collect({ tld: 'ai', cursor: null, now, log: ccQuiet });
+  assert.equal(r.error, null);
+  assert.deepEqual([...r.names].sort(), ['alpha.ai', 'beta.ai', 'older.ai', 'xn--80ak6aa92e.ai'], 'deeper names, invalid labels and other zones are left out');
+  assert.deepEqual(host.requests.map(u => u.split('/')[5]), ['cc-main-2026-oct-nov-dec', 'cc-main-2026-sep-oct-nov', 'cc-main-2026-jun-jul-aug'], 'unpublished newest is passed over; overlapping months are skipped');
+  assert.equal(host.requests.every(u => u.startsWith('https://cc.test/')), true, 'the CDX index host is never contacted');
+  assert.deepEqual(r.detail.graphs.map(g => [g.id, g.published === false ? 'unpublished' : g.names]), [['cc-main-2026-oct-nov-dec', 'unpublished'], ['cc-main-2026-sep-oct-nov', 3], ['cc-main-2026-jun-jul-aug', 2]]);
+  assert.equal(r.detail.graphs[1].rows, 5);
+  assert.equal(r.cursor.graphs['cc-main-2026-sep-oct-nov'].done, true);
+
+  // Next day: finished graphs are not read again; only the unpublished newest is asked for.
+  const later = fakeGraphHost({ graphs: {} });
+  const again = await oz.createCommonCrawlFeeder({ config: ccConfig(), fetchImpl: later.fetchImpl, sleep: async () => {} }).collect({ tld: 'ai', cursor: r.cursor, now, log: ccQuiet });
+  assert.equal(again.error, null);
+  assert.equal(later.requests.length, 1);
+  assert.equal([...again.names].length, 0);
+
+  const si = await oz.createCommonCrawlFeeder({ config: ccConfig({ ccGraphs: 1 }), fetchImpl: fakeGraphHost({ graphs: { 'cc-main-2026-sep-oct-nov': vertices(GRAPH_ROWS) } }).fetchImpl, sleep: async () => {} }).collect({ tld: 'si', cursor: null, now, log: ccQuiet });
+  assert.deepEqual([...si.names], ['delta.si'], 'a zone at the end of the file ends cleanly');
+});
+
+test('Common Crawl: SlowDown (503) and dropped connections back off and retry; a graph that keeps failing is an error and is retried next run', async () => {
+  const sleeps = [];
+  let failures = 0;
+  const graphs = { 'cc-main-2026-sep-oct-nov': vertices(GRAPH_ROWS) };
+  const flaky = fakeGraphHost({ graphs, fail: id => (id === 'cc-main-2026-sep-oct-nov' && failures++ < 2 ? (failures === 1 ? 503 : 'network') : null) });
+  const now = () => new Date('2026-11-20T00:00:00Z');
+  const ok = await oz.createCommonCrawlFeeder({ config: ccConfig({ ccGraphs: 1 }), fetchImpl: flaky.fetchImpl, sleep: async ms => { sleeps.push(ms); } }).collect({ tld: 'ai', cursor: null, now, log: ccQuiet });
+  assert.equal(ok.error, null);
+  assert.equal([...ok.names].length, 3);
+  assert.deepEqual(sleeps, [10, 20], 'exponential backoff between attempts');
+  assert.equal(ok.detail.retries, 2);
+
+  const down = fakeGraphHost({ graphs, fail: id => (id === 'cc-main-2026-sep-oct-nov' ? 503 : null) });
+  const errors = [];
+  const bad = await oz.createCommonCrawlFeeder({ config: ccConfig({ ccGraphs: 1 }), fetchImpl: down.fetchImpl, sleep: async () => {} }).collect({ tld: 'ai', cursor: null, now, log: { error: m => errors.push(m) } });
+  assert.match(bad.error, /commoncrawl cc-main-2026-sep-oct-nov: HTTP 503 "SlowDown Please reduce your request rate\."/);
+  assert.equal(down.requests.length, 3, 'one try plus ccRetries, and no older graph read in its place');
+  assert.equal(bad.cursor.graphs['cc-main-2026-sep-oct-nov'], undefined, 'not marked done, so the next run reads it');
+  assert.match(errors[0], /attempt 1: HTTP 503/);
+
+  const roster = oz.emptyRoster('ai');
+  const report = await oz.runFeeders(roster, [
+    oz.createCommonCrawlFeeder({ config: ccConfig({ ccGraphs: 1, ccRetries: 0 }), fetchImpl: async () => { throw new Error('getaddrinfo ENOTFOUND'); }, sleep: async () => {} }),
+    { name: 'stores', collect: async () => ({ names: ['kept.ai'] }) },
+  ], { day: '2026-11-20', now, log: ccQuiet });
   assert.equal(report.commoncrawl.status, 'error');
-  assert.match(report.commoncrawl.error, /CC-MAIN-2026-40 page 1\/2: HTTP 500 "Internal Server Error"/);
-  assert.deepEqual([...roster.names.keys()].sort(), ['alpha.si', 'beta.si', 'delta.si', 'xn--80ak6aa92e.si'], 'names from every page that was read were merged, including the next crawl');
-  assert.equal(report.commoncrawl.added, 4);
-  assert.ok(saves >= 1, 'the roster (with its cursor) was persisted mid-feed');
-  const c40 = roster.cursors.commoncrawl.crawls['CC-MAIN-2026-40'];
-  assert.deepEqual({ pages: c40.pages, next: c40.next, done: c40.done, failedPages: c40.failedPages }, { pages: 2, next: 2, done: false, failedPages: [1] });
-
-  // The cursor survives the roster round trip; the restart continues at page 1 without recounting pages.
-  const store = memoryStore();
-  await oz.saveRoster(store, 'p', roster);
-  const reloaded = await oz.loadRoster(store, 'p', 'si');
-  broken = false;
-  cdx.calls.length = 0;
-  const resumed = await oz.runFeeders(reloaded, [feeder], ctx);
-  assert.equal(resumed.commoncrawl.error, null);
-  const pageCalls = cdx.calls.filter(u => !u.endsWith('collinfo.json')).map(u => u.replace(/^.*\/(CC-MAIN-[0-9-]+)-index.*?(page=\d+|showNumPages=true)$/, '$1 $2'));
-  assert.deepEqual(pageCalls, ['CC-MAIN-2026-40 page=1'], 'only the failed page is retried; the finished crawl is not read again');
-  assert.equal(reloaded.cursors.commoncrawl.crawls['CC-MAIN-2026-40'].done, true);
-  assert.deepEqual(reloaded.cursors.commoncrawl.crawls['CC-MAIN-2026-40'].failedPages, []);
-  assert.deepEqual([...reloaded.names.keys()].sort(), ['alpha.si', 'beta.si', 'delta.si', 'gamma.si', 'xn--80ak6aa92e.si']);
+  assert.match(report.commoncrawl.error, /network: getaddrinfo ENOTFOUND/);
+  assert.equal(roster.names.has('kept.ai'), true, 'a Common Crawl outage never blocks the other feeders');
 });
 
-test('Common Crawl: the per-run time budget stops cleanly and leaves the remainder for the next run', async () => {
-  let clock = 0;
-  const cdx = fakeCdx({ crawls: ['CC-MAIN-2026-40'], pages: CC_PAGES });
-  const feeder = oz.createCommonCrawlFeeder({ config: ccConfig({ ccCrawls: 1, ccBudgetMs: 2500 }), fetchImpl: cdx.fetchImpl, sleep: async ms => { clock += ms; }, clock: () => clock });
-  const r = await feeder.collect({ tld: 'si', cursor: null, log: { error() {} } });
-  assert.equal(r.status, 'partial');
+test('Common Crawl: a download cut off mid-file is retried, never taken as the whole zone', async () => {
+  const whole = vertices(['ai.alpha', ...Array.from({ length: 4000 }, (_, i) => `ai.n${String(i).padStart(5, '0')}`), 'aj.past']);
+  let calls = 0;
+  const fetchImpl = async url => {
+    if (!url.includes('cc-main-2026-sep-oct-nov')) return new Response('', { status: 404 });
+    calls += 1;
+    return new Response(calls === 1 ? whole.subarray(0, Math.floor(whole.length / 2)) : whole);
+  };
+  const r = await oz.createCommonCrawlFeeder({ config: ccConfig({ ccGraphs: 1 }), fetchImpl, sleep: async () => {} }).collect({ tld: 'ai', cursor: null, now: () => new Date('2026-11-20T00:00:00Z'), log: ccQuiet });
   assert.equal(r.error, null);
-  assert.equal(r.detail.budgetExhausted, true);
-  assert.equal(r.cursor.crawls['CC-MAIN-2026-40'].done, false);
-  assert.ok(r.cursor.crawls['CC-MAIN-2026-40'].next < 2);
+  assert.equal(calls, 2);
+  assert.equal([...r.names].length, 4001);
 });
 
-test('Common Crawl collinfo failure is a feeder error that never blocks the other feeders', async () => {
-  const feeder = oz.createCommonCrawlFeeder({ config: ccConfig({ ccRetries: 0 }), fetchImpl: async () => { throw new Error('getaddrinfo ENOTFOUND'); }, sleep: async () => {} });
-  const roster = oz.emptyRoster('si');
-  const report = await oz.runFeeders(roster, [feeder, { name: 'other', collect: async () => ({ names: ['ok.si'] }) }], { day: '2026-10-15', now: () => new Date(), log: { error() {} } });
-  assert.match(report.commoncrawl.error, /commoncrawl collinfo: network: getaddrinfo ENOTFOUND/);
-  assert.equal(report.other.added, 1);
-});
-
-// ── Capacity and gates at 50k–150k names ──────────────────────────────────
-const cdxPath = u => u.replace('https://cc.test', '');
-const ccQuiet = { error() {} };
-
-test('Common Crawl: pageSize rides on the page-count and page queries; a different stored pageSize restarts paging cleanly', async () => {
-  const cdx = fakeCdx({ crawls: ['CC-MAIN-2026-40'], pages: CC_PAGES });
-  const stale = { crawls: { 'CC-MAIN-2026-40': { pages: 9, pageSize: 5, next: 4, done: false, urls: 7, failedPages: [2] } } };
-  const feeder = oz.createCommonCrawlFeeder({ config: ccConfig({ ccCrawls: 1, ccPageSize: 1 }), fetchImpl: cdx.fetchImpl, sleep: async () => {} });
-  const r = await feeder.collect({ tld: 'si', cursor: stale, log: ccQuiet });
-  assert.deepEqual(cdx.calls.map(cdxPath), [
-    '/collinfo.json',
-    '/CC-MAIN-2026-40-index?url=*.si&output=json&fl=url&pageSize=1&showNumPages=true',
-    '/CC-MAIN-2026-40-index?url=*.si&output=json&fl=url&pageSize=1&page=0',
-    '/CC-MAIN-2026-40-index?url=*.si&output=json&fl=url&pageSize=1&page=1',
-  ], 'page count re-fetched and paging restarted at page 0; page numbers 4 and 2 of pageSize 5 are never reused');
-  const c = r.cursor.crawls['CC-MAIN-2026-40'];
-  assert.deepEqual({ pageSize: c.pageSize, pages: c.pages, next: c.next, done: c.done, failedPages: c.failedPages, from: c.restartedFromPageSize }, { pageSize: 1, pages: 2, next: 2, done: true, failedPages: [], from: 5 });
-
-  // A legacy cursor without pageSize also restarts; a finished crawl is left alone whatever its page size.
-  const legacy = { crawls: { 'CC-MAIN-2026-40': { pages: 2, next: 1, done: false } } };
-  const cdx2 = fakeCdx({ crawls: ['CC-MAIN-2026-40'], pages: CC_PAGES });
-  await oz.createCommonCrawlFeeder({ config: ccConfig({ ccCrawls: 1, ccPageSize: 3 }), fetchImpl: cdx2.fetchImpl, sleep: async () => {} }).collect({ tld: 'si', cursor: legacy, log: ccQuiet });
-  assert.ok(cdx2.calls.some(u => u.endsWith('&pageSize=3&page=0')));
-  const cdx3 = fakeCdx({ crawls: ['CC-MAIN-2026-40'], pages: CC_PAGES });
-  const kept = await oz.createCommonCrawlFeeder({ config: ccConfig({ ccCrawls: 1 }), fetchImpl: cdx3.fetchImpl, sleep: async () => {} })
-    .collect({ tld: 'si', cursor: { crawls: { 'CC-MAIN-2026-40': { pages: 2, pageSize: 5, next: 2, done: true, failedPages: [] } } }, log: ccQuiet });
-  assert.deepEqual(cdx3.calls.map(cdxPath), ['/collinfo.json']);
-  assert.equal(kept.cursor.crawls['CC-MAIN-2026-40'].done, true);
-});
-
-test('Common Crawl: a page that exhausts its 504 retries is skipped, recorded in failedPages, and retried first next run; done only when none remain', async () => {
-  let broken = true;
-  const cdx = fakeCdx({
-    crawls: ['CC-MAIN-2026-40'], pages: CC_PAGES,
-    fail: url => (broken && url.endsWith('&page=0') ? { status: 504, body: '<html><head><title>504 Gateway Time-out</title></head><body><center><h1>504 Gateway Time-out</h1></center><hr><center>nginx/1.31.7</center></body></html>' } : null),
-  });
-  const make = () => oz.createCommonCrawlFeeder({ config: ccConfig({ ccCrawls: 1, ccRetries: 2 }), fetchImpl: cdx.fetchImpl, sleep: async () => {} });
-  const r1 = await make().collect({ tld: 'si', cursor: null, log: ccQuiet });
-  assert.equal(r1.status, 'error');
-  assert.match(r1.error, /CC-MAIN-2026-40 page 0\/2: HTTP 504 "504 Gateway Time-out 504 Gateway Time-out nginx\/1\.31\.7"/);
-  assert.equal(cdx.calls.filter(u => u.endsWith('&page=0')).length, 3, 'initial attempt plus 2 retries');
-  assert.equal(cdx.calls.filter(u => u.endsWith('&page=1')).length, 1, 'paging continued with the next page');
-  assert.deepEqual(r1.names, ['gamma.si']);
-  const c1 = r1.cursor.crawls['CC-MAIN-2026-40'];
-  assert.deepEqual({ pages: c1.pages, next: c1.next, done: c1.done, failedPages: c1.failedPages }, { pages: 2, next: 2, done: false, failedPages: [0] }, 'not done while a page is unread');
-  assert.deepEqual({ r: r1.detail.pagesRead, f: r1.detail.pagesFailed, p: r1.detail.pagesPending }, { r: 1, f: 1, p: 0 });
-
-  // Still failing next run: the failed page stays recorded and the crawl stays not done.
-  const r2 = await make().collect({ tld: 'si', cursor: r1.cursor, log: ccQuiet });
-  assert.deepEqual(r2.cursor.crawls['CC-MAIN-2026-40'].failedPages, [0]);
-  assert.equal(r2.cursor.crawls['CC-MAIN-2026-40'].done, false);
-  assert.equal(r2.detail.pagesFailed, 1);
-
-  broken = false;
-  cdx.calls.length = 0;
-  const r3 = await make().collect({ tld: 'si', cursor: r2.cursor, log: ccQuiet });
-  assert.deepEqual(cdx.calls.map(cdxPath).slice(1), ['/CC-MAIN-2026-40-index?url=*.si&output=json&fl=url&pageSize=1&page=0'], 'only the failed page is requested; no recount');
-  assert.equal(r3.error, null);
-  assert.deepEqual(r3.names.sort(), ['alpha.si', 'beta.si']);
-  const c3 = r3.cursor.crawls['CC-MAIN-2026-40'];
-  assert.deepEqual({ done: c3.done, failedPages: c3.failedPages }, { done: true, failedPages: [] });
-  assert.deepEqual({ r: r3.detail.pagesRead, f: r3.detail.pagesFailed, p: r3.detail.pagesPending }, { r: 1, f: 0, p: 0 });
-});
-
-test('Common Crawl: a failed page-count query is retried next run and never ends the other crawls', async () => {
-  let broken = true;
-  const cdx = fakeCdx({
-    crawls: ['CC-MAIN-2026-40', 'CC-MAIN-2026-35'], pages: CC_PAGES,
-    fail: url => (broken && url.includes('CC-MAIN-2026-40-index') && url.includes('showNumPages=true') ? { status: 504, body: 'Gateway Time-out' } : null),
-  });
-  const make = () => oz.createCommonCrawlFeeder({ config: ccConfig({ ccRetries: 1 }), fetchImpl: cdx.fetchImpl, sleep: async () => {} });
-  const r1 = await make().collect({ tld: 'si', cursor: null, log: ccQuiet });
-  assert.equal(r1.status, 'error');
-  assert.match(r1.error, /CC-MAIN-2026-40 page count: HTTP 504/);
-  assert.deepEqual(r1.names.sort(), ['delta.si', 'xn--80ak6aa92e.si'], 'the second crawl was still read');
-  assert.equal(r1.cursor.crawls['CC-MAIN-2026-35'].done, true);
-  const c40 = r1.cursor.crawls['CC-MAIN-2026-40'];
-  assert.deepEqual({ pages: c40.pages, next: c40.next, done: c40.done }, { pages: null, next: 0, done: false });
-  assert.equal(r1.detail.crawlsAwaitingPageCount, 1);
-
-  broken = false;
-  cdx.calls.length = 0;
-  const r2 = await make().collect({ tld: 'si', cursor: r1.cursor, log: ccQuiet });
-  assert.equal(r2.error, null);
-  assert.equal(cdx.calls.filter(u => u.includes('showNumPages=true')).length, 1, 'the page count is requested again');
-  assert.equal(cdx.calls.some(u => u.includes('CC-MAIN-2026-35-index')), false, 'the finished crawl is not read again');
-  assert.equal(r2.cursor.crawls['CC-MAIN-2026-40'].done, true);
-});
-
-test('Common Crawl: gateway errors back off for seconds (capped) and Retry-After is honoured', async () => {
-  const sleeps = [];
-  let n = 0;
-  const cdx = fakeCdx({
-    crawls: ['CC-MAIN-2026-35'], pages: CC_PAGES,
-    fail: url => (url.endsWith('&page=0') && n++ < 4 ? (n === 1 ? { status: 503, headers: { 'retry-after': '7' } } : { status: 504 }) : null),
-  });
-  const config = ccConfig({ ccCrawls: 1, ccRetries: 4, ccBackoffMs: 50, ccGatewayBackoffMs: 10000, ccBackoffMaxMs: 25000 });
-  const r = await oz.createCommonCrawlFeeder({ config, fetchImpl: cdx.fetchImpl, sleep: async ms => { sleeps.push(ms); } }).collect({ tld: 'si', cursor: null, log: ccQuiet });
-  assert.equal(r.error, null);
-  // Retry-After 7 s first, then 504s: 10 s * 2^(attempt-1) with attempt 2 = 20 s, attempt 3 = 40 s capped to 25 s.
-  assert.deepEqual(sleeps.filter(ms => ms !== 1000), [7000, 20000, 25000, 25000]);
-  assert.equal(r.detail.retries, 4);
-});
-
-test('Common Crawl config: pageSize defaults to 1, is env-tunable, and the run budget fits ~1,236 one-block pages in a few daily runs', () => {
+test('Common Crawl config: the public data host, three graphs, and no index-host settings', () => {
   const config = oz.observedConfig({});
-  assert.equal(config.ccPageSize, 1);
-  assert.equal(oz.observedConfig({ DOMAINSCOUT_OBSERVED_CC_PAGE_SIZE: '3' }).ccPageSize, 3);
-  assert.equal(oz.observedConfig({ DOMAINSCOUT_OBSERVED_CC_PAGE_SIZE: '0' }).ccPageSize, 1);
-  assert.ok(config.ccGatewayBackoffMs >= 5000 && config.ccBackoffMaxMs >= config.ccGatewayBackoffMs);
-  // ~9.5 s mean page + 1 s pace, 1 in 5 pages retried once after a 10 s backoff: ~14.5 s per page.
-  const perPageMs = 9500 + config.ccPaceMs + 0.2 * (10000 + 9500);
-  const perRun = Math.floor(config.ccBudgetMs / perPageMs);
-  assert.ok(Math.ceil(1236 / perRun) <= 4, `${perRun} pages per run`);
+  assert.equal(config.ccDataBase, 'https://data.commoncrawl.org');
+  assert.equal(config.ccGraphs, 3);
+  assert.equal(config.ccIndexBase, undefined);
+  assert.equal(oz.observedConfig({ DOMAINSCOUT_OBSERVED_CC_ENABLED: '0' }).ccEnabled, false);
 });
 
-test('default qps finishes a 150k roster inside the run budget, beside the Common Crawl budget', () => {
-  const config = oz.observedConfig({});
-  assert.equal(config.ccCrawls, 3);
-  assert.equal(config.ccPaceMs, 1000);
-  const c = oz.capacityEstimate(150000, config);
+test('observation rate: the zone default is unchanged; .ai runs per authoritative server and finishes a million names inside the run budget', () => {
+  const config = oz.observedConfig({ DOMAINSCOUT_OBSERVED_ZONES: 'si,ai' });
+  const si = oz.zoneObservationConfig(config, 'si', 5);
+  assert.equal(si.qps, 40);
+  assert.equal(si.concurrency, 16);
+  const c = oz.capacityEstimate(150000, si);
   assert.equal(c.observeMinutes, 62.5);
   assert.equal(c.fitsBudget, true);
-  assert.ok(c.worstCaseMinutes < c.budgetMinutes / 2, JSON.stringify(c));
-  assert.equal(oz.capacityEstimate(150000, { ...config, qps: 5 }).fitsBudget, false, 'a too-slow qps is flagged');
+  assert.equal(oz.capacityEstimate(150000, { ...si, qps: 5 }).fitsBudget, false, 'a too-slow qps is flagged');
+
+  const ai = oz.zoneObservationConfig(config, 'ai', 6);
+  assert.equal(ai.perServerQps, 30);
+  assert.equal(ai.qps, 180);
+  assert.equal(ai.concurrency, 90, 'workers scale with the rate so the limiter stays the bound');
+  const million = oz.capacityEstimate(1000000, ai);
+  assert.equal(million.servers, 6);
+  assert.ok(million.worstCaseMinutes < 120 && million.fitsBudget, JSON.stringify(million));
+  assert.equal(oz.capacityEstimate(1000000, si).fitsBudget, false, 'the old zone-wide 40 qps could not');
+  assert.equal(oz.zoneObservationConfig(config, 'ai', 0).qps, 40, 'no discovered servers: the zone default');
+  assert.equal(oz.zoneObservationConfig(oz.observedConfig({ DOMAINSCOUT_OBSERVED_ZONES: 'ai', DOMAINSCOUT_OBSERVED_PER_SERVER_QPS_AI: '10' }), 'ai', 6).qps, 60);
+});
+
+test('a per-server zone is paced evenly on every server (burst 1) at the per-server rate times the servers', async t => {
+  const fx = observedFixture(t);
+  const names = Array.from({ length: 40 }, (_, i) => `n${i}.ai`);
+  const seen = {};
+  const rates = [];
+  const runner = oz.createObservedZoneRunner({
+    dataDir: fx.dataDir, universeDir: fx.work, env: { ...fx.env, DOMAINSCOUT_OBSERVED_ZONES: 'ai' }, objectStore: fx.store,
+    now: () => new Date('2026-12-01T12:00:00Z'), log: { log() {}, error() {} }, sleep: async () => {},
+    limiter: async () => { rates.push(1); },
+    feeders: [{ name: 'fixture', collect: async () => ({ names }) }],
+    config: { retryPass: false },
+    probeFactory: (config, tld) => {
+      seen.factory = { tld, perServer: config.perServerQpsByZone[tld] };
+      return { probe: async name => { seen.probed = (seen.probed || 0) + 1; return { status: 'taken', nameservers: ['ns1.host.test'] }; }, servers: async () => 6, close() {} };
+    },
+  });
+  const result = await runner.runZone({ tld: 'ai', day: '2026-12-01' });
+  assert.equal(result.complete, true, JSON.stringify(result));
+  const health = JSON.parse(fs.readFileSync(oz.healthFile(fx.dataDir, 'ai'), 'utf8'));
+  assert.deepEqual(seen.factory, { tld: 'ai', perServer: 30 });
+  assert.equal(health.config.qps, 180);
+  assert.equal(health.config.servers, 6);
+  assert.equal(health.capacity.qps, 180);
+  assert.equal(seen.probed, 40);
+  assert.equal(rates.length, 40);
 });
 
 test('gates stay meaningful at size: new-name batches cannot dilute established unknowns; mass delegated loss fails', () => {

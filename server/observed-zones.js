@@ -19,6 +19,7 @@ const os = require('node:os');
 const path = require('node:path');
 const zlib = require('node:zlib');
 const crypto = require('node:crypto');
+const readline = require('node:readline');
 const { Readable } = require('node:stream');
 const { spawn } = require('node:child_process');
 const { PREFIX, getJson, putJson, restoreFile, captureZone } = require('./universe-snapshots');
@@ -54,10 +55,39 @@ function observedZones(env = process.env) {
   return [...new Set(String(raw).split(',').map(normalizeTld).filter(Boolean))];
 }
 
+// Zones whose roster is too large for the zone-wide default rate get a rate
+// per authoritative server instead; the zone-wide rate is then that rate times
+// the number of servers discovered at run time. Measured from production on
+// 2026-12-01 against the six .ai servers with smooth (burst 1) pacing: 28
+// queries/s per server lost 0.27% of answers to response rate limiting, 40
+// lost 1.8%, 90 lost 2.5%. Override or add a zone with
+// DOMAINSCOUT_OBSERVED_PER_SERVER_QPS_<TLD>.
+const PER_SERVER_QPS = Object.freeze({ ai: 30 });
+
+function perServerQpsByZone(env = process.env) {
+  const out = { ...PER_SERVER_QPS };
+  for (const tld of observedZones(env)) {
+    const value = num(env, `DOMAINSCOUT_OBSERVED_PER_SERVER_QPS_${tld.toUpperCase().replace(/-/g, '_')}`, null, 0.1);
+    if (value !== null) out[tld] = value;
+  }
+  return out;
+}
+
+// The rate and worker count one zone's observation runs at. Workers are sized
+// so the rate limiter, not the worker pool, is the bound even while lost
+// answers wait out their timeout.
+function zoneObservationConfig(config, tld, servers) {
+  const perServer = config.perServerQpsByZone?.[tld];
+  if (!perServer || !(servers > 0)) return { ...config, perServerQps: null, servers: servers || null };
+  const qps = perServer * servers;
+  return { ...config, qps, perServerQps: perServer, servers, concurrency: Math.max(config.concurrency, Math.ceil(qps / 2)) };
+}
+
 function observedConfig(env = process.env) {
   return {
     zones: observedZones(env),
     qps: num(env, 'DOMAINSCOUT_OBSERVED_QPS', 40, 0.1),
+    perServerQpsByZone: perServerQpsByZone(env),
     concurrency: Math.floor(num(env, 'DOMAINSCOUT_OBSERVED_CONCURRENCY', 16, 1)),
     retries: Math.floor(num(env, 'DOMAINSCOUT_OBSERVED_RETRIES', 2, 0)),
     backoffMs: num(env, 'DOMAINSCOUT_OBSERVED_BACKOFF_MS', 500, 0),
@@ -65,24 +95,14 @@ function observedConfig(env = process.env) {
     maxUnknownRatio: num(env, 'DOMAINSCOUT_OBSERVED_MAX_UNKNOWN_RATIO', 0.05, 0),
     retireAfterDays: Math.floor(num(env, 'DOMAINSCOUT_OBSERVED_RETIRE_NXDOMAIN_DAYS', 30, 1)),
     maxRoster: Math.floor(num(env, 'DOMAINSCOUT_OBSERVED_MAX_ROSTER', 2000000, 1)),
-    ctWindowDays: Math.floor(num(env, 'DOMAINSCOUT_OBSERVED_CT_WINDOW_DAYS', 7, 1)),
-    ctMaxWindows: Math.floor(num(env, 'DOMAINSCOUT_OBSERVED_CT_MAX_WINDOWS', 8, 0)),
-    ctBackfillDays: Math.floor(num(env, 'DOMAINSCOUT_OBSERVED_CT_BACKFILL_DAYS', 400, 0)),
-    ctPaceMs: num(env, 'DOMAINSCOUT_OBSERVED_CT_PACE_MS', 5000, 0),
-    ctRetryDelayMs: num(env, 'DOMAINSCOUT_OBSERVED_CT_RETRY_DELAY_MS', 30000, 0),
-    ctMinWindowDays: Math.floor(num(env, 'DOMAINSCOUT_OBSERVED_CT_MIN_WINDOW_DAYS', 1, 1)),
     ccEnabled: String(env.DOMAINSCOUT_OBSERVED_CC_ENABLED === undefined ? '1' : env.DOMAINSCOUT_OBSERVED_CC_ENABLED).trim() !== '0',
-    ccIndexBase: String(env.DOMAINSCOUT_OBSERVED_CC_INDEX_URL || 'https://index.commoncrawl.org').replace(/\/+$/, ''),
-    ccCrawls: Math.floor(num(env, 'DOMAINSCOUT_OBSERVED_CC_CRAWLS', 3, 1)),
-    ccPaceMs: num(env, 'DOMAINSCOUT_OBSERVED_CC_PACE_MS', 1000, 0),
-    ccRetries: Math.floor(num(env, 'DOMAINSCOUT_OBSERVED_CC_RETRIES', 5, 0)),
+    ccDataBase: String(env.DOMAINSCOUT_OBSERVED_CC_DATA_URL || 'https://data.commoncrawl.org').replace(/\/+$/, ''),
+    ccGraphs: Math.floor(num(env, 'DOMAINSCOUT_OBSERVED_CC_GRAPHS', 3, 1)),
+    ccLookbackMonths: Math.floor(num(env, 'DOMAINSCOUT_OBSERVED_CC_LOOKBACK_MONTHS', 12, 1)),
+    ccRetries: Math.floor(num(env, 'DOMAINSCOUT_OBSERVED_CC_RETRIES', 8, 0)),
     ccBackoffMs: num(env, 'DOMAINSCOUT_OBSERVED_CC_BACKOFF_MS', 5000, 0),
-    ccGatewayBackoffMs: num(env, 'DOMAINSCOUT_OBSERVED_CC_GATEWAY_BACKOFF_MS', 10000, 0),
     ccBackoffMaxMs: num(env, 'DOMAINSCOUT_OBSERVED_CC_BACKOFF_MAX_MS', 120000, 0),
-    ccPageSize: Math.floor(num(env, 'DOMAINSCOUT_OBSERVED_CC_PAGE_SIZE', 1, 1)),
-    ccTimeoutMs: Math.floor(num(env, 'DOMAINSCOUT_OBSERVED_CC_TIMEOUT_MS', 120000, 1000)),
-    ccBudgetMs: num(env, 'DOMAINSCOUT_OBSERVED_CC_BUDGET_MS', 5400000, 0),
-    ccCheckpointPages: Math.floor(num(env, 'DOMAINSCOUT_OBSERVED_CC_CHECKPOINT_PAGES', 20, 1)),
+    ccTimeoutMs: Math.floor(num(env, 'DOMAINSCOUT_OBSERVED_CC_TIMEOUT_MS', 300000, 1000)),
     retryPass: String(env.DOMAINSCOUT_OBSERVED_RETRY_PASS === undefined ? '1' : env.DOMAINSCOUT_OBSERVED_RETRY_PASS).trim() !== '0',
     retryPassDelayMs: num(env, 'DOMAINSCOUT_OBSERVED_RETRY_PASS_DELAY_MS', 30000, 0),
     maxDelegatedLossRatio: num(env, 'DOMAINSCOUT_OBSERVED_MAX_DELEGATED_LOSS_RATIO', 0.2, 0),
@@ -156,8 +176,10 @@ async function saveRoster(store, prefix, roster, now = () => new Date()) {
 }
 
 // Merges one feeder's names. Names already present only gain the source tag;
-// retired names come back only from feeders that report fresh evidence.
-function mergeIntoRoster(roster, values, { source, day, maxRoster = Infinity, fresh = false } = {}) {
+// retired names come back only on fresh evidence: a feeder that is fresh as a
+// whole, or a per-name evidence time (freshAt: name -> epoch ms) later than
+// the day the name retired.
+function mergeIntoRoster(roster, values, { source, day, maxRoster = Infinity, fresh = false, freshAt = null } = {}) {
   let offered = 0, valid = 0, added = 0, skippedRetired = 0, capped = 0;
   for (const value of values || []) {
     offered += 1;
@@ -169,7 +191,10 @@ function mergeIntoRoster(roster, values, { source, day, maxRoster = Infinity, fr
       if (source && !existing.sources.includes(source) && existing.sources.length < 8) existing.sources.push(source);
       continue;
     }
-    if (roster.retired.has(name) && !fresh) { skippedRetired += 1; continue; }
+    if (roster.retired.has(name) && !fresh) {
+      const seenAt = freshAt ? Number(freshAt.get(name)) : NaN;
+      if (!(seenAt > Date.parse(`${roster.retired.get(name)}T23:59:59.999Z`))) { skippedRetired += 1; continue; }
+    }
     if (roster.names.size >= maxRoster) { capped += 1; continue; }
     roster.retired.delete(name);
     roster.names.set(name, { firstSeen: day, lastDelegated: null, nxStreak: 0, sources: source ? [source] : [], firstObserved: null });
@@ -178,7 +203,7 @@ function mergeIntoRoster(roster, values, { source, day, maxRoster = Infinity, fr
   return { offered, valid, added, skippedRetired, capped };
 }
 
-// Feeders are { name, fresh?, collect(ctx) -> { names, cursor?, error?, detail?, status?, absent? } }.
+// Feeders are { name, fresh?, collect(ctx) -> { names, freshAt?, cursor?, error?, detail?, status?, absent? } }.
 // A long-running feeder may call ctx.checkpoint({ names, cursor }) to merge
 // what it has so far and persist the roster, so a restart resumes from the
 // stored cursor. A feeder failure is recorded on the roster and never blocks
@@ -188,8 +213,8 @@ async function runFeeders(roster, feeders, ctx) {
   for (const feeder of feeders) {
     const startedAt = Date.now();
     const totals = { offered: 0, valid: 0, added: 0, skippedRetired: 0, capped: 0 };
-    const merge = values => {
-      const merged = mergeIntoRoster(roster, values || [], { source: feeder.name, day: ctx.day, maxRoster: ctx.maxRoster, fresh: !!feeder.fresh });
+    const merge = (values, freshAt = null) => {
+      const merged = mergeIntoRoster(roster, values || [], { source: feeder.name, day: ctx.day, maxRoster: ctx.maxRoster, fresh: !!feeder.fresh, freshAt });
       for (const key of Object.keys(totals)) totals[key] += merged[key];
     };
     const checkpoint = async ({ names, cursor } = {}) => {
@@ -199,7 +224,7 @@ async function runFeeders(roster, feeders, ctx) {
     };
     try {
       const result = await feeder.collect({ ...ctx, tld: roster.tld, cursor: roster.cursors[feeder.name] || null, roster, checkpoint });
-      merge(result?.names);
+      merge(result?.names, result?.freshAt || null);
       if (result && result.cursor !== undefined) roster.cursors[feeder.name] = result.cursor;
       const error = result?.error || null;
       report[feeder.name] = {
@@ -228,6 +253,11 @@ const STORE_QUERIES = [
   ['sale_watch.db', 'sale_watch_candidates', "SELECT domain AS name FROM sale_watch_candidates WHERE domain LIKE @like"],
   ['sale_watch.db', 'sale_watch_observations', "SELECT DISTINCT domain AS name FROM sale_watch_observations WHERE domain LIKE @like"],
   ['sale_watch.db', 'site_evidence', "SELECT domain AS name FROM site_evidence WHERE domain LIKE @like"],
+  // DomainScout's own certificate-transparency tail (server/ct-launches.js):
+  // every registrable name of a zone-less zone it has seen a certificate for.
+  // `at` (first sighting, epoch ms) is fresh evidence for a name that retired
+  // before it: a certificate for a name that had left the zone.
+  [path.join('universe', 'ct', 'launches.db'), 'ct_first_seen', "SELECT domain AS name, at FROM first_seen WHERE domain LIKE @like"],
   ['zone_index.db', 'research_prefix_hits', "SELECT DISTINCT base_name || '.' || @tld AS name FROM research_prefix_hits WHERE tld IN (@tld, @dotTld)"],
 ];
 
@@ -245,6 +275,7 @@ function createStoreFeeder({ dataDir, queries = STORE_QUERIES, openDatabase = op
     name: 'stores',
     async collect({ tld }) {
       const names = new Set();
+      const freshAt = new Map();
       const detail = {};
       const absent = [];
       const errors = [];
@@ -262,7 +293,11 @@ function createStoreFeeder({ dataDir, queries = STORE_QUERIES, openDatabase = op
           for (const [label, sql] of list) {
             try {
               let count = 0;
-              for (const row of db.prepare(sql).iterate({ like: `%.${tld}`, tld, dotTld: '.' + tld })) { names.add(row.name); count += 1; }
+              for (const row of db.prepare(sql).iterate({ like: `%.${tld}`, tld, dotTld: '.' + tld })) {
+                names.add(row.name);
+                if (row.at !== undefined && row.at !== null) freshAt.set(row.name, Number(row.at));
+                count += 1;
+              }
               detail[label] = count;
             } catch (error) {
               if (isAbsentTable(error)) { detail[label] = 'absent'; absent.push(label); }
@@ -274,124 +309,41 @@ function createStoreFeeder({ dataDir, queries = STORE_QUERIES, openDatabase = op
           errors.push(`${file}: ${error.message}`);
         } finally { try { db?.close(); } catch (_) {} }
       }
-      return { names, detail, absent, status: errors.length ? 'error' : 'ok', error: errors.length ? errors.join('; ') : null };
+      return { names, freshAt, detail, absent, status: errors.length ? 'error' : 'ok', error: errors.length ? errors.join('; ') : null };
     },
   };
 }
 
-function errorText(error) {
-  const message = String(error?.message || error || 'unknown error');
-  return error?.status && !/^HTTP \d/.test(message) ? `HTTP ${error.status}: ${message}` : message;
-}
+// Feeder (b): Common Crawl's web graph. Each monthly graph release publishes
+// one domain-level vertex list (`id \t reversed.domain \t hosts`, sorted by
+// the reversed name) covering every registrable domain seen in three crawls,
+// crawled or only linked to. A zone's rows are one contiguous run near
+// `<tld>.`, so the reader streams the gzip from the public data host and stops
+// at the first row past the zone: a few megabytes per graph.
+//
+// The CDX index host (index.commoncrawl.org) is not used: it drops connections
+// from cloud address ranges, production's included, and paging it yields only
+// crawled URLs. Releases are named after their three months, so candidates are
+// derived from the calendar (newest first) and an unpublished one answers 404.
+// Finished graphs are remembered in the cursor and never read again; a graph
+// that fails is retried on the next run. Graphs three months apart share no
+// crawl, so after a graph is taken the next two months are skipped.
+const CC_MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
 
-// Feeder (b): certificate transparency through the existing crt.sh discovery
-// code, walked in dated windows. Each window is retried once after
-// ctRetryDelayMs; a window that still fails is split into smaller windows
-// (down to ctMinWindowDays). The cursor only advances past a window that
-// crt.sh actually answered, so a failed window is retried on later days and
-// never skipped. Failures are logged with HTTP status and a body snippet.
-function createCtFeeder({ config, fetchWindow, sleep = defaultSleep, log } = {}) {
-  const fetcher = fetchWindow || (async (tld, from, to) => {
-    const { fetchDiscoveryForTLD } = require('../scrapers/crtsh');
-    const rows = await fetchDiscoveryForTLD('.' + tld, { notBefore: from, notAfter: to, tlds: ['.' + tld], throwOnError: true });
-    return rows.map(row => row.domain);
-  });
-  return {
-    name: 'crt.sh',
-    fresh: true,
-    async collect({ tld, cursor, now, log: ctxLog }) {
-      const logger = log || ctxLog || console;
-      const today = new Date(now()).toISOString().slice(0, 10);
-      const floor = dayShift(today, -config.ctBackfillDays);
-      const next = { ...(cursor || {}) };
-      const names = [];
-      const windows = [];
-      const minSpan = Math.max(1, Math.floor(config.ctMinWindowDays || 1));
-      const retryDelayMs = config.ctRetryDelayMs === undefined ? 30000 : config.ctRetryDelayMs;
-      const maxAttempts = Math.max(1, config.ctMaxWindows) * 3;
-      let span = Math.max(minSpan, config.ctWindowDays);
-      let answered = 0, attempts = 0;
-      let error = null;
-      while (answered < config.ctMaxWindows && attempts < maxAttempts) {
-        let from, to, direction;
-        if (!next.newest || next.newest < today) {
-          from = next.newest || dayShift(today, -span);
-          to = dayShift(from, span) < today ? dayShift(from, span) : today;
-          direction = 'forward';
-        } else if ((next.oldest || today) > floor) {
-          to = next.oldest || today;
-          from = dayShift(to, -span) > floor ? dayShift(to, -span) : floor;
-          direction = 'backfill';
-        } else break;
-        if (attempts) await sleep(config.ctPaceMs);
-        attempts += 1;
-        let found = null, failure = null;
-        for (let attempt = 0; attempt < 2 && !found; attempt += 1) {
-          if (attempt) await sleep(retryDelayMs);
-          try { found = (await fetcher(tld, from, to)) || []; }
-          catch (e) {
-            failure = e;
-            logger.error?.(`[ObservedZones] crt.sh .${tld} ${from}..${to} attempt ${attempt + 1}/2 failed: ${errorText(e)}`);
-          }
-        }
-        if (!found) {
-          windows.push({ from, to, direction, failed: errorText(failure), status: failure?.status || null });
-          if (span > minSpan) { span = Math.max(minSpan, Math.ceil(span / 2)); continue; }
-          error = `crt.sh ${from}..${to}: ${errorText(failure)}`;
-          break;
-        }
-        answered += 1;
-        // Append without spreading: a crt.sh window can return more names
-        // than the engine's call-argument limit.
-        for (const name of found) names.push(name);
-        windows.push({ from, to, direction, names: found.length });
-        if (direction === 'forward') { next.newest = to; if (!next.oldest || next.oldest > from) next.oldest = from; }
-        else next.oldest = from;
-      }
-      if (error) next.lastError = { day: today, message: error };
-      else delete next.lastError;
-      return { names, cursor: next, error, detail: { windows, windowDays: span } };
-    },
-  };
-}
-
-// URL (or bare host) -> the registrable name directly under `tld`, or null.
-// Lowercases, strips scheme, userinfo, port, path and trailing dots, keeps
-// only the label directly under the TLD (www. and deeper subdomains go), and
-// passes IDN punycode (xn--) through; Unicode hosts are converted to punycode.
-function registrableName(value, tld) {
-  let host = String(value || '').trim();
-  if (!host) return null;
-  host = host.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[/?#\\]/, 1)[0];
-  const at = host.lastIndexOf('@');
-  if (at >= 0) host = host.slice(at + 1);
-  if (host.startsWith('[')) return null;
-  host = host.replace(/:\d*$/, '').toLowerCase().replace(/\.+$/, '');
-  if (/[^\x00-\x7f]/.test(host)) {
-    host = require('node:url').domainToASCII(host);
-    if (!host) return null;
+function commonCrawlGraphCandidates(now, lookbackMonths) {
+  const date = new Date(now);
+  const newest = date.getUTCFullYear() * 12 + date.getUTCMonth();
+  const out = [];
+  for (let back = 0; back < lookbackMonths; back += 1) {
+    const month = newest - back;
+    const months = [month - 2, month - 1, month];
+    const firstYear = Math.floor(months[0] / 12), lastYear = Math.floor(month / 12);
+    const year = firstYear === lastYear ? String(firstYear) : `${firstYear}-${String(lastYear).slice(-2)}`;
+    out.push({ id: `cc-main-${year}-${months.map(m => CC_MONTHS[m % 12]).join('-')}`, month });
   }
-  if (!host.endsWith('.' + tld)) return null;
-  const labels = host.slice(0, -tld.length - 1).split('.');
-  const label = labels[labels.length - 1];
-  return LABEL.test(label) ? `${label}.${tld}` : null;
+  return out;
 }
 
-// Feeder (c): Common Crawl's public CDX index. For the newest `ccCrawls`
-// collections in collinfo.json, every page of `url=*.<tld>` is read (page
-// count from showNumPages) and each captured URL is reduced to its registrable
-// name. Pages are small (`pageSize` blocks, default 1) because the CDX gateway
-// times out on big ones. Polite and resumable: one request per ccPaceMs,
-// backoff on 429/5xx (longer for gateway errors 429/502/503/504, honouring
-// Retry-After), a per-crawl cursor (pageSize, next page, failedPages)
-// checkpointed onto the roster every ccCheckpointPages pages, and a per-run
-// time budget (the rest is read on later days).
-// A page that exhausts its retries is recorded in the cursor's failedPages and
-// paging continues; later runs retry failedPages first. A crawl is `done` only
-// when every page has been read. A stored pageSize that differs from the
-// configured one restarts that crawl's paging (page numbers never mix across
-// page sizes). A failed page-count query leaves the crawl for the next run and
-// never ends the other crawls. Finished crawls are never read again.
 function retryAfterMs(value) {
   if (value === undefined || value === null || String(value).trim() === '') return null;
   const seconds = Number(value);
@@ -401,165 +353,120 @@ function retryAfterMs(value) {
   return wait > 0 ? wait : null;
 }
 
-function createCommonCrawlFeeder({ config, fetchImpl = globalThis.fetch, sleep = defaultSleep, clock = Date.now } = {}) {
-  const base = String(config.ccIndexBase || 'https://index.commoncrawl.org').replace(/\/+$/, '');
+function createCommonCrawlFeeder({ config, fetchImpl = globalThis.fetch, sleep = defaultSleep } = {}) {
+  const base = String(config.ccDataBase || 'https://data.commoncrawl.org').replace(/\/+$/, '');
   const RETRYABLE = new Set([429, 500, 502, 503, 504]);
-  const GATEWAY = new Set([429, 502, 503, 504]);
-  const pageSize = Math.max(1, Math.floor(Number(config.ccPageSize) || 1));
-  const gatewayBackoffMs = config.ccGatewayBackoffMs ?? 10000;
   const backoffCapMs = config.ccBackoffMaxMs ?? 120000;
+  const graphUrl = id => `${base}/projects/hyperlinkgraph/${id}/domain/${id}-domain-vertices.txt.gz`;
+
+  // Streams one vertex list and returns the zone's names; null = not published.
+  async function readOnce(url, tld) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error(`timed out after ${config.ccTimeoutMs || 300000} ms`)), config.ccTimeoutMs || 300000);
+    timer.unref?.();
+    let body = null, gunzip = null, lines = null;
+    try {
+      let res;
+      try { res = await fetchImpl(url, { headers: { 'User-Agent': 'DomainScout/1.0 (observed-zone roster; web graph reader)' }, signal: controller.signal }); }
+      catch (error) { throw Object.assign(new Error(`network: ${error.cause?.code || error.cause?.message || error.message}`), { retryable: true }); }
+      if (res.status === 404) { await res.text().catch(() => {}); return null; }
+      if (!res.ok || !res.body) {
+        const text = await res.text().catch(() => '');
+        const snippet = text.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200);
+        throw Object.assign(new Error(`HTTP ${res.status}${snippet ? ` "${snippet}"` : ''}`), { status: res.status, retryAfter: res.headers?.get?.('retry-after'), retryable: RETRYABLE.has(res.status) });
+      }
+      const prefix = `${tld}.`;
+      const names = [];
+      let rows = 0, complete = false, failure = null;
+      body = Readable.fromWeb(res.body);
+      gunzip = zlib.createGunzip();
+      lines = readline.createInterface({ input: gunzip, crlfDelay: Infinity });
+      const fail = error => { failure = failure || error; lines.close(); };
+      body.on('error', fail);
+      gunzip.on('error', fail);
+      body.pipe(gunzip);
+      try {
+        for await (const line of lines) {
+          const tab = line.indexOf('\t');
+          if (tab < 0) continue;
+          const end = line.indexOf('\t', tab + 1);
+          const key = end < 0 ? line.slice(tab + 1) : line.slice(tab + 1, end);
+          if (key.startsWith(prefix)) {
+            rows += 1;
+            const label = key.slice(prefix.length);
+            if (LABEL.test(label)) names.push(`${label}.${tld}`);
+          } else if (key > prefix) { complete = true; break; }
+        }
+      } catch (error) { failure = failure || error; }
+      // End of file without a later row is complete too (a zone sorting last).
+      if (failure && !complete) throw Object.assign(new Error(`stream: ${failure.message}`), { retryable: true });
+      return { names, rows };
+    } finally {
+      clearTimeout(timer);
+      try { lines?.close(); } catch (_) {}
+      body?.destroy();
+      gunzip?.destroy();
+      controller.abort();
+    }
+  }
+
   return {
     name: 'commoncrawl',
-    async collect({ tld, cursor, checkpoint, now = () => new Date(), log = console }) {
-      const started = clock();
-      const state = { crawls: {} };
-      for (const [id, entry] of Object.entries(cursor?.crawls || {})) {
-        state.crawls[id] = { ...entry, failedPages: Array.isArray(entry.failedPages) ? [...entry.failedPages] : [] };
-      }
-      const detail = { crawls: [], pageSize, pagesRead: 0, pagesFailed: 0, pagesPending: 0, requests: 0, retries: 0, budgetExhausted: false };
-      let firstRequest = true;
-      const pace = async () => { if (!firstRequest) await sleep(config.ccPaceMs); firstRequest = false; };
-      async function request(url) {
+    async collect({ tld, cursor, now = () => new Date(), log = console }) {
+      const state = { graphs: { ...(cursor?.graphs || {}) } };
+      const detail = { graphs: [], requests: 0, retries: 0 };
+      const names = new Set();
+      const failures = [];
+      async function readGraph(id) {
         let lastError = null;
         for (let attempt = 0; attempt <= config.ccRetries; attempt += 1) {
           if (attempt) {
             detail.retries += 1;
             const hinted = retryAfterMs(lastError?.retryAfter);
-            const step = (lastError?.gateway ? gatewayBackoffMs : config.ccBackoffMs) * 2 ** (attempt - 1);
-            await sleep(Math.min(hinted !== null ? hinted : Math.min(step, backoffCapMs), 300000));
-          } else await pace();
-          detail.requests += 1;
-          let res, text;
-          try {
-            res = await fetchImpl(url, { headers: { 'User-Agent': 'DomainScout/1.0 (observed-zone roster; polite CDX reader)' }, signal: AbortSignal.timeout(config.ccTimeoutMs || 120000) });
-            text = await res.text();
-          } catch (error) {
-            lastError = Object.assign(new Error(`network: ${error.message}`), { gateway: true });
-            log.error?.(`[ObservedZones] commoncrawl ${url} attempt ${attempt + 1}: ${lastError.message}`);
-            continue;
+            await sleep(Math.min(hinted !== null ? hinted : Math.min(config.ccBackoffMs * 2 ** (attempt - 1), backoffCapMs), 300000));
           }
-          if (res.ok) return text;
-          if (res.status === 404 && /no captures found/i.test(text)) return '';
-          const snippet = text.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200);
-          lastError = Object.assign(new Error(`HTTP ${res.status}${snippet ? ` "${snippet}"` : ''}`), { status: res.status, retryAfter: res.headers?.get?.('retry-after'), gateway: GATEWAY.has(res.status) });
-          log.error?.(`[ObservedZones] commoncrawl ${url} attempt ${attempt + 1}: ${lastError.message}`);
-          if (!RETRYABLE.has(res.status)) break;
+          detail.requests += 1;
+          try { return await readOnce(graphUrl(id), tld); }
+          catch (error) {
+            lastError = error;
+            log.error?.(`[ObservedZones] commoncrawl ${id} attempt ${attempt + 1}: ${error.message}`);
+            if (!error.retryable) break;
+          }
         }
         throw lastError;
       }
-      const snapshot = () => JSON.parse(JSON.stringify(state));
-      const seen = new Set();
-      let pending = [];
-      let sinceCheckpoint = 0;
-      const flush = async () => {
-        if (!checkpoint) return;
-        const batch = pending;
-        pending = [];
-        sinceCheckpoint = 0;
-        await checkpoint({ names: batch, cursor: snapshot() });
-      };
-      const overBudget = () => {
-        // Never start a paced request that would end past the run budget.
-        if (clock() - started + (config.ccPaceMs || 0) > config.ccBudgetMs) { detail.budgetExhausted = true; return true; }
-        return false;
-      };
-      let crawlIds;
-      try {
-        const list = JSON.parse(await request(`${base}/collinfo.json`));
-        if (!Array.isArray(list)) throw new Error('collinfo.json is not an array');
-        crawlIds = [...new Set(list.map(c => String(c?.id || '')).filter(id => /^[A-Za-z0-9._-]+$/.test(id)))].sort().reverse().slice(0, config.ccCrawls);
-      } catch (error) {
-        return { names: [], cursor: snapshot(), error: `commoncrawl collinfo: ${error.message}`, detail };
+      let taken = 0, skipAbove = Infinity;
+      for (const candidate of commonCrawlGraphCandidates(now(), config.ccLookbackMonths)) {
+        if (taken >= config.ccGraphs) break;
+        if (candidate.month > skipAbove) continue;
+        const { id } = candidate;
+        const known = state.graphs[id];
+        if (known?.done) {
+          taken += 1; skipAbove = candidate.month - 3;
+          detail.graphs.push({ id, done: true, names: known.names, readThisRun: false });
+          continue;
+        }
+        let result;
+        try { result = await readGraph(id); }
+        catch (error) {
+          // Its slot stays taken, so an older overlapping graph is not read in its place.
+          taken += 1; skipAbove = candidate.month - 3;
+          failures.push(`commoncrawl ${id}: ${error.message}`);
+          detail.graphs.push({ id, done: false, error: error.message });
+          continue;
+        }
+        if (result === null) { detail.graphs.push({ id, published: false }); continue; }
+        for (const name of result.names) names.add(name);
+        state.graphs[id] = { done: true, names: result.names.length, rows: result.rows, finishedAt: new Date(now()).toISOString() };
+        taken += 1; skipAbove = candidate.month - 3;
+        detail.graphs.push({ id, done: true, names: result.names.length, rows: result.rows, readThisRun: true });
       }
-      const failures = [];
-      const freshCrawl = () => ({ pages: null, pageSize, next: 0, done: false, urls: 0, failedPages: [] });
-      const pendingOf = crawl => (Number.isInteger(crawl.pages) ? Math.max(0, crawl.pages - crawl.next) : null);
-      for (const id of crawlIds) {
-        let crawl = state.crawls[id];
-        let restarted = false;
-        if (!crawl) crawl = state.crawls[id] = freshCrawl();
-        else if (!crawl.done && crawl.pageSize !== pageSize) {
-          // Page numbers only mean something for the page size they were counted with.
-          log.error?.(`[ObservedZones] commoncrawl ${id}: stored pageSize ${crawl.pageSize ?? 'unset'} != ${pageSize}; restarting its paging`);
-          crawl = state.crawls[id] = { ...freshCrawl(), urls: crawl.urls || 0, restartedFromPageSize: crawl.pageSize ?? null };
-          restarted = true;
-        }
-        if (crawl.done) { detail.crawls.push({ id, done: true, pages: crawl.pages, readThisRun: 0, pagesFailed: 0, pagesPending: 0 }); continue; }
-        const query = `${base}/${id}-index?url=*.${tld}&output=json&fl=url&pageSize=${pageSize}`;
-        let readThisRun = 0, failedThisRun = 0;
-        async function readPage(page) {
-          try {
-            const body = await request(`${query}&page=${page}`);
-            for (const line of body.split('\n')) {
-              if (!line.trim()) continue;
-              let url = null;
-              try { url = JSON.parse(line).url; } catch (_) { url = null; }
-              crawl.urls = (crawl.urls || 0) + 1;
-              const name = registrableName(url, tld);
-              if (name && !seen.has(name)) { seen.add(name); pending.push(name); }
-            }
-            readThisRun += 1;
-            detail.pagesRead += 1;
-            return true;
-          } catch (e) {
-            failedThisRun += 1;
-            failures.push(`commoncrawl ${id} page ${page}/${crawl.pages ?? '?'}: ${e.message}`);
-            return false;
-          }
-        }
-        if (crawl.pages === null || crawl.pages === undefined) {
-          try {
-            const body = (await request(`${query}&showNumPages=true`)).trim();
-            const parsed = body ? JSON.parse(body) : 0;
-            const pages = typeof parsed === 'number' ? parsed : parsed?.pages;
-            if (!Number.isInteger(pages) || pages < 0) throw new Error(`invalid page count: ${body.slice(0, 80)}`);
-            crawl.pages = pages;
-          } catch (e) {
-            // Retried from scratch on the next run; the other crawls carry on.
-            failures.push(`commoncrawl ${id} page count: ${e.message}`);
-            detail.crawls.push({ id, done: false, pages: null, next: crawl.next, readThisRun: 0, pagesFailed: 0, pagesPending: null, countError: e.message, ...(restarted ? { restarted } : {}) });
-            continue;
-          }
-        }
-        const before = crawl.next;
-        // Pages that failed on earlier runs come first.
-        for (const page of [...crawl.failedPages]) {
-          if (overBudget()) break;
-          if (await readPage(page)) crawl.failedPages = crawl.failedPages.filter(p => p !== page);
-          sinceCheckpoint += 1;
-          if (sinceCheckpoint >= config.ccCheckpointPages) await flush();
-        }
-        while (!detail.budgetExhausted && crawl.next < crawl.pages) {
-          if (overBudget()) break;
-          const page = crawl.next;
-          const ok = await readPage(page);
-          crawl.next = page + 1;
-          if (!ok && !crawl.failedPages.includes(page)) crawl.failedPages.push(page);
-          sinceCheckpoint += 1;
-          if (sinceCheckpoint >= config.ccCheckpointPages) await flush();
-        }
-        if (crawl.next >= crawl.pages && crawl.failedPages.length === 0) { crawl.done = true; crawl.finishedAt = new Date(now()).toISOString(); }
-        detail.crawls.push({
-          id, done: !!crawl.done, pages: crawl.pages, next: crawl.next, readThisRun, pagesAdvanced: crawl.next - before,
-          pagesFailed: crawl.failedPages.length, failedThisRun, pagesPending: pendingOf(crawl), ...(restarted ? { restarted } : {}),
-        });
-        if (detail.budgetExhausted) break;
-      }
-      // Keep cursors for the crawls in play plus a bounded history of finished ones.
-      const keep = new Set([...crawlIds, ...Object.keys(state.crawls).sort().reverse().slice(0, 24)]);
-      for (const id of Object.keys(state.crawls)) if (!keep.has(id)) delete state.crawls[id];
-      // pagesPending = pages not yet attempted; pagesFailed = awaiting a retry.
-      detail.crawlsAwaitingPageCount = 0;
-      for (const id of crawlIds) {
-        const crawl = state.crawls[id];
-        if (!crawl || crawl.done) continue;
-        detail.pagesFailed += crawl.failedPages.length;
-        const left = pendingOf(crawl);
-        if (left === null) detail.crawlsAwaitingPageCount += 1; else detail.pagesPending += left;
-      }
-      detail.distinctNames = seen.size;
+      const keep = new Set(Object.keys(state.graphs).sort((a, b) => String(state.graphs[b].finishedAt || '').localeCompare(String(state.graphs[a].finishedAt || ''))).slice(0, 24));
+      for (const id of Object.keys(state.graphs)) if (!keep.has(id)) delete state.graphs[id];
+      detail.distinctNames = names.size;
+      if (!taken && !failures.length) failures.push(`commoncrawl: no web graph published in the last ${config.ccLookbackMonths} months`);
       const error = failures.length ? `${failures[0]}${failures.length > 1 ? ` (+${failures.length - 1} more failures)` : ''}` : null;
-      return { names: pending, cursor: snapshot(), error, status: error ? 'error' : detail.budgetExhausted ? 'partial' : 'ok', detail };
+      return { names, cursor: state, error, detail };
     },
   };
 }
@@ -581,12 +488,15 @@ function createRateLimiter(qps, { now = Date.now, sleep = defaultSleep } = {}) {
 // run time and load is spread round-robin across them; the observed run adds
 // its own global rate limit and retries, so the resolver itself never retries
 // or degrades the TLD.
-function createAuthoritativeProbe(config) {
+function createAuthoritativeProbe(config, tld) {
+  const perServer = config.perServerQpsByZone?.[tld] || null;
   const { createAuthoritativeResolver } = require('./authoritative-dns');
   const resolver = createAuthoritativeResolver({
     enabled: true, retries: 0, timeoutMs: config.timeoutMs,
-    perServerQps: config.qps, perServerBurst: Math.max(1, Math.ceil(config.qps)),
-    healthMaxUnknownRatio: 1.01, maxInFlight: Math.max(64, config.concurrency * 4),
+    // Burst 1 paces each server evenly: a burst is what trips a registry's
+    // response rate limiting (dropped and truncated answers).
+    perServerQps: perServer || config.qps, perServerBurst: perServer ? 1 : Math.max(1, Math.ceil(config.qps)),
+    healthMaxUnknownRatio: 1.01, maxInFlight: Math.max(64, Math.ceil((perServer || config.qps) * 16) * 4, config.concurrency * 4),
   });
   return {
     probe: name => resolver.probe(name),
@@ -751,8 +661,8 @@ function capacityEstimate(rosterSize, config) {
   const observeMs = Math.ceil((rosterSize / Math.max(0.1, config.qps)) * 1000);
   const retryShare = config.maxUnknownRatio ?? 0.05;
   const worstMs = Math.ceil(observeMs * (1 + retryShare * (1 + (config.retries || 0)))) + (config.retryPass ? (config.retryPassDelayMs || 0) : 0);
-  const budgetMs = (config.runTimeoutMs || 4 * 3600000) - (config.ccEnabled ? (config.ccBudgetMs || 0) : 0);
-  return { rosterSize, qps: config.qps, concurrency: config.concurrency, observeMinutes: Math.round(observeMs / 600) / 100, worstCaseMinutes: Math.round(worstMs / 600) / 100, budgetMinutes: Math.round(budgetMs / 600) / 100, fitsBudget: worstMs < budgetMs };
+  const budgetMs = config.runTimeoutMs || 4 * 3600000;
+  return { rosterSize, qps: config.qps, perServerQps: config.perServerQps ?? null, servers: config.servers ?? null, concurrency: config.concurrency, observeMinutes: Math.round(observeMs / 600) / 100, worstCaseMinutes: Math.round(worstMs / 600) / 100, budgetMinutes: Math.round(budgetMs / 600) / 100, fitsBudget: worstMs < budgetMs };
 }
 
 // ── Health ──────────────────────────────────────────────────────────────────
@@ -839,7 +749,6 @@ function createObservedZoneRunner(options = {}) {
       const before = roster.names.size;
       const feeders = options.feeders || [
         createStoreFeeder({ dataDir }),
-        createCtFeeder({ config, sleep, log }),
         ...(config.ccEnabled ? [createCommonCrawlFeeder({ config, sleep })] : []),
       ];
       // Names a feeder adds today are in `names` below, so they are queried today.
@@ -849,9 +758,15 @@ function createObservedZoneRunner(options = {}) {
       });
       await saveRoster(store, prefix, roster, now);
       const names = [...roster.names.keys()].sort();
-      const capacity = capacityEstimate(names.length, config);
-      if (!capacity.fitsBudget) log.error?.(`[ObservedZones] .${tld} roster ${names.length} may not fit the run budget at ${config.qps} qps: ${JSON.stringify(capacity)}`);
-      await writeHealth({ rosterSize: names.length, rosterAdded: roster.names.size - before, feeders: feederReport, capacity });
+      prober = options.probe ? { probe: options.probe } : (options.probeFactory || createAuthoritativeProbe)(config, tld);
+      const servers = prober.servers ? await prober.servers(tld).catch(() => 0) : 0;
+      const zoneConfig = zoneObservationConfig(config, tld, servers);
+      const capacity = capacityEstimate(names.length, zoneConfig);
+      if (!capacity.fitsBudget) log.error?.(`[ObservedZones] .${tld} roster ${names.length} may not fit the run budget at ${zoneConfig.qps} qps: ${JSON.stringify(capacity)}`);
+      await writeHealth({
+        rosterSize: names.length, rosterAdded: roster.names.size - before, feeders: feederReport, capacity,
+        config: { ...health.config, qps: zoneConfig.qps, concurrency: zoneConfig.concurrency, perServerQps: zoneConfig.perServerQps, servers: zoneConfig.servers },
+      });
       if (!names.length) throw new Error(`Observed .${tld} roster is empty; no names to observe`);
 
       await fsp.rm(scratch, { recursive: true, force: true });
@@ -865,10 +780,9 @@ function createObservedZoneRunner(options = {}) {
       }
 
       await writeHealth({ phase: 'observing' });
-      prober = options.probe ? { probe: options.probe } : (options.probeFactory || createAuthoritativeProbe)(config);
-      const limiter = options.limiter || createRateLimiter(config.qps, { sleep });
+      const limiter = options.limiter || createRateLimiter(zoneConfig.qps, { sleep });
       const first = await observeNames({
-        names, probe: prober.probe, config, limiter, sleep,
+        names, probe: prober.probe, config: zoneConfig, limiter, sleep,
         onProgress: progress => { health.progress = progress; writeJsonFile(healthFile(dataDir, tld), health).catch(() => {}); },
       });
       const results = first.results;
@@ -881,7 +795,7 @@ function createObservedZoneRunner(options = {}) {
         results.forEach((result, index) => { if (result.status === 'unknown') indexes.push(index); });
         await writeHealth({ phase: 'retry-pass' });
         await sleep(config.retryPassDelayMs);
-        const again = await observeNames({ names: indexes.map(i => names[i]), probe: prober.probe, config, limiter, sleep });
+        const again = await observeNames({ names: indexes.map(i => names[i]), probe: prober.probe, config: zoneConfig, limiter, sleep });
         let recovered = 0;
         indexes.forEach((index, k) => { if (again.results[k].status !== 'unknown') { results[index] = again.results[k]; recovered += 1; } });
         retried += again.counts.queried + again.counts.retried;
@@ -1074,7 +988,7 @@ module.exports = {
   ROSTER_SCHEMA, RUN_SCHEMA, STORE_QUERIES,
   observedZones, observedConfig, normalizeRosterName,
   emptyRoster, loadRoster, saveRoster, mergeIntoRoster, runFeeders,
-  createStoreFeeder, createCtFeeder, createCommonCrawlFeeder, registrableName, createRateLimiter, createAuthoritativeProbe,
+  createStoreFeeder, createCommonCrawlFeeder, commonCrawlGraphCandidates, zoneObservationConfig, createRateLimiter, createAuthoritativeProbe,
   observeNames, synthesizeSnapshot, applyObservationToRoster, readPreviousDelegations,
   tallyResults, isNewName, baselinePrevious, gateObservation, capacityEstimate,
   observedHealth, healthFile, createObservedZoneRunner, createObservedZoneSupervisor, registerObservedZoneRoutes,
