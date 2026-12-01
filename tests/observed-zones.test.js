@@ -312,6 +312,22 @@ test('store feeder offers the zone names held by DomainScout\'s own certificate-
   assert.ok(fs.readFileSync(path.join(__dirname, '../server/ct-launches.js'), 'utf8').includes('CREATE TABLE IF NOT EXISTS first_seen (domain TEXT PRIMARY KEY'), 'the CT tail still stores first_seen(domain)');
 });
 
+test('store feeder hands the thread back during a long scan, so the worker lease heartbeat keeps beating', async () => {
+  let beats = 0;
+  const rows = Array.from({ length: 60 }, (_, i) => ({ name: `n${i}.ai` }));
+  const busy = ms => { const end = Date.now() + ms; while (Date.now() < end) { /* a table scan between matches */ } };
+  const feeder = oz.createStoreFeeder({
+    dataDir: '/data', yieldMs: 5, exists: file => file.endsWith('domains.db'),
+    queries: [['domains.db', 'domains', 'SELECT 1']],
+    openDatabase: () => ({ prepare: () => ({ iterate: function* () { for (const row of rows) { busy(3); yield row; } } }), close() {} }),
+  });
+  const heartbeat = setInterval(() => { beats += 1; }, 1);
+  const result = await feeder.collect({ tld: 'ai' });
+  clearInterval(heartbeat);
+  assert.equal(result.names.size, 60);
+  assert.ok(beats >= 10, `the heartbeat ran ${beats} times during a 180 ms scan`);
+});
+
 // ── Common Crawl web graph ──────────────────────────────────────────────────
 const ccConfig = extra => ({ ccDataBase: 'https://cc.test', ccGraphs: 2, ccLookbackMonths: 12, ccRetries: 2, ccBackoffMs: 10, ccBackoffMaxMs: 120000, ccTimeoutMs: 5000, ...extra });
 const ccQuiet = { error() {} };
