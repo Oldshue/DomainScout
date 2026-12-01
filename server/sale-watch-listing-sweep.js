@@ -100,6 +100,12 @@ function ensureListingSchema(db) {
 }
 
 const isoDay = ms => new Date(ms).toISOString().slice(0, 10);
+// The zones this lane sweeps (owner 2026-12-01: only .com and .ai matter to him). '*' sweeps every zone.
+function sweptZones(env = process.env) {
+  const raw = env.DOMAINSCOUT_SALE_WATCH_LISTING_SWEEP_ZONES === undefined ? 'com,ai' : String(env.DOMAINSCOUT_SALE_WATCH_LISTING_SWEEP_ZONES);
+  const list = raw.split(',').map(z => z.trim().toLowerCase().replace(/^\./, '')).filter(Boolean);
+  return list.includes('*') || !list.length ? null : new Set(list);
+}
 const dayNumber = day => Math.floor(Date.parse(`${day}T00:00:00Z`) / DAY);
 const lastLabel = domain => String(domain).slice(String(domain).lastIndexOf('.') + 1);
 
@@ -380,6 +386,7 @@ async function refreshListingUniverse(db, options = {}) {
   // Archived zone snapshots.
   const store = options.store || null;
   let capture = null;
+  const wanted = options.zones === undefined ? sweptZones(options.env || process.env) : options.zones;
   const observedMissing = [];
   if (store) {
     const snapshots = require('./universe-snapshots');
@@ -397,6 +404,7 @@ async function refreshListingUniverse(db, options = {}) {
         const inCapture = new Set(capture.zones.map(zone => zone && zone.tld));
         const extra = [];
         for (const tld of observed) {
+          if (wanted && !wanted.has(tld)) continue;
           if (inCapture.has(tld)) continue;
           try {
             const run = await snapshots.getJson(store, `${prefix}/observed/${tld}/latest.json`);
@@ -426,6 +434,7 @@ async function refreshListingUniverse(db, options = {}) {
     const failed = [];
     for (const zone of capture.zones) {
       if (!zone || !zone.tld || !zone.snapshot) continue;
+      if (wanted && !wanted.has(zone.tld)) continue;
       try {
         const source = await snapshots.verifiedObjectStream(store, zone.snapshot, options.signal);
         for await (const entry of delegations(source, { zone: zone.tld, signal: options.signal })) {
@@ -549,6 +558,7 @@ async function runListingSweep(db, options = {}) {
   if (!universeDay) return finish({ idle: 'no-universe' });
   const udayNow = dayNumber(universeDay);
   const covered = new Set(parseJson(metaGet('universe_zones'), []));
+  const wanted = o.zones === undefined ? sweptZones(o.env || process.env) : o.zones;
   client = o.client || createLanderClient({ concurrency: o.concurrency, minConcurrency: o.minConcurrency, timeoutMs: o.timeoutMs });
   const ownClient = !o.client;
   const page = db.prepare(`SELECT domain, uday, state, checked_at, listed_at, listed_state FROM ${TABLE} WHERE domain > ? ORDER BY domain LIMIT ?`);
@@ -597,7 +607,8 @@ async function runListingSweep(db, options = {}) {
       const due = [];
       for (const row of rows) {
         // Not in the newest universe day of a zone that day covers: the name left Afternic nameservers.
-        if (row.uday < udayNow && covered.has(lastLabel(row.domain))) stale.push(row); else due.push(row);
+        // A name in a zone this lane does not sweep is dropped the same way.
+        if ((row.uday < udayNow && covered.has(lastLabel(row.domain))) || (wanted && !wanted.has(lastLabel(row.domain)))) stale.push(row); else due.push(row);
       }
       const results = await mapLimit(due, client.concurrency, row => client.check(row.domain));
       const unreadable = results.filter(r => !r || r.state === 'unknown' && !r.code).length;
@@ -716,7 +727,7 @@ function listingSaleDays(db, from, to) {
 }
 
 module.exports = {
-  TABLE, FLIPS_TABLE, SALES_TABLE, META_TABLE, PROVIDER, CLASSIFICATION, REASON, DEFAULTS, LANDER_CODES, ACTIVE_FLIPS,
+  sweptZones, TABLE, FLIPS_TABLE, SALES_TABLE, META_TABLE, PROVIDER, CLASSIFICATION, REASON, DEFAULTS, LANDER_CODES, ACTIVE_FLIPS,
   S_UNSEEN, S_BUY_NOW, S_MAKE_OFFER, S_UNLISTED,
   ensureListingSchema, parseLanderLocation, nextListingState, registryChange, onProviderNameservers, saleDecision,
   createLanderClient, refreshListingUniverse, processFlips, runListingSweep, recordRun, listingSweepStatus, listingSale, listingSaleDays,
