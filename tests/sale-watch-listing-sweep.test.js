@@ -57,7 +57,7 @@ function world(db, { listings = {}, nameservers = {}, registry = {} } = {}) {
   };
   w.client = client;
   w.run = (extra = {}) => sweep.runListingSweep(db, {
-    client, clock: () => w.now, budgetMs: 1, passIntervalMs: 0, sleep: async () => {},
+    client, clock: () => w.now, budgetMs: 1, passIntervalMs: 0, confirmGapMs: 4 * HOUR, sleep: async () => {},
     resolveNs: async domain => (domain in w.nameservers ? w.nameservers[domain] : AFTERNIC),
     inspectRdap: async domain => { w.rdapReads.push(domain); return w.registry[domain] || { events: [], statuses: [], checkedAt: iso(w.now) }; },
     ...extra,

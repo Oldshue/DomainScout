@@ -67,9 +67,11 @@ const DAY = 86400000;
 const DEFAULTS = Object.freeze({
   budgetMs: 8 * 60000, concurrency: 64, minConcurrency: 4, batch: 1000, timeoutMs: 8000,
   // A new pass starts no sooner than this after the last one started.
-  passIntervalMs: 20 * HOUR,
+  // Owner 2026-12-01: as fast as possible. Passes run back to back; the front's own refusals (halved
+  // rate, blocked flag) are the only brake.
+  passIntervalMs: 0,
   // The second unlisted check comes at least this long after the first.
-  confirmGapMs: 4 * HOUR,
+  confirmGapMs: 1 * HOUR,
   // Registry window around the first unlisted sighting, and how long to keep looking.
   registryBeforeDays: 10, registryAfterDays: 3, registryWatchDays: 14, registryRecheckMs: 12 * HOUR, registryRetryMs: HOUR,
   // A last-changed date this close to the registration anniversary, with no transfer, is a renewal.
@@ -597,7 +599,7 @@ async function runListingSweep(db, options = {}) {
     // Open flips first: they are few, and a sale waits on them.
     if (o.resolveNs && o.inspectRdap) counts.flips = await processFlips(db, { checkLander: domain => client.check(domain), resolveNs: o.resolveNs, inspectRdap: o.inspectRdap }, o);
 
-    // A pass starts at most once per passIntervalMs: the walk is a day's work, not a loop.
+    // A pass starts no sooner than passIntervalMs after the last one started (0: back to back).
     if (!cursor) {
       const lastStart = Date.parse(metaGet('pass_started_at') || '');
       if (Number.isFinite(lastStart) && metaGet('pass_completed_at') && clock() - lastStart < o.passIntervalMs) return finish({ idle: 'pass-current' });
