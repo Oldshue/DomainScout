@@ -380,6 +380,7 @@ async function refreshListingUniverse(db, options = {}) {
   // Archived zone snapshots.
   const store = options.store || null;
   let capture = null;
+  const observedMissing = [];
   if (store) {
     const snapshots = require('./universe-snapshots');
     const prefix = options.prefix || snapshots.PREFIX;
@@ -388,6 +389,25 @@ async function refreshListingUniverse(db, options = {}) {
       let latest = await snapshots.getJson(store, `${prefix}/latest.json`);
       if (latest && latest.complete && !Array.isArray(latest.zones) && latest.runId) latest = await snapshots.getJson(store, `${prefix}/runs/${latest.day}/${latest.runId}/manifest.json`);
       if (latest && latest.complete && Array.isArray(latest.zones) && /^\d{4}-\d{2}-\d{2}$/.test(latest.day || '')) capture = latest;
+      // Zones with no published zone file (.ai, .si: observed-zones.js) publish the same delegation
+      // snapshot under their own key. Each one's latest complete day joins the capture, so a name on
+      // Afternic nameservers in such a zone is swept like any other.
+      if (capture) {
+        const observed = options.observedZones || require('./observed-zones').observedZones(options.env || process.env);
+        const inCapture = new Set(capture.zones.map(zone => zone && zone.tld));
+        const extra = [];
+        for (const tld of observed) {
+          if (inCapture.has(tld)) continue;
+          try {
+            const run = await snapshots.getJson(store, `${prefix}/observed/${tld}/latest.json`);
+            const snapshot = run && run.complete && run.receipt && run.receipt.snapshot;
+            // A capture more than three days behind is not this day's zone: its names stay as they are.
+            if (snapshot && /^\d{4}-\d{2}-\d{2}$/.test(run.day || '') && dayNumber(capture.day) - dayNumber(run.day) <= 3) extra.push({ tld, snapshot, observedDay: run.day });
+            else observedMissing.push({ zone: tld, error: snapshot ? `latest observed day ${run.day}` : 'no complete observed capture' });
+          } catch (error) { observedMissing.push({ zone: tld, error: String(error && error.message || error).slice(0, 200) }); }
+        }
+        if (extra.length) capture = { ...capture, zones: [...capture.zones, ...extra] };
+      }
     } catch (error) { metaSet('universe_error', `capture manifest: ${error.message}`); }
   }
   if (!store) metaSet('universe_error', 'evidence store not configured (DOMAINSCOUT_EVIDENCE_S3_*): the daily zone capture cannot be read');
@@ -417,7 +437,7 @@ async function refreshListingUniverse(db, options = {}) {
     // A capture whose zones could not be read is not a universe day.
     if (!zones.length) { metaSet('universe_error', `no zone of ${newest} could be read`); return { refreshed: false, reason: 'capture-unreadable', day: have, failed }; }
     metaSet('universe_error', null);
-    return finish(newest, 'zone-snapshots', zones, failed);
+    return finish(newest, 'zone-snapshots', zones, [...failed, ...observedMissing]);
   }
 
   const page = hitsDb.prepare('SELECT domain, provider FROM zone_ns_universe_hits WHERE day = ? AND domain > ? ORDER BY domain LIMIT 5000');
