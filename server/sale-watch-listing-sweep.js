@@ -106,6 +106,18 @@ function sweptZones(env = process.env) {
   const list = raw.split(',').map(z => z.trim().toLowerCase().replace(/^\./, '')).filter(Boolean);
   return list.includes('*') || !list.length ? null : new Set(list);
 }
+// Lock contention on sale_watch.db is waited out with the reconstruction lane's own retry (12 tries, up to 30 s apart).
+const lockRetry = (name, fn) => require('./sale-watch-reconstruction').withLockRetry(`listing.${name}`, async () => fn(), { retries: 12 });
+// The same wait for the lane's synchronous write batches (child process: blocking here blocks nothing else).
+function lockRetrySync(fn, { retries = 12 } = {}) {
+  const { isLockError } = require('./sale-watch-reconstruction');
+  for (let attempt = 0; ; attempt += 1) {
+    try { return fn(); } catch (error) {
+      if (!isLockError(error) || attempt >= retries) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(30000, 500 * 2 ** attempt));
+    }
+  }
+}
 const dayNumber = day => Math.floor(Date.parse(`${day}T00:00:00Z`) / DAY);
 const lastLabel = domain => String(domain).slice(String(domain).lastIndexOf('.') + 1);
 
@@ -115,7 +127,7 @@ function metaReader(db) {
 }
 function metaWriter(db) {
   const set = db.prepare(`INSERT INTO ${META_TABLE}(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`);
-  return (key, value) => set.run(key, value == null ? null : String(value));
+  return (key, value) => lockRetrySync(() => set.run(key, value == null ? null : String(value)));
 }
 function parseJson(text, fallback = null) { try { return text ? JSON.parse(text) : fallback; } catch (_) { return fallback; } }
 
@@ -364,10 +376,13 @@ async function refreshListingUniverse(db, options = {}) {
   const upsert = db.prepare(`INSERT INTO ${TABLE}(domain, uday) VALUES (?, ?) ON CONFLICT(domain) DO UPDATE SET uday = excluded.uday WHERE ${TABLE}.uday < excluded.uday`);
   let names = 0;
   let buffer = [];
-  const flush = db.transaction((rows, uday) => { for (const name of rows) upsert.run(name, uday); });
-  const put = async (name, uday) => { buffer.push(name); names += 1; if (buffer.length >= 5000) { flush(buffer, uday); buffer = []; await pause(); } };
-  const finish = (day, source, zones, failed) => {
-    if (buffer.length) { flush(buffer, dayNumber(day)); buffer = []; }
+  // sale_watch.db has other writers (the wave, the indexer, the site sweep). A busy database is waited
+  // out, never a failed zone (2026-12-01: the first production refresh lost .com to "database is locked").
+  const write = db.transaction((rows, uday) => { for (const name of rows) upsert.run(name, uday); });
+  const flush = (rows, uday) => lockRetry('universe', () => write.immediate(rows, uday));
+  const put = async (name, uday) => { buffer.push(name); names += 1; if (buffer.length >= 2000) { const rows = buffer; buffer = []; await flush(rows, uday); await pause(); } };
+  const finish = async (day, source, zones, failed) => {
+    if (buffer.length) { const rows = buffer; buffer = []; await flush(rows, dayNumber(day)); }
     metaSet('universe_day', day);
     metaSet('universe_names', names);
     metaSet('universe_source', source);
@@ -514,7 +529,7 @@ async function processFlips(db, deps, options = {}) {
       registry_json: decision.registry ? JSON.stringify(decision.registry) : flip.registry_json,
       note: decision.note || null, updated_at: nowMs,
     };
-    db.transaction(() => {
+    lockRetrySync(() => db.transaction(() => {
       if (decision.status === 'sold') {
         if (!ledgerReady) { ledger.ensureLedgerSchema(db); ledgerReady = true; }
         const day = decision.evidence.saleDay;
@@ -527,7 +542,7 @@ async function processFlips(db, deps, options = {}) {
       } else if (decision.status === 'left') counts.left += 1;
       else if (decision.status === 'closed') counts.closed += 1;
       update.run(fields);
-    }).immediate();
+    }).immediate());
   });
   return counts;
 }
@@ -627,7 +642,7 @@ async function runListingSweep(db, options = {}) {
       if (blockedRun) { blockedRun = 0; }
       client.recover();
       const at = clock();
-      db.transaction(() => {
+      lockRetrySync(() => db.transaction(() => {
         for (const row of stale) {
           drop.run(row.domain);
           flipClose.run('left', 'left Afternic nameservers', at, row.domain);
@@ -656,7 +671,7 @@ async function runListingSweep(db, options = {}) {
         metaSet('cursor', cursor);
         passChecked += due.length;
         metaSet('pass_checked', passChecked);
-      }).immediate();
+      }).immediate());
       await new Promise(resolve => setImmediate(resolve));
     }
     if (!counts.blocked) metaSet('blocked', null);
