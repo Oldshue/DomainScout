@@ -18,14 +18,23 @@ const runner = createObservedZoneRunner({
   universeDir,
   onPublished: async ({ directory }) => {
     const Database = require("better-sqlite3");
-    const db = new Database(path.join(dataDir, "sale_watch.db"));
-    db.pragma("busy_timeout=30000");
-    try {
-      const recon = require("./sale-watch-reconstruction");
-      recon.ensureReconstructionSchema(db);
-      await recon.ingestMovementCandidates(db, { directory });
-    } finally {
-      db.close();
+    const recon = require("./sale-watch-reconstruction");
+    // Sale Watch waves hold the write lock for minutes at a time; a busy
+    // database is waited out, never the reason a day's movement is not ingested.
+    for (let attempt = 1; ; attempt += 1) {
+      const db = new Database(path.join(dataDir, "sale_watch.db"));
+      db.pragma("busy_timeout=120000");
+      try {
+        recon.ensureReconstructionSchema(db);
+        await recon.ingestMovementCandidates(db, { directory });
+        return;
+      } catch (error) {
+        if (attempt >= 6 || !/database is locked|SQLITE_BUSY/i.test(String(error?.message || error?.code))) throw error;
+        console.error("[ObservedZones] Sale Watch ingest attempt " + attempt + " found the database locked; retrying");
+      } finally {
+        db.close();
+      }
+      await new Promise((resolve) => setTimeout(resolve, 60000));
     }
   },
 });

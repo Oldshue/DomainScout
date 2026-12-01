@@ -72,22 +72,22 @@ function parseDomain(domain, allowedTlds = CT_TLDS) {
 
 /**
  * Fetch unique domains for a TLD from crt.sh.
- * Two passes:
- *   1. Full discovery (all certs ever) — broad corpus
- *   2. Renewal candidates (certs issued 10-14 months ago) — these domains are
- *      coming up for their 1-year renewal right now and are likely to expire
+ *
+ * crt.sh answers a wildcard identity search (`%.tld`) from the first 10,000
+ * identity rows its index returns and has no date or paging parameters:
+ * `not_before` / `not_after` are ignored, so every "window" is the same
+ * capped slice (measured 2026-12-01: 2,945 certificates dated 2002-2015 for
+ * `%.ai`, byte-identical with and without dates). It is a small discovery
+ * sample, never an enumeration of a zone; whole-zone certificate coverage
+ * comes from DomainScout's own CT log tail (server/ct-launches.js).
  */
 async function fetchDiscoveryForTLD(tld, opts = {}) {
   const cleanTld = tld.replace('.', '');
-  // opts.tlds widens the accepted suffixes (observed-zone roster feeder);
+  // opts.tlds widens the accepted suffixes;
   // opts.throwOnError lets resumable callers distinguish an outage from an
   // empty answer instead of receiving [] for both.
   const allowedTlds = Array.isArray(opts.tlds) && opts.tlds.length ? opts.tlds : CT_TLDS;
-  let url = `https://crt.sh/?q=%25.${cleanTld}&output=json`;
-
-  if (opts.notBefore && opts.notAfter) {
-    url += `&not_before=${opts.notBefore}&not_after=${opts.notAfter}`;
-  }
+  const url = `https://crt.sh/?q=%25.${cleanTld}&output=json`;
 
   try {
     const resp = await axios.get(url, {
@@ -119,7 +119,7 @@ async function fetchDiscoveryForTLD(tld, opts = {}) {
         results.push({
           ...parsed,
           stream: 'discovered',
-          source: opts.notBefore ? 'crt.sh renewal-candidate' : 'crt.sh discovery',
+          source: 'crt.sh discovery',
           auction_url: null,
         });
       }
@@ -138,24 +138,9 @@ async function runCRTSH() {
   console.log('[crt.sh] Discovering ccTLD domain corpus (.ai/.io/.sh/.bot)...');
   const results = [];
 
-  // Pass 1: broad discovery — all certs ever issued for these TLDs
   for (const tld of CT_TLDS) {
     const r = await fetchDiscoveryForTLD(tld);
     console.log(`[crt.sh] ${tld}: ${r.length} domains discovered`);
-    results.push(...r);
-    await sleep(2000);
-  }
-
-  // Pass 2: renewal candidates — certs issued 10-14 months ago
-  // Domains that got certs ~1 year ago are coming up for their annual renewal right now
-  const now = new Date();
-  const notBefore = new Date(now - 14 * 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10); // 14 months ago
-  const notAfter  = new Date(now - 10 * 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10); // 10 months ago
-
-  console.log(`[crt.sh] Renewal candidates: certs from ${notBefore} to ${notAfter}...`);
-  for (const tld of CT_TLDS) {
-    const r = await fetchDiscoveryForTLD(tld, { notBefore, notAfter });
-    console.log(`[crt.sh] ${tld} renewal candidates: ${r.length}`);
     results.push(...r);
     await sleep(2000);
   }
