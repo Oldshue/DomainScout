@@ -31,7 +31,12 @@
 // A name listed again cancels the flip. A blocked, failed or unreadable check
 // is "unknown" and changes nothing.
 //
-// Storage (sale_watch.db; all reads are primary-key ranges or point reads):
+// Storage (all reads are primary-key ranges or point reads). The lane's working tables live in their
+// own file, sale_watch_listing.db, beside sale_watch.db: sale_watch.db has writers that hold its write
+// lock for minutes at a time (the probe wave's ingest: 2026-12-01, every listing write, the in-cloud
+// sweep's and the remote workers', sat 30-60 s behind it and the pass fell from 95,000 names a minute
+// to 1,500). Only a confirmed sale is written to sale_watch.db (the ledger row and
+// sale_watch_listing_sales, which the ledger reads), and that write waits its turn.
 //   sale_watch_listing_sweep   one narrow row per name on Afternic nameservers:
 //                              the lane's universe and its last listing state
 //   sale_watch_listing_flips   names that went from listed to unlisted (few)
@@ -51,6 +56,7 @@
 // opened). The cloud never waits on a remote worker: a lease not reported
 // within leaseTtlMs is dropped and its names are read on the next pass.
 
+const LISTING_DB_FILE = 'sale_watch_listing.db';
 const TABLE = 'sale_watch_listing_sweep';
 const FLIPS_TABLE = 'sale_watch_listing_flips';
 const SALES_TABLE = 'sale_watch_listing_sales';
@@ -161,6 +167,104 @@ function metaWriter(db) {
   return (key, value) => lockRetrySync(() => set.run(key, value == null ? null : String(value)));
 }
 function parseJson(text, fallback = null) { try { return text ? JSON.parse(text) : fallback; } catch (_) { return fallback; } }
+
+// ── the lane's own database ───────────────────────────────────────────────
+
+const listingDbPath = saleWatchDbPath => require('node:path').join(require('node:path').dirname(saleWatchDbPath), LISTING_DB_FILE);
+const tableExists = (db, name) => { try { return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name); } catch (_) { return false; } };
+
+/**
+ * Opens the lane's database (sale_watch_listing.db beside the given sale_watch.db), ready for use.
+ * The lane's tables used to live in sale_watch.db; the first open with `move` copies them over once
+ * (rows of the zones this lane sweeps, the open flips, every meta row: universe day, cursor, pass
+ * numbers) and marks the store moved. Without `move`, a store that has not been moved yet answers null:
+ * a caller that must be quick (a remote worker's exchange) never does the copy itself.
+ */
+function openListingDb(saleWatchDbPath, options = {}) {
+  const Database = options.Database || require('better-sqlite3');
+  const db = new Database(listingDbPath(saleWatchDbPath));
+  try {
+    db.pragma('busy_timeout = 30000');
+    try {
+      db.pragma('journal_mode = WAL');
+      db.pragma('synchronous = NORMAL');
+      db.pragma('wal_autocheckpoint = 2000');
+      db.pragma('journal_size_limit = 67108864');
+    } catch (_) { /* a database that cannot be WAL still works */ }
+    ensureListingSchema(db);
+    if (metaReader(db)('store_moved_at')) return db;
+    if (!options.move) { db.close(); return null; }
+    moveListingStore(db, saleWatchDbPath, options);
+    return db;
+  } catch (error) {
+    try { db.close(); } catch (_) { /* advisory */ }
+    throw error;
+  }
+}
+
+function moveListingStore(db, saleWatchDbPath, options = {}) {
+  const Database = options.Database || require('better-sqlite3');
+  const clock = typeof options.clock === 'function' ? options.clock : Date.now;
+  const metaGet = metaReader(db);
+  const metaSet = metaWriter(db);
+  let old = null;
+  try { old = new Database(saleWatchDbPath, { readonly: true, fileMustExist: true }); old.pragma('busy_timeout = 30000'); } catch (_) { old = null; }
+  try {
+    const wanted = options.zones === undefined ? sweptZones(options.env || process.env) : options.zones;
+    const moved = { rows: 0, skipped: 0, flips: 0, meta: 0 };
+    if (old && tableExists(old, TABLE)) {
+      // Readers of sale_watch.db are never blocked by its writers, so the copy does not wait on the wave.
+      // It is written in chunks (the write-ahead log stays small) and can be repeated: nothing claims a
+      // name before the store is marked moved.
+      const put = db.prepare(`INSERT OR REPLACE INTO ${TABLE}(domain, uday, state, checked_at, listed_at, listed_state) VALUES (?, ?, ?, ?, ?, ?)`);
+      const write = db.transaction(rows => { for (const r of rows) put.run(r.domain, r.uday, r.state, r.checked_at, r.listed_at, r.listed_state); });
+      let chunk = [];
+      const flush = () => { if (chunk.length) { const rows = chunk; chunk = []; lockRetrySync(() => write.immediate(rows)); } };
+      for (const row of old.prepare(`SELECT domain, uday, state, checked_at, listed_at, listed_state FROM ${TABLE}`).iterate()) {
+        if (wanted && !wanted.has(lastLabel(row.domain))) { moved.skipped += 1; continue; }
+        chunk.push(row);
+        moved.rows += 1;
+        if (chunk.length >= 50000) flush();
+      }
+      flush();
+    }
+    lockRetrySync(() => db.transaction(() => {
+      if (metaGet('store_moved_at')) return; // another process finished the move while this one copied
+      if (old && tableExists(old, FLIPS_TABLE)) {
+        const columns = ['domain', 'status', 'listed_state', 'listed_at', 'first_unlisted_at', 'confirmed_at', 'lander_checked_at', 'registry_checked_at', 'registry_json', 'note', 'updated_at'];
+        const put = db.prepare(`INSERT OR REPLACE INTO ${FLIPS_TABLE}(${columns.join(', ')}) VALUES (${columns.map(c => `@${c}`).join(', ')})`);
+        for (const row of old.prepare(`SELECT ${columns.join(', ')} FROM ${FLIPS_TABLE}`).iterate()) { put.run(row); moved.flips += 1; }
+      }
+      if (old && tableExists(old, META_TABLE)) {
+        for (const row of old.prepare(`SELECT key, value FROM ${META_TABLE}`).all()) { metaSet(row.key, row.value); moved.meta += 1; }
+      }
+      metaSet('store_moved', JSON.stringify(moved));
+      metaSet('store_moved_at', new Date(clock()).toISOString());
+    }).immediate());
+    return moved;
+  } finally {
+    try { old && old.close(); } catch (_) { /* advisory */ }
+  }
+}
+
+// For a read: the lane's database that belongs to this open sale_watch.db, or the handle itself when
+// the lane's tables are in it (an in-memory database, or a deployment whose store has not been moved yet).
+const readStores = new WeakMap();
+function listingReadDb(db) {
+  const name = db && typeof db.name === 'string' ? db.name : '';
+  if (!name || name === ':memory:' || db.memory) return db;
+  const held = readStores.get(db);
+  if (held) return held;
+  const file = listingDbPath(name);
+  try {
+    if (!require('node:fs').existsSync(file)) return db;
+    const store = new (require('better-sqlite3'))(file, { readonly: true, fileMustExist: true });
+    store.pragma('busy_timeout = 5000');
+    if (!tableExists(store, META_TABLE) || !metaReader(store)('store_moved_at')) { store.close(); return db; }
+    readStores.set(db, store);
+    return store;
+  } catch (_) { return db; }
+}
 
 // ── pure pieces ───────────────────────────────────────────────────────────
 
@@ -576,11 +680,15 @@ async function refreshListingUniverse(db, options = {}) {
  * Watch ledger (verdict 'sold', classification 'listing-closed') and to
  * sale_watch_listing_sales with its evidence, in one transaction.
  * deps: checkLander(domain), resolveNs(domain) -> hosts | null, inspectRdap(domain).
+ * options.ledgerDb: sale_watch.db when `db` is the lane's own database. The sale is written there first
+ * (waiting out its other writers), then the flip is marked sold: a flip is never sold without its ledger row,
+ * and a flip left pending by a crash in between is decided again and writes the same rows.
  */
 async function processFlips(db, deps, options = {}) {
   const o = { ...DEFAULTS, ...options };
   const clock = typeof o.clock === 'function' ? o.clock : Date.now;
   const ledger = require('./sale-watch-ledger');
+  const ledgerDb = o.ledgerDb || db;
   const counts = { flips: 0, checked: 0, cancelled: 0, left: 0, closed: 0, sold: 0, registryReads: 0, registryFailed: 0 };
   const now0 = clock();
   const due = [];
@@ -596,7 +704,8 @@ async function processFlips(db, deps, options = {}) {
   if (!due.length) return counts;
   const update = db.prepare(`UPDATE ${FLIPS_TABLE} SET status = @status, confirmed_at = @confirmed_at, lander_checked_at = @lander_checked_at, registry_checked_at = @registry_checked_at, registry_json = @registry_json, note = @note, updated_at = @updated_at WHERE domain = @domain`);
   const relist = db.prepare(`UPDATE ${TABLE} SET state = ?, checked_at = ?, listed_at = ?, listed_state = ? WHERE domain = ?`);
-  const saveSale = db.prepare(`INSERT INTO ${SALES_TABLE}(domain, day, ledger_id, found_at, evidence_json) VALUES (?, ?, ?, ?, ?) ON CONFLICT(domain) DO UPDATE SET day = excluded.day, ledger_id = excluded.ledger_id, found_at = excluded.found_at, evidence_json = excluded.evidence_json`);
+  if (ledgerDb !== db) ensureListingSchema(ledgerDb);
+  const saveSale = ledgerDb.prepare(`INSERT INTO ${SALES_TABLE}(domain, day, ledger_id, found_at, evidence_json) VALUES (?, ?, ?, ?, ?) ON CONFLICT(domain) DO UPDATE SET day = excluded.day, ledger_id = excluded.ledger_id, found_at = excluded.found_at, evidence_json = excluded.evidence_json`);
   let ledgerReady = false;
   await mapLimit(due.slice(0, o.maxFlipsPerRun), o.flipConcurrency, async flip => {
     const lander = await deps.checkLander(flip.domain);
@@ -622,12 +731,16 @@ async function processFlips(db, deps, options = {}) {
       registry_json: decision.registry ? JSON.stringify(decision.registry) : flip.registry_json,
       note: decision.note || null, updated_at: nowMs,
     };
+    const writeSale = () => {
+      if (!ledgerReady) { ledger.ensureLedgerSchema(ledgerDb); ledgerReady = true; }
+      const day = decision.evidence.saleDay;
+      const ledgerId = ledger.writeLedgerRow(ledgerDb, { domain: flip.domain, day, verdict: 'sold', classification: CLASSIFICATION, src: ledger.SRC_ASSESSMENT, now: nowMs });
+      saveSale.run(flip.domain, day, ledgerId, nowMs, JSON.stringify(decision.evidence));
+    };
+    if (decision.status === 'sold' && ledgerDb !== db) lockRetrySync(() => ledgerDb.transaction(writeSale).immediate());
     lockRetrySync(() => db.transaction(() => {
       if (decision.status === 'sold') {
-        if (!ledgerReady) { ledger.ensureLedgerSchema(db); ledgerReady = true; }
-        const day = decision.evidence.saleDay;
-        const ledgerId = ledger.writeLedgerRow(db, { domain: flip.domain, day, verdict: 'sold', classification: CLASSIFICATION, src: ledger.SRC_ASSESSMENT, now: nowMs });
-        saveSale.run(flip.domain, day, ledgerId, nowMs, JSON.stringify(decision.evidence));
+        if (ledgerDb === db) writeSale();
         counts.sold += 1;
       } else if (decision.status === 'cancelled') {
         relist.run(STATE_OF[lander.state], nowMs, nowMs, STATE_OF[lander.state], flip.domain);
@@ -1078,9 +1191,12 @@ function recordRun(db, result, at = Date.now()) {
  * has never run on this database.
  */
 function listingSweepStatus(db, nowMs = Date.now()) {
+  // The lane's numbers come from its own database; the sales it found are in sale_watch.db, where the ledger reads them.
+  const store = listingReadDb(db);
   let meta;
-  try { meta = Object.fromEntries(db.prepare(`SELECT key, value FROM ${META_TABLE}`).all().map(r => [r.key, r.value])); } catch (_) { return null; }
-  const count = (sql, ...args) => { try { return Number(db.prepare(sql).get(...args).n) || 0; } catch (_) { return 0; } };
+  try { meta = Object.fromEntries(store.prepare(`SELECT key, value FROM ${META_TABLE}`).all().map(r => [r.key, r.value])); } catch (_) { return null; }
+  const countIn = handle => (sql, ...args) => { try { return Number(handle.prepare(sql).get(...args).n) || 0; } catch (_) { return 0; } };
+  const count = countIn(store);
   const lastRun = parseJson(meta.last_run);
   const cloudPerMinute = lastRun && lastRun.perMinute != null ? lastRun.perMinute : null;
   // Remote workers (bin/listing-sweep-worker.mjs): who, last seen, names a minute. One that has not
@@ -1106,7 +1222,8 @@ function listingSweepStatus(db, nowMs = Date.now()) {
     unknownCodes: parseJson(meta.unknown_codes, {}),
     flipsPendingSecondCheck: count(`SELECT COUNT(*) AS n FROM ${FLIPS_TABLE} WHERE status = 'pending-confirm'`),
     flipsPendingRegistry: count(`SELECT COUNT(*) AS n FROM ${FLIPS_TABLE} WHERE status = 'pending-registry'`),
-    salesFound: count(`SELECT COUNT(*) AS n FROM ${SALES_TABLE}`),
+    salesFound: countIn(db)(`SELECT COUNT(*) AS n FROM ${SALES_TABLE}`),
+    store: { ownFile: store !== db, movedAt: meta.store_moved_at || null },
   };
 }
 
@@ -1133,7 +1250,7 @@ function listingSaleDays(db, from, to) {
 }
 
 module.exports = {
-  sweptZones, TABLE, FLIPS_TABLE, SALES_TABLE, META_TABLE, LEASES_TABLE, CLOUD_WORKER, PROVIDER, CLASSIFICATION, REASON, DEFAULTS, LANDER_CODES, ACTIVE_FLIPS,
+  sweptZones, LISTING_DB_FILE, listingDbPath, openListingDb, TABLE, FLIPS_TABLE, SALES_TABLE, META_TABLE, LEASES_TABLE, CLOUD_WORKER, PROVIDER, CLASSIFICATION, REASON, DEFAULTS, LANDER_CODES, ACTIVE_FLIPS,
   S_UNSEEN, S_BUY_NOW, S_MAKE_OFFER, S_UNLISTED,
   ensureListingSchema, parseLanderLocation, nextListingState, registryChange, onProviderNameservers, saleDecision,
   createLanderClient, checkBatch, createCheckPool, refreshListingUniverse, processFlips, claimListingBatch, applyListingResults, releaseListingLease, runListingSweep, recordRun, listingSweepStatus, listingSale, listingSaleDays,

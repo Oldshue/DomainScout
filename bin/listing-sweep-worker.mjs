@@ -64,7 +64,15 @@ export async function runWorker(config, deps = {}) {
   };
 
   // One exchange with the cloud. Answers { status, body } or { status: 0, error }.
-  const post = async (path, body) => {
+  const exchanges = { n: 0, ms: 0, max: 0 }; // how long the cloud took to answer, this minute
+  const timed = async (path, body) => {
+    const from = clock();
+    const answer = await send(path, body);
+    const took = clock() - from;
+    exchanges.n += 1; exchanges.ms += took; exchanges.max = Math.max(exchanges.max, took);
+    return answer;
+  };
+  const send = async (path, body) => {
     try {
       const res = await fetchFn(`${config.url}${path}`, {
         method: 'POST', headers: { 'Content-Type': 'application/json', 'X-DomainScout-Token': config.token, 'User-Agent': 'DomainScout-listing-worker/1.0' },
@@ -104,7 +112,7 @@ export async function runWorker(config, deps = {}) {
   const claim = async () => {
     claiming += 1;
     try {
-      const answer = await post(LEASE_PATH, { worker: config.name, count: batch, concurrency: client ? client.concurrency : config.concurrency });
+      const answer = await timed(LEASE_PATH, { worker: config.name, count: batch, concurrency: client ? client.concurrency : config.concurrency });
       if (answer.status === 200) { failures = 0; takeLease(answer.body.lease); } else backoff(answer, 'lease');
     } finally { claiming -= 1; }
   };
@@ -115,7 +123,7 @@ export async function runWorker(config, deps = {}) {
     try {
       for (;;) {
         const wantMore = !stopping() && clock() >= holdUntil;
-        const answer = await post(RESULTS_PATH, { worker: config.name, leaseId: lease.id, results, concurrency: client.concurrency, ...(wantMore ? { claim: batch } : {}) });
+        const answer = await timed(RESULTS_PATH, { worker: config.name, leaseId: lease.id, results, concurrency: client.concurrency, ...(wantMore ? { claim: batch } : {}) });
         if (answer.status === 200 || answer.status === 409) {
           failures = 0;
           if (answer.status === 200 && !(answer.body.report && answer.body.report.blocked)) totals.reported += Number(answer.body.report && answer.body.report.accepted) || 0; else totals.refusedReports += 1;
@@ -213,11 +221,12 @@ export async function runWorker(config, deps = {}) {
     }
     if (clock() - windowAt >= 60000) {
       const held = client.stats || {};
-      log(`${Math.round(windowNames / ((clock() - windowAt) / 60000))} names/min, ${client.concurrency} connections (${held.connections == null ? '?' : held.connections} open, ${held.opening || 0} waiting to open), lease ${batch}, ${queue.length} queued, ${reports.size} reports in flight, idle ${Math.round(windowIdleMs / 1000)} s waiting for names, unreadable ${JSON.stringify(windowKinds)}, totals ${JSON.stringify(totals)}`);
+      log(`${Math.round(windowNames / ((clock() - windowAt) / 60000))} names/min, ${client.concurrency} connections (${held.connections == null ? '?' : held.connections} open, ${held.opening || 0} waiting to open), lease ${batch}, ${queue.length} queued, ${reports.size} reports in flight, idle ${Math.round(windowIdleMs / 1000)} s waiting for names, ${exchanges.n} exchanges avg ${exchanges.n ? Math.round(exchanges.ms / exchanges.n) : 0} ms max ${exchanges.max} ms, unreadable ${JSON.stringify(windowKinds)}, totals ${JSON.stringify(totals)}`);
       windowAt = clock();
       windowNames = 0;
       windowIdleMs = 0;
       windowKinds = {};
+      exchanges.n = 0; exchanges.ms = 0; exchanges.max = 0;
     }
   }
   await Promise.race([Promise.allSettled([...reports]), sleep(20000)]);

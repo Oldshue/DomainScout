@@ -55,33 +55,37 @@ const JOBS = {
     const Database = require('better-sqlite3');
     const sweep = require('./sale-watch-listing-sweep');
     const dns = require('node:dns').promises;
-    const db = new Database(args.saleWatchDbPath);
+    // The lane's own database (sale_watch_listing.db). sale_watch.db is only written when a sale is confirmed.
+    const listingDb = sweep.openListingDb(args.saleWatchDbPath, { move: true });
+    let db = null;
     try {
+      db = new Database(args.saleWatchDbPath);
       db.pragma('busy_timeout = 30000');
       require('./sale-watch-reconstruction').configureSaleWatchDb(db);
-      const result = await sweep.runListingSweep(db, {
+      const result = await sweep.runListingSweep(listingDb, {
+        ledgerDb: db,
         budgetMs: args.budgetMs, concurrency: args.concurrency,
         resolveNs: domain => dns.resolveNs(domain).catch(() => null),
         // The one registry reader (paced per registry, with its own cooldowns).
         inspectRdap: domain => require('./sale-watch-discovery').inspectRdap(domain, fetch),
       });
-      sweep.recordRun(db, result);
+      sweep.recordRun(listingDb, result);
       return result;
     } finally {
-      try { db.close(); } catch { /* advisory */ }
+      try { db && db.close(); } catch { /* advisory */ }
+      try { listingDb.close(); } catch { /* advisory */ }
     }
   },
   // Listing sweep, remote workers: one exchange with the shared pass (hand out a lease, save a report),
   // for the two endpoints in server/sale-watch-listing-remote.js. The report arrives as the job's input.
+  // It touches only the lane's own database, so it never waits on a writer of sale_watch.db.
   'sale-watch-listing-remote': async (_domainsDb, args) => {
-    const Database = require('better-sqlite3');
-    const db = new Database(args.saleWatchDbPath);
+    const listingDb = require('./sale-watch-listing-sweep').openListingDb(args.saleWatchDbPath, { move: false });
+    if (!listingDb) throw new Error('the listing store has not been moved to its own database yet (the in-cloud sweep does it on its first run)');
     try {
-      db.pragma('busy_timeout = 30000');
-      require('./sale-watch-reconstruction').configureSaleWatchDb(db);
-      return require('./sale-watch-listing-remote').remoteExchange(db, args.request || {});
+      return require('./sale-watch-listing-remote').remoteExchange(listingDb, args.request || {});
     } finally {
-      try { db.close(); } catch { /* advisory */ }
+      try { listingDb.close(); } catch { /* advisory */ }
     }
   },
   // The listing sweep's universe: every name on Afternic nameservers, from the
@@ -89,18 +93,16 @@ const JOBS = {
   'sale-watch-listing-universe': async (_domainsDb, args) => {
     const Database = require('better-sqlite3');
     const sweep = require('./sale-watch-listing-sweep');
-    const db = new Database(args.saleWatchDbPath);
+    const listingDb = sweep.openListingDb(args.saleWatchDbPath, { move: true });
     let zoneHitsDb = null;
     try {
-      db.pragma('busy_timeout = 30000');
-      require('./sale-watch-reconstruction').configureSaleWatchDb(db);
       try { zoneHitsDb = new Database(args.domainsDbPath, { readonly: true, fileMustExist: true }); zoneHitsDb.pragma('busy_timeout = 30000'); } catch { zoneHitsDb = null; }
       let store = null;
       try { store = require('./recent-registration-corpus').createS3ObjectStore(process.env); } catch { store = null; }
-      return await sweep.refreshListingUniverse(db, { zoneHitsDb, store, prefix: process.env.DOMAINSCOUT_UNIVERSE_S3_PREFIX || undefined });
+      return await sweep.refreshListingUniverse(listingDb, { zoneHitsDb, store, prefix: process.env.DOMAINSCOUT_UNIVERSE_S3_PREFIX || undefined });
     } finally {
       try { zoneHitsDb && zoneHitsDb.close(); } catch { /* advisory */ }
-      try { db.close(); } catch { /* advisory */ }
+      try { listingDb.close(); } catch { /* advisory */ }
     }
   },
   // Registration clusters: the day's cluster pass, then the join of cluster
