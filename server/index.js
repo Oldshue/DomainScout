@@ -9292,6 +9292,41 @@ async function runSiteSweepLoop() {
 }
 if (SITE_SWEEP_ENABLED) { const timer = setTimeout(() => { runSiteSweepLoop(); }, 4 * 60_000); timer.unref?.(); }
 
+// ── Sale Watch listing sweep ──
+// One /lander read a day for every name on Afternic nameservers, in a child
+// process (server/sale-watch-listing-sweep.js): a listing that closes while
+// the name stays there, with a registry change, is a sale the departure lane
+// cannot see. The universe is refreshed from the newest stored day first.
+const LISTING_SWEEP_ENABLED = RECON_ENABLED && process.env.DOMAINSCOUT_SALE_WATCH_LISTING_SWEEP !== '0';
+const LISTING_SWEEP_CONCURRENCY = Math.max(1, Math.min(256, parseInt(process.env.DOMAINSCOUT_SALE_WATCH_LISTING_SWEEP_CONCURRENCY || '24', 10) || 24));
+async function runListingSweepLoop() {
+  let universeCheckedAt = 0;
+  for (;;) {
+    let pauseMs = 5000;
+    try {
+      saleWatchMigration.assertMigrationReady();
+      const saleWatchDbPath = path.join(DATA_BASE_PATH, 'sale_watch.db');
+      if (Date.now() - universeCheckedAt > 60 * 60_000) {
+        universeCheckedAt = Date.now();
+        const refreshed = await require('./db-jobs').runDbJob('sale-watch-listing-universe', { args: { saleWatchDbPath, domainsDbPath: path.join(DATA_BASE_PATH, 'domains.db') }, timeoutMs: 4 * 60 * 60_000 });
+        console.log(`[SaleWatchListingUniverse] ${JSON.stringify(refreshed && refreshed.result ? refreshed.result : refreshed)}`);
+      }
+      const result = await require('./db-jobs').runDbJob('sale-watch-listing-sweep', {
+        args: { saleWatchDbPath, budgetMs: 8 * 60_000, concurrency: LISTING_SWEEP_CONCURRENCY },
+        timeoutMs: 20 * 60_000,
+      });
+      const counts = result && result.result ? result.result : result;
+      console.log(`[SaleWatchListingSweep] ${JSON.stringify(counts)}`);
+      if (!counts || counts.idle || counts.blocked || !counts.checked) pauseMs = 10 * 60_000; // nothing due, or blocked: look again in ten minutes
+    } catch (err) {
+      console.warn('[SaleWatchListingSweep] run failed:', err.message);
+      pauseMs = 60_000;
+    }
+    await new Promise(resolve => { const timer = setTimeout(resolve, pauseMs); timer.unref?.(); });
+  }
+}
+if (LISTING_SWEEP_ENABLED) { const timer = setTimeout(() => { runListingSweepLoop(); }, 6 * 60_000); timer.unref?.(); }
+
 async function runRegClustersSequence(reason) {
   // In a child process: both steps walk sale_watch.db and zone_index.db with
   // synchronous statements (the stall watch saw the join hold the site for

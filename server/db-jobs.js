@@ -48,6 +48,48 @@ const JOBS = {
       try { db.close(); } catch { /* advisory */ }
     }
   },
+  // Sale Watch listing sweep: one /lander read per name on Afternic
+  // nameservers, so a listing that closes while the name stays there is seen
+  // (server/sale-watch-listing-sweep.js).
+  'sale-watch-listing-sweep': async (_domainsDb, args) => {
+    const Database = require('better-sqlite3');
+    const sweep = require('./sale-watch-listing-sweep');
+    const dns = require('node:dns').promises;
+    const db = new Database(args.saleWatchDbPath);
+    try {
+      db.pragma('busy_timeout = 30000');
+      require('./sale-watch-reconstruction').configureSaleWatchDb(db);
+      const result = await sweep.runListingSweep(db, {
+        budgetMs: args.budgetMs, concurrency: args.concurrency,
+        resolveNs: domain => dns.resolveNs(domain).catch(() => null),
+        // The one registry reader (paced per registry, with its own cooldowns).
+        inspectRdap: domain => require('./sale-watch-discovery').inspectRdap(domain, fetch),
+      });
+      sweep.recordRun(db, result);
+      return result;
+    } finally {
+      try { db.close(); } catch { /* advisory */ }
+    }
+  },
+  // The listing sweep's universe: every name on Afternic nameservers, from the
+  // newest stored day (the seller-nameserver store, or the archived zone snapshots).
+  'sale-watch-listing-universe': async (_domainsDb, args) => {
+    const Database = require('better-sqlite3');
+    const sweep = require('./sale-watch-listing-sweep');
+    const db = new Database(args.saleWatchDbPath);
+    let zoneHitsDb = null;
+    try {
+      db.pragma('busy_timeout = 30000');
+      require('./sale-watch-reconstruction').configureSaleWatchDb(db);
+      try { zoneHitsDb = new Database(args.domainsDbPath, { readonly: true, fileMustExist: true }); zoneHitsDb.pragma('busy_timeout = 30000'); } catch { zoneHitsDb = null; }
+      let store = null;
+      try { store = require('./recent-registration-corpus').createS3ObjectStore(process.env); } catch { store = null; }
+      return await sweep.refreshListingUniverse(db, { zoneHitsDb, store, prefix: process.env.DOMAINSCOUT_UNIVERSE_S3_PREFIX || undefined });
+    } finally {
+      try { zoneHitsDb && zoneHitsDb.close(); } catch { /* advisory */ }
+      try { db.close(); } catch { /* advisory */ }
+    }
+  },
   // Registration clusters: the day's cluster pass, then the join of cluster
   // members against listings and sales. Both walk sale_watch.db and
   // zone_index.db with synchronous statements.

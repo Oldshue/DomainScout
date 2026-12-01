@@ -79,6 +79,11 @@ const SELLER_BACKLOG_ADMISSION_ROWS = 8000;
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const DAY_MS = 86400000;
 
+// Listing sweep (server/sale-watch-listing-sweep.js): a full pass is a day's
+// work and the universe day follows the daily zone capture.
+const LISTING_PASS_MAX_AGE_HOURS = 60;
+const LISTING_UNIVERSE_MAX_AGE_HOURS = 5 * 24;
+const LISTING_RUN_MAX_AGE_HOURS = 3;
 function isoDay(ms) { return new Date(ms).toISOString().slice(0, 10); }
 function dayMinus(day, n) { return isoDay(Date.parse(`${day}T00:00:00Z`) - n * DAY_MS); }
 
@@ -264,6 +269,8 @@ function readFreshnessParts(db, params = {}, deps = {}) {
       return backlog;
     }, null),
     disk: diskFree(params.dataDir, deps.statfs),
+    // Sales that close at Afternic with the name still on its nameservers (null: the lane has not run here).
+    listingSweep: safe(() => require('./sale-watch-listing-sweep').listingSweepStatus(db), null),
   };
 }
 
@@ -401,6 +408,25 @@ function evaluateFreshness(parts, { now, supervisor = null, extraChecks = [] } =
   else if (disk.freeBytes < DISK_STALE_FREE_BYTES) add(checks, 'disk', 'stale', `${disk.freeBytes} B free`);
   else if (disk.freeBytes < DISK_DEGRADED_FREE_BYTES) add(checks, 'disk', 'degraded', `${disk.freeBytes} B free`);
   else add(checks, 'disk', 'ok', `${disk.freeBytes} B free`);
+
+  // Listing sweep: one look a day at every name on Afternic nameservers. A
+  // deployment where the lane has never run reports it as pending.
+  const ls = p.listingSweep;
+  if (!ls) add(checks, 'listing-sweep', 'pending', 'the listing sweep has not run on this deployment');
+  else {
+    const ageH = at => (Number.isFinite(Date.parse(at)) ? (nowMs - Date.parse(at)) / 3600000 : null);
+    const detail = `last full pass ${ls.lastFullPassAt || 'none yet'}, ${ls.namesPerMinute == null ? 'rate unknown' : `${ls.namesPerMinute} names/min`}, universe ${ls.universe.day || 'none'} (${ls.universe.names} names), ${ls.flipsPendingSecondCheck} flips awaiting a second check, ${ls.flipsPendingRegistry} awaiting a registry change, ${ls.salesFound} sales found`;
+    const universeAge = ls.universe.day ? ageH(`${ls.universe.day}T00:00:00Z`) : null;
+    const passAge = ageH(ls.lastFullPassAt);
+    const firstPassAge = ageH(ls.passStartedAt);
+    const runAge = ageH(ls.lastRunAt);
+    if (ls.blocked) add(checks, 'listing-sweep', 'degraded', `blocked: ${ls.blocked.reason || 'checks unreadable'} since ${ls.blocked.at || 'unknown'}; ${detail}`);
+    else if (!ls.universe.day) add(checks, 'listing-sweep', 'degraded', `no stored day of names on Afternic nameservers${ls.universe.error ? ` (${ls.universe.error})` : ''}`);
+    else if (universeAge != null && universeAge > LISTING_UNIVERSE_MAX_AGE_HOURS) add(checks, 'listing-sweep', 'degraded', `universe day is ${Math.round(universeAge / 24)} days old; ${detail}`);
+    else if (runAge != null && runAge > LISTING_RUN_MAX_AGE_HOURS) add(checks, 'listing-sweep', 'degraded', `no sweep run for ${Math.round(runAge)} hours; ${detail}`);
+    else if (passAge != null ? passAge > LISTING_PASS_MAX_AGE_HOURS : (firstPassAge != null && firstPassAge > LISTING_PASS_MAX_AGE_HOURS)) add(checks, 'listing-sweep', 'degraded', `no full pass in ${LISTING_PASS_MAX_AGE_HOURS} hours; ${detail}`);
+    else add(checks, 'listing-sweep', 'ok', detail);
+  }
 
   // Main-process checks (e.g. daily-snapshot age from the snapshot producer).
   for (const c of Array.isArray(extraChecks) ? extraChecks : []) if (c && c.name && ['ok', 'pending', 'degraded', 'stale'].includes(c.status)) add(checks, c.name, c.status, c.detail);
