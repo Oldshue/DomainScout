@@ -311,7 +311,7 @@ function createLanderClient(options = {}) {
     async ensureFront(candidates) {
       if (front) return front;
       if (!agent) agent = new https.Agent({ keepAlive: true, maxSockets: max, maxFreeSockets: max });
-      for (const name of (candidates || []).slice(0, 12)) {
+      for (const name of (candidates || []).slice(0, 36)) {
         let addresses = [];
         try { addresses = await resolve4(name); } catch (_) { addresses = []; }
         if (!addresses.length) continue;
@@ -534,8 +534,8 @@ async function runListingSweep(db, options = {}) {
   const flipClose = db.prepare(`UPDATE ${FLIPS_TABLE} SET status = ?, note = ?, updated_at = ? WHERE domain = ? AND status IN ('pending-confirm', 'pending-registry')`);
   try {
     let cursor = metaGet('cursor') || '';
-    const firstRows = page.all(cursor, 12);
-    const front = await client.ensureFront(firstRows.length ? firstRows.map(r => r.domain) : page.all('', 12).map(r => r.domain));
+    // Names from three places in the walk, so a run of dead names at the cursor cannot hide the front.
+    const front = await client.ensureFront([...new Set([cursor, '', 'm'].flatMap(from => page.all(from, 12).map(r => r.domain)))]);
     if (!front) {
       counts.blocked = true;
       metaSet('blocked', JSON.stringify({ at: new Date(clock()).toISOString(), reason: 'parking front not reachable' }));
