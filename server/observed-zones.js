@@ -314,6 +314,29 @@ function createStoreFeeder({ dataDir, queries = STORE_QUERIES, openDatabase = op
   };
 }
 
+// URL (or bare host) -> the registrable name directly under `tld`, or null.
+// Used by the CT log tail (server/ct-log.js) for every certificate name.
+// Lowercases, strips scheme, userinfo, port, path and trailing dots, keeps
+// only the label directly under the TLD (www. and deeper subdomains go), and
+// passes IDN punycode (xn--) through; Unicode hosts are converted to punycode.
+function registrableName(value, tld) {
+  let host = String(value || '').trim();
+  if (!host) return null;
+  host = host.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[/?#\\]/, 1)[0];
+  const at = host.lastIndexOf('@');
+  if (at >= 0) host = host.slice(at + 1);
+  if (host.startsWith('[')) return null;
+  host = host.replace(/:\d*$/, '').toLowerCase().replace(/\.+$/, '');
+  if (/[^\x00-\x7f]/.test(host)) {
+    host = require('node:url').domainToASCII(host);
+    if (!host) return null;
+  }
+  if (!host.endsWith('.' + tld)) return null;
+  const labels = host.slice(0, -tld.length - 1).split('.');
+  const label = labels[labels.length - 1];
+  return LABEL.test(label) ? `${label}.${tld}` : null;
+}
+
 // Feeder (b): Common Crawl's web graph. Each monthly graph release publishes
 // one domain-level vertex list (`id \t reversed.domain \t hosts`, sorted by
 // the reversed name) covering every registrable domain seen in three crawls,
@@ -988,7 +1011,7 @@ module.exports = {
   ROSTER_SCHEMA, RUN_SCHEMA, STORE_QUERIES,
   observedZones, observedConfig, normalizeRosterName,
   emptyRoster, loadRoster, saveRoster, mergeIntoRoster, runFeeders,
-  createStoreFeeder, createCommonCrawlFeeder, commonCrawlGraphCandidates, zoneObservationConfig, createRateLimiter, createAuthoritativeProbe,
+  createStoreFeeder, createCommonCrawlFeeder, commonCrawlGraphCandidates, registrableName, zoneObservationConfig, createRateLimiter, createAuthoritativeProbe,
   observeNames, synthesizeSnapshot, applyObservationToRoster, readPreviousDelegations,
   tallyResults, isNewName, baselinePrevious, gateObservation, capacityEstimate,
   observedHealth, healthFile, createObservedZoneRunner, createObservedZoneSupervisor, registerObservedZoneRoutes,

@@ -254,6 +254,24 @@ test('crt.sh scraper failures carry HTTP status and a short body snippet', () =>
   assert.match(describeCrtshFailure(Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' })).message, /^ECONNRESET: socket hang up/);
 });
 
+test('registrableName keeps only the label directly under the TLD', () => {
+  const r = v => oz.registrableName(v, 'si');
+  assert.equal(r('https://www.Example.SI/path?q=1'), 'example.si');
+  assert.equal(r('http://a.b.shop.si:8080/x'), 'shop.si');
+  assert.equal(r('HTTP://user:pw@Foo.Si:443'), 'foo.si');
+  assert.equal(r('Shop.SI:80'), 'shop.si');
+  assert.equal(r('example.si./'), 'example.si');
+  assert.equal(r('https://www.xn--80ak6aa92e.si/'), 'xn--80ak6aa92e.si', 'IDN punycode passes through');
+  assert.match(r('https://www.žaba.si/'), /^xn--[a-z0-9-]+\.si$/);
+  for (const bad of ['https://example.com/a.si', 'https://si/', 'https://bad_label.si/', 'https://[::1]:80/', '', null, 'https://-x.si/']) assert.equal(r(bad), null, String(bad));
+});
+
+test('the CT log tail still gets its name reduction from the observed-zones module', () => {
+  const ctLog = require('../server/ct-log');
+  assert.deepEqual(ctLog.registrableDomain('www.Example.ai'), { domain: 'example.ai', zone: 'ai' });
+  assert.deepEqual(ctLog.registrableDomain('*.shop.example.com.ai'), { domain: 'example.com.ai', zone: 'com.ai' });
+});
+
 test('crt.sh scraper sends no date window: crt.sh ignores one and returns the same capped slice', async t => {
   const axios = require('axios');
   const { fetchDiscoveryForTLD } = require('../scrapers/crtsh');
