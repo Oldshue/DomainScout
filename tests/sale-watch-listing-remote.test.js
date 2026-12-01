@@ -449,9 +449,15 @@ test('an exchange runs in a child process with its own connection; the report re
   const names = seq(3000);
   const db = seed(new Database(file), names);
   recon.configureSaleWatchDb(db);
+  let listing = null;
   try {
     const { runDbJob } = require('../server/db-jobs');
     const run = request => runDbJob('sale-watch-listing-remote', { args: { saleWatchDbPath: file }, input: { request }, timeoutMs: 60000 });
+    // Before the lane's tables are in their own database an exchange is refused (the worker comes back): it never does the copy itself.
+    const early = await run({ worker: 'mini', claim: 10 });
+    assert.equal(early.ok, false);
+    assert.match(early.error, /not been moved to its own database yet/);
+    listing = sweep.openListingDb(file, { move: true });
     const [a, b] = await Promise.all([run({ worker: 'mini', claim: 1500 }), run({ worker: 'mini', claim: 1500 })]);
     assert.equal(a.ok, true, a.error);
     assert.equal(b.ok, true, b.error);
@@ -464,11 +470,104 @@ test('an exchange runs in a child process with its own connection; the report re
     assert.equal(done.ok, true, done.error);
     assert.equal(done.result.report.checked, 1500);
     assert.equal(done.result.lease.draining, true);
-    assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM ${sweep.TABLE} WHERE state = ${sweep.S_UNLISTED}`).get().n, 1500);
+    assert.equal(listing.prepare(`SELECT COUNT(*) AS n FROM ${sweep.TABLE} WHERE state = ${sweep.S_UNLISTED}`).get().n, 1500);
+    assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM ${sweep.TABLE} WHERE state = ${sweep.S_UNLISTED}`).get().n, 0, 'nothing is written to sale_watch.db');
+
+    // sale_watch.db held by a writer for as long as it likes (the probe wave's ingest): the pass does not wait.
+    const wave = new Database(file);
+    wave.exec('BEGIN IMMEDIATE');
+    try {
+      const t0 = Date.now();
+      const busy = await run({ worker: 'mini', report: { leaseId: b.result.lease.leaseId, results: answers(b.result.lease.names, BUY) }, claim: 10 });
+      assert.equal(busy.ok, true, busy.error);
+      assert.equal(busy.result.report.checked, 1500);
+      assert.equal(busy.result.lease.passCompleted, true);
+      assert.ok(Date.now() - t0 < 10000, `an exchange under a held sale_watch.db took ${Date.now() - t0} ms`);
+    } finally { wave.exec('ROLLBACK'); wave.close(); }
   } finally {
+    if (listing) listing.close();
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ── the lane's own database ───────────────────────────────────────────────
+
+test('the lane keeps its tables in its own database: moved out of sale_watch.db once, with the pass exactly where it was', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'listing-store-'));
+  const file = path.join(dir, 'sale_watch.db');
+  const names = [...seq(40), 'north.ai', 'south.ai', 'other.xyz', 'another.net'];
+  const old = seed(new Database(file), names);
+  recon.configureSaleWatchDb(old);
+  const t = { now: T0, listings: Object.fromEntries(names.map(n => [n, BUY])), registry: {} };
+  try {
+    // The lane ran in sale_watch.db for a while: states, a cursor mid-pass, an open flip.
+    const before = cloud(old, t);
+    await before.run({ zones: null });
+    t.now = T0 + 2 * HOUR;
+    t.listings['name005.com'] = GONE;
+    await sweep.runListingSweep(old, { client: before.client, clock: () => t.now + (before.asked.length >= 54 ? 10 * MIN : 0), budgetMs: 60000, batch: 10, zones: null, sleep: async () => {} });
+    assert.equal(meta(old, 'cursor'), 'name008.com');
+    assert.equal(flip(old, 'name005.com').status, 'pending-confirm');
+
+    const store = sweep.openListingDb(file, { move: true, zones: new Set(['com', 'ai']), clock: () => t.now });
+    try {
+      assert.equal(path.basename(store.name), 'sale_watch_listing.db');
+      assert.deepEqual(JSON.parse(meta(store, 'store_moved')), { rows: 42, skipped: 2, flips: 1, meta: old.prepare(`SELECT COUNT(*) AS n FROM ${sweep.META_TABLE}`).get().n });
+      assert.deepEqual(store.prepare(`SELECT * FROM ${sweep.TABLE} ORDER BY domain`).all(), old.prepare(`SELECT * FROM ${sweep.TABLE} WHERE domain NOT IN ('other.xyz', 'another.net') ORDER BY domain`).all(), 'every listing state came along; zones the lane does not sweep stay behind');
+      assert.deepEqual(flip(store, 'name005.com'), flip(old, 'name005.com'));
+      assert.equal(meta(store, 'cursor'), 'name008.com');
+      assert.equal(meta(store, 'universe_day'), '2026-12-01');
+      assert.equal(meta(store, 'pass_started_at'), meta(old, 'pass_started_at'));
+
+      // Moved once: a later open copies nothing, whatever sale_watch.db still holds.
+      old.prepare(`UPDATE ${sweep.TABLE} SET state = 0`).run();
+      const again = sweep.openListingDb(file, { move: true });
+      assert.equal(again.prepare(`SELECT COUNT(*) AS n FROM ${sweep.TABLE} WHERE state = ${sweep.S_BUY_NOW}`).get().n, 41);
+      again.close();
+      const quick = sweep.openListingDb(file);
+      assert.ok(quick, 'once moved, a quick open (a remote exchange) gets the store');
+      quick.close();
+
+      // The sweep goes on from the cursor in its own database; a sale is written to sale_watch.db, where the ledger reads it.
+      const c = cloud(store, t);
+      t.now = T0 + 5 * HOUR;
+      t.registry['name005.com'] = { events: [{ action: 'registration', date: '2018-07-08T10:00:00Z' }, { action: 'last changed', date: iso(T0 + 2 * HOUR) }, { action: 'expiration', date: '2027-07-08T10:00:00Z' }], statuses: [], registrar: 'GoDaddy.com, LLC', checkedAt: iso(t.now) };
+      const run = await c.run({ ledgerDb: old, zones: new Set(['com', 'ai']) });
+      assert.equal(run.flips.sold, 1);
+      assert.equal(run.passCompleted, true);
+      assert.deepEqual(c.asked.filter(n => n !== 'name005.com').sort(), [...names.slice(9, 40), 'north.ai', 'south.ai'].sort(), 'the pass resumed after the cursor it was moved with');
+      assert.equal(flip(store, 'name005.com').status, 'sold');
+      assert.equal(old.prepare(`SELECT COUNT(*) AS n FROM ${sweep.SALES_TABLE}`).get().n, 1);
+      assert.equal(store.prepare(`SELECT COUNT(*) AS n FROM ${sweep.SALES_TABLE}`).get().n, 0);
+      assert.equal(sweep.listingSale(old, 'name005.com').day, iso(T0 + 2 * HOUR).slice(0, 10));
+      assert.equal(ledger.readLedgerDaily(old, { scope: 'ledger', window: '30', verdict: 'sold', to: iso(t.now).slice(0, 10), now: t.now }).days.flatMap(d => d.rows).filter(r => r.domain === 'name005.com').length, 1);
+
+      // Health is read through sale_watch.db as before, and follows the lane to its own file.
+      sweep.recordRun(store, run, t.now);
+      const status = sweep.listingSweepStatus(old, t.now);
+      assert.deepEqual(status.store, { ownFile: true, movedAt: iso(T0 + 2 * HOUR) });
+      assert.equal(status.lastFullPassAt, iso(t.now));
+      assert.equal(status.salesFound, 1);
+      assert.equal(status.lastRunAt, iso(t.now));
+    } finally { store.close(); }
+  } finally {
+    old.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a deployment where the lane never ran starts in its own database with nothing to move', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'listing-store-new-'));
+  const file = path.join(dir, 'sale_watch.db');
+  try {
+    assert.equal(sweep.openListingDb(file), null, 'not moved yet: a quick open gets nothing');
+    const store = sweep.openListingDb(file, { move: true });
+    assert.deepEqual(JSON.parse(meta(store, 'store_moved')), { rows: 0, skipped: 0, flips: 0, meta: 0 });
+    assert.deepEqual(sweep.claimListingBatch(store, { worker: 'mini', count: 5 }), { idle: 'no-universe' });
+    store.close();
+    assert.equal(fs.existsSync(file), false, 'sale_watch.db is not created by the lane');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 // ── the standing pool of checks ───────────────────────────────────────────
