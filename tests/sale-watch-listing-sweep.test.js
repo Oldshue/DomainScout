@@ -493,7 +493,7 @@ test('the daily zone capture is the universe: every zone of the latest complete 
     io: [ns('delta.io', 'ns3.afternic.com', 'ns4.afternic.com'), ''].join('\n'),
     net: null,
   });
-  const r = await sweep.refreshListingUniverse(db, { store: first.store, prefix: first.prefix, clock: () => T0 });
+  const r = await sweep.refreshListingUniverse(db, { store: first.store, prefix: first.prefix, observedZones: [], clock: () => T0 });
   assert.deepEqual({ refreshed: r.refreshed, day: r.day, names: r.names, source: r.source }, { refreshed: true, day: '2026-11-29', names: 3, source: 'zone-snapshots' });
   assert.deepEqual(r.failed.map(f => f.zone), ['net']);
   assert.deepEqual(db.prepare(`SELECT domain FROM ${sweep.TABLE} ORDER BY domain`).all().map(x => x.domain), ['alpha.com', 'delta.io', 'gamma.com']);
@@ -501,12 +501,12 @@ test('the daily zone capture is the universe: every zone of the latest complete 
   assert.deepEqual({ day: status.universe.day, names: status.universe.names, source: status.universe.source, failedZones: status.universe.failedZones, error: status.universe.error }, { day: '2026-11-29', names: 3, source: 'zone-snapshots', failedZones: 1, error: null });
   // The unread zone is not treated as covered, so its names would not be dropped.
   assert.deepEqual(JSON.parse(db.prepare(`SELECT value FROM ${sweep.META_TABLE} WHERE key = 'universe_zones'`).get().value), ['com', 'io']);
-  assert.equal((await sweep.refreshListingUniverse(db, { store: first.store, prefix: first.prefix })).reason, 'current');
+  assert.equal((await sweep.refreshListingUniverse(db, { store: first.store, prefix: first.prefix, observedZones: [] })).reason, 'current');
 
   // The next day's capture: alpha.com is still there and keeps its listing state; gamma.com has left.
   db.prepare(`UPDATE ${sweep.TABLE} SET state = ?, listed_at = ?, listed_state = ? WHERE domain = 'alpha.com'`).run(sweep.S_BUY_NOW, T0, sweep.S_BUY_NOW);
   const next = captureStore('2026-11-30', { com: [ns('alpha.com', 'ns3.afternic.com', 'ns4.afternic.com'), ns('gamma.com', 'ada.ns.cloudflare.com'), ''].join('\n'), io: [ns('delta.io', 'ns3.afternic.com'), ''].join('\n') });
-  const second = await sweep.refreshListingUniverse(db, { store: next.store, prefix: next.prefix });
+  const second = await sweep.refreshListingUniverse(db, { store: next.store, prefix: next.prefix, observedZones: [] });
   assert.equal(second.day, '2026-11-30');
   const alpha = db.prepare(`SELECT * FROM ${sweep.TABLE} WHERE domain = 'alpha.com'`).get();
   assert.equal(alpha.state, sweep.S_BUY_NOW);
@@ -556,4 +556,28 @@ test('every read the lane and the ledger add is a primary-key or small-index rea
   assert.match(plan(`SELECT * FROM ${sweep.FLIPS_TABLE} WHERE status = 'pending-confirm' ORDER BY first_unlisted_at LIMIT 10`), /USING INDEX idx_sale_watch_listing_flips_status/);
   assert.match(plan(`SELECT day, evidence_json FROM ${sweep.SALES_TABLE} WHERE domain = 'a.com'`), /USING PRIMARY KEY/);
   assert.match(plan(`SELECT day FROM ${sweep.SALES_TABLE} WHERE day >= '2026-11-01' AND day <= '2026-11-30' AND ledger_id IS NOT NULL`), /USING INDEX idx_sale_watch_listing_sales_day/);
+});
+
+test('a zone with no published zone file joins the universe from its observed capture; a stale or missing one is reported', async () => {
+  const db = new Database(':memory:');
+  recon.ensureReconstructionSchema(db);
+  const cap = captureStore('2026-11-29', { com: [ns('alpha.com', 'ns3.afternic.com', 'ns4.afternic.com'), ''].join('\n') });
+  const body = zlib.gzipSync(Buffer.from([ns('brand.ai', 'ns1.afternic.com', 'ns2.afternic.com'), ns('built.ai', 'ada.ns.cloudflare.com'), ''].join('\n')));
+  const snapshot = { key: 'snap/observed-ai.gz', bytes: body.length, sha256: crypto.createHash('sha256').update(body).digest('hex') };
+  const inner = cap.store;
+  const extra = new Map([
+    ['snap/observed-ai.gz', body],
+    [`${cap.prefix}/observed/ai/latest.json`, Buffer.from(JSON.stringify({ tld: 'ai', day: '2026-11-28', complete: true, receipt: { tld: 'ai', snapshot } }))],
+    [`${cap.prefix}/observed/si/latest.json`, Buffer.from(JSON.stringify({ tld: 'si', day: '2026-11-20', complete: true, receipt: { tld: 'si', snapshot } }))],
+  ]);
+  const store = {
+    async get(key) { return extra.has(key) ? extra.get(key) : inner.get(key); },
+    async getStream(key) { return extra.has(key) ? Readable.from([extra.get(key)]) : inner.getStream(key); },
+  };
+  const r = await sweep.refreshListingUniverse(db, { store, prefix: cap.prefix, observedZones: ['ai', 'si', 'io', 'com'], clock: () => T0 });
+  assert.equal(r.refreshed, true);
+  assert.deepEqual(db.prepare(`SELECT domain FROM ${sweep.TABLE} ORDER BY domain`).all().map(x => x.domain), ['alpha.com', 'brand.ai']);
+  assert.deepEqual(JSON.parse(db.prepare(`SELECT value FROM ${sweep.META_TABLE} WHERE key = 'universe_zones'`).get().value), ['com', 'ai']);
+  // .si is eight days behind and .io has no observed capture: both are named, neither is treated as covered.
+  assert.deepEqual(r.failed.map(f => f.zone).sort(), ['io', 'si']);
 });
