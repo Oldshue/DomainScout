@@ -9298,7 +9298,7 @@ if (SITE_SWEEP_ENABLED) { const timer = setTimeout(() => { runSiteSweepLoop(); }
 // the name stays there, with a registry change, is a sale the departure lane
 // cannot see. The universe is refreshed from the newest stored day first.
 const LISTING_SWEEP_ENABLED = RECON_ENABLED && process.env.DOMAINSCOUT_SALE_WATCH_LISTING_SWEEP !== '0';
-const LISTING_SWEEP_CONCURRENCY = Math.max(1, Math.min(4096, parseInt(process.env.DOMAINSCOUT_SALE_WATCH_LISTING_SWEEP_CONCURRENCY || '1024', 10) || 1024));
+const LISTING_SWEEP_CONCURRENCY = Math.max(1, Math.min(4096, parseInt(process.env.DOMAINSCOUT_SALE_WATCH_LISTING_SWEEP_CONCURRENCY || '256', 10) || 256));
 async function runListingSweepLoop() {
   let universeCheckedAt = 0;
   for (;;) {
