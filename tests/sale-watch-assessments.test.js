@@ -828,8 +828,8 @@ test('one drained window walk per version is enough: without the marker the next
 
 test('the steady-state window list is driven by the dirty index and never walks candidates by departure day', () => {
   const db = buildDb();
-  const plan = db.prepare(`EXPLAIN QUERY PLAN ${store.steadyWindowListSql()}`).all({ from: '2026-09-28', cap: 10 }).map(r => r.detail);
-  assert.match(plan[0], /^SCAN a USING COVERING INDEX idx_sale_watch_assessments_dirty/);
+  const plan = db.prepare(`EXPLAIN QUERY PLAN ${store.steadyWindowListSql()}`).all({ from: '2026-09-28', after: '', upTo: '\uffff' }).map(r => r.detail);
+  assert.match(plan[0], /^(SCAN|SEARCH) a USING COVERING INDEX idx_sale_watch_assessments_dirty/);
   assert.match(plan[1], /^SEARCH c USING INDEX sqlite_autoindex_sale_watch_candidates_1 \(domain=\?\)/);
   assert.equal(plan.length, 2);
 });

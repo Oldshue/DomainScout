@@ -118,6 +118,8 @@ const DAY_MS = 86400000;
 const PRIORITY_DAYS = 7;
 const PRIORITY_INTERVAL_MS = 120000;
 const PRIORITY_RUN_MS = 300000;
+/** Up to this many dirty rows the seller-departure queue is listed from the dirty index. */
+const DIRTY_DRIVEN_MAX = 20000;
 const SOLD_RULE_DAYS = 30;
 const SOLD_RULE_RUN_MS = 240000;
 const SOLD_RULE_BATCH = 25;
@@ -815,7 +817,9 @@ async function drainQueue(db, { select, cursorOf, initial, now, batch, limit, on
       try { await onSlice(); } catch (_) { /* between-slice work never ends the drain */ }
       totals.sliceMark = totals.examined;
     }
-    if (keys.length < take) { exhausted = true; break; }
+    // A spanned select (spannedWindowSelect) reads one bounded stretch of the
+    // window per statement: a short page ends that stretch, not the queue.
+    if (keys.length < take && select.exhausted !== false) { exhausted = true; break; }
     // A time-boxed queue stops here and is resumed from its saved position.
     if (until && until()) break;
     // The seller-departure queues, every PRIORITY_INTERVAL_MS of a longer drain.
@@ -839,6 +843,68 @@ async function drainQueue(db, { select, cursorOf, initial, now, batch, limit, on
     try { onProgress({ phase, indexed: stat.written, examined, ms, rowsPerSec: stat.rowsPerSec, done: true }); } catch (_) { /* never fails the pass */ }
   }
   return exhausted;
+}
+
+// Rows of the window one statement may walk (WINDOW_SPAN_ROWS index entries).
+// 2026-12-02 production: with nearly every window row already current, one
+// window statement walked all 2.4 million rows to find its next page:
+// `bulk-window: 0 examined ... 2878657ms`. For those 48 minutes the worker
+// could not run the seller-departure queues (the tick fires between
+// statements) and its read snapshot kept the WAL from being checkpointed while
+// the wave wrote (pid 1 held read mark 13,633 of 440,836 frames; the -wal file
+// stood at 1.7 GB, and at 20.9 GB the day before).
+// Production, cold cache, newest day: one 20,000-row stretch that found
+// nothing took 71 s (3.5 ms a row, the evidence is read to test it); 5,000
+// rows keep a statement under about 20 s.
+const WINDOW_SPAN_ROWS = 5000;
+
+/**
+ * A window walk cut into stretches of `span` rows. `statement` is the window
+ * select with two more binds (@loDay, @loRid: the stretch's lower end,
+ * inclusive); the stretch ends come from the candidate keys' window index
+ * (index-only, no candidate row is read to find them). Each .all() runs one
+ * statement over at most one stretch, so no statement, and no read snapshot,
+ * outlives a stretch however few rows need work. `exhausted` is false until
+ * the last stretch has returned a short page. Without the candidate keys
+ * (first boot) the walk is one stretch, as before.
+ */
+function spannedWindowSelect(db, statement, { from, span = WINDOW_SPAN_ROWS } = {}) {
+  const keys = require('./sale-watch-candidate-keys');
+  let ready = false;
+  try { ready = keys.candidateKeysReady(db); } catch (_) { ready = false; }
+  const bottom = { day: from, rid: -1 };
+  const boundary = ready ? db.prepare(`SELECT k.exit_observed_day AS day, k.rid AS rid
+    FROM ${keys.TABLE} k INDEXED BY idx_${keys.TABLE}_window
+    WHERE k.exit_observed_day >= @from AND (k.exit_observed_day, k.rid) < (@day, @rid)
+    ORDER BY k.exit_observed_day DESC, k.rid DESC LIMIT 1 OFFSET @skip`) : null;
+  const size = Math.max(1, Math.floor(Number(span)) || WINDOW_SPAN_ROWS);
+  let lo = null; // lower end of the current stretch
+  let final = false;
+  let stretchDone = true;
+  const select = {
+    exhausted: false,
+    spans: 0,
+    all(params) {
+      let hi = { day: params.day, rid: params.rid };
+      if (stretchDone) {
+        // The next stretch starts where the last one ended (or at the walk's start).
+        if (lo) hi = lo;
+        const next = boundary ? boundary.get({ from, day: hi.day, rid: hi.rid, skip: size - 1 }) : null;
+        final = !next;
+        lo = next ? { day: next.day, rid: next.rid } : bottom;
+        select.spans += 1;
+        select.hi = hi;
+      } else if (select.hi && (params.day > select.hi.day || (params.day === select.hi.day && params.rid > select.hi.rid))) {
+        // The caller's position is still above this stretch (nothing was returned from the ones before).
+        hi = select.hi;
+      }
+      const rows = statement.all({ ...params, day: hi.day, rid: hi.rid, loDay: lo.day, loRid: lo.rid });
+      stretchDone = rows.length < params.take;
+      select.exhausted = stretchDone && final;
+      return rows;
+    },
+  };
+  return select;
 }
 
 /** The window marker { version, windowDays, from, completeAt }, or null. Read-only. */
@@ -947,12 +1013,37 @@ function windowWalked(db) {
   }
 }
 
-// The steady-state window list (binds @from, @cap), unordered: the caller sorts.
+// One page of the steady-state window list (binds @from and the dirty-index range @after < domain <= @upTo), unordered: the caller sorts.
 function steadyWindowListSql() {
   return `SELECT a.domain AS domain, c.exit_observed_day AS day, c.rowid AS rid,
       CASE WHEN ${noEvidenceSql('c')} THEN 1 ELSE 0 END AS noev
     FROM ${TABLE} a INDEXED BY idx_${TABLE}_dirty CROSS JOIN sale_watch_candidates c ON c.domain = a.domain
-    WHERE a.dirty = 1 AND ${windowSql('c')} LIMIT @cap`;
+    WHERE a.dirty = 1 AND a.domain > @after AND a.domain <= @upTo AND ${windowSql('c')}`;
+}
+// Dirty rows one steady-list statement reads (each is a candidate looked up by
+// primary key, about 10 ms on a cold cache: 2,000 keep a statement near 20 s).
+const STEADY_LIST_PAGE = 2000;
+
+/**
+ * The steady-state window list, read in pages of the dirty index so no
+ * statement (and no read snapshot) spans the whole backlog: up to `cap` rows
+ * { domain, day, rid, noev }, unordered. `complete` is false when the cap cut it.
+ */
+async function steadyWindowList(db, { from, cap = STEADY_WINDOW_LIST, page = STEADY_LIST_PAGE } = {}) {
+  const ends = db.prepare(`SELECT domain FROM ${TABLE} INDEXED BY idx_${TABLE}_dirty WHERE dirty = 1 AND domain > @after ORDER BY domain LIMIT 1 OFFSET @skip`);
+  const last = db.prepare(`SELECT MAX(domain) AS domain FROM ${TABLE} INDEXED BY idx_${TABLE}_dirty WHERE dirty = 1 AND domain > @after`);
+  const read = db.prepare(steadyWindowListSql());
+  const size = Math.max(1, Math.floor(Number(page)) || STEADY_LIST_PAGE);
+  const listed = [];
+  let after = '';
+  for (;;) {
+    const end = ends.get({ after, skip: size - 1 }) || last.get({ after });
+    if (!end || end.domain == null) return { listed, complete: true };
+    for (const row of read.all({ from, after, upTo: end.domain })) listed.push(row);
+    after = end.domain;
+    if (listed.length >= cap) return { listed, complete: false };
+    await require('./sale-watch-yield').yieldBetweenTransactions();
+  }
 }
 
 /** The sold-rule pass's saved state { rule, day, domain, done, at, examined, startedAt }, or null. Read-only. */
@@ -996,10 +1087,26 @@ async function runSellerPriority(db, common, { soldRuleMs = SOLD_RULE_RUN_MS, pr
     const from = dayMinus(today, PRIORITY_DAYS);
     const stop = Date.now() + priorityMs;
     const before = common.totals.examined;
+    // With a small dirty backlog the queue is listed from the dirty rows (each
+    // looked up in the narrow keys), not by walking a week of seller keys to
+    // ask each whether it is dirty: production 2026-12-02, `assess-departures:
+    // 1 examined ... 81106ms`, every two minutes, for one row.
+    let select = null;
+    try {
+      const dirty = db.prepare(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM ${TABLE} INDEXED BY idx_${TABLE}_dirty WHERE dirty = 1 LIMIT ${DIRTY_DRIVEN_MAX + 1})`).get().n;
+      if (dirty <= DIRTY_DRIVEN_MAX) {
+        const listed = db.prepare(`SELECT a.domain AS domain, k.exit_observed_day AS day, 0 AS noev
+          FROM ${TABLE} a INDEXED BY idx_${TABLE}_dirty CROSS JOIN ${keys.TABLE} k ON k.domain = a.domain
+          WHERE a.dirty = 1 AND ${keys.keySellerSql('k')} AND k.exit_observed_day >= @from`).all({ from });
+        listed.sort((x, y) => (x.day === y.day ? (x.domain < y.domain ? 1 : -1) : (x.day < y.day ? 1 : -1)));
+        let position = 0;
+        select = { all: ({ take }) => { const page = listed.slice(position, position + take); position += page.length; return page; } };
+      }
+    } catch (_) { select = null; }
     await drainQueue(db, {
       ...quiet, phase: 'assess-departures', until: () => Date.now() >= stop,
       initial: { ...top, from }, cursorOf: k => ({ day: k.day, domain: k.domain, from }),
-      select: sellerQueueSelect(db, `EXISTS (SELECT 1 FROM ${TABLE} a INDEXED BY idx_${TABLE}_dirty WHERE a.dirty = 1 AND a.domain = k.domain)`),
+      select: select || sellerQueueSelect(db, `EXISTS (SELECT 1 FROM ${TABLE} a INDEXED BY idx_${TABLE}_dirty WHERE a.dirty = 1 AND a.domain = k.domain)`),
     });
     out.departures = common.totals.examined - before;
   }
@@ -1056,6 +1163,7 @@ async function runSellerPriority(db, common, { soldRuleMs = SOLD_RULE_RUN_MS, pr
 async function ensureStoredAssessments(db, {
   now = new Date(), batch = DEFAULT_BATCH, limit = Infinity, onBatch = null, onProgress = null,
   windowDays = DEFAULT_WINDOW_DAYS, windowOnly = false, log = undefined, onSlice = null, sliceRows = DEFAULT_SLICE_ROWS,
+  windowSpanRows = WINDOW_SPAN_ROWS,
 } = {}) {
   await yieldToEventLoop();
   const nowDate = new Date(now || Date.now());
@@ -1115,13 +1223,13 @@ async function ensureStoredAssessments(db, {
     // CROSS JOIN pins the dirty index as the outer loop and the sort happens
     // here: with ORDER BY on the candidate columns the planner walked the
     // candidates window by departure day instead (the very scan this avoids).
-    const listed = db.prepare(steadyWindowListSql()).all({ from, cap: STEADY_WINDOW_LIST });
+    const { listed, complete: listComplete } = await steadyWindowList(db, { from });
     listed.sort((x, y) => (x.day === y.day ? y.rid - x.rid : (x.day < y.day ? 1 : -1)));
     let position = 0;
     windowDone = await drainQueue(db, {
       ...common, phase: 'assess-window-dirty', initial: {}, cursorOf: () => ({}),
       select: { all: ({ take }) => { const page = listed.slice(position, position + take); position += page.length; return page; } },
-    }) && listed.length < STEADY_WINDOW_LIST;
+    }) && listComplete;
     // Steady by the walk mark alone: the marker that lets windowed reads use
     // the stored rows is still owed. Its count is tried once the backlog is
     // small enough for it to pass.
@@ -1137,8 +1245,11 @@ async function ensureStoredAssessments(db, {
     const windowSelect = (extra = '') => db.prepare(`SELECT c.rowid AS rid, c.exit_observed_day AS day, c.domain AS domain,
         CASE WHEN ${noEvidenceSql('c')} THEN 1 ELSE 0 END AS noev
         FROM sale_watch_candidates c LEFT JOIN ${TABLE} a ON a.domain = c.domain
-        WHERE ${windowSql('c')} AND (c.exit_observed_day, c.rowid) < (@day, @rid) AND ${needsAssessmentSql('a')} ${extra}
+        WHERE ${windowSql('c')} AND (c.exit_observed_day, c.rowid) < (@day, @rid) AND (c.exit_observed_day, c.rowid) >= (@loDay, @loRid)
+          AND ${needsAssessmentSql('a')} ${extra}
         ORDER BY c.exit_observed_day DESC, c.rowid DESC LIMIT @take`);
+    // One bounded stretch of the window per statement (see WINDOW_SPAN_ROWS).
+    const spanned = statement => spannedWindowSelect(db, statement, { from, span: windowSpanRows });
     // 1. high-signal window rows first (see highSignalSql), newest departure
     // first. Once the narrow candidate keys are backfilled this walks the
     // partial signal index (no candidates scan, no evidence JSON parsing);
@@ -1151,7 +1262,7 @@ async function ensureStoredAssessments(db, {
           WHERE ${keys.keySignalSql('k')} AND k.exit_observed_day >= @from AND (k.exit_observed_day, k.rid) < (@day, @rid)
             AND ${needsAssessmentSql('a')}
           ORDER BY k.exit_observed_day DESC, k.rid DESC LIMIT @take`)
-      : windowSelect(`AND ${highSignalSql('c', 'a')}`);
+      : spanned(windowSelect(`AND ${highSignalSql('c', 'a')}`));
     const saved = signalCursor(db);
     const resumed = saved ? { day: saved.day, rid: saved.rid, from, version: VERSION } : null;
     totals.signalResumedFrom = resumed ? { day: resumed.day, rid: resumed.rid } : null;
@@ -1176,14 +1287,14 @@ async function ensureStoredAssessments(db, {
       ...common, batch: Math.max(size, BULK_BATCH), phase: 'bulk-window',
       initial: { day: '￿', rid: Number.MAX_SAFE_INTEGER, from, version: VERSION },
       cursorOf: k => ({ day: k.day, rid: k.rid, from, version: VERSION }),
-      select: windowSelect(`AND ${noEvidenceSql('c')}`),
+      select: spanned(windowSelect(`AND ${noEvidenceSql('c')}`)),
     });
     // 1b. every remaining window row through the adjudicator.
     windowDone = await drainQueue(db, {
       ...common, phase: 'assess-window',
       initial: { day: '￿', rid: Number.MAX_SAFE_INTEGER, from, version: VERSION },
       cursorOf: k => ({ day: k.day, rid: k.rid, from, version: VERSION }),
-      select: windowSelect(),
+      select: spanned(windowSelect()),
     });
     // Rows a concurrent writer re-dirtied stay dirty and keep serving their
     // previous assessment; the marker tolerates up to 0.5% of the window.
@@ -1499,7 +1610,7 @@ module.exports = {
   META_WINDOW,
   META_SIGNAL_CURSOR,
   META_PROGRESS,
-  META_SOLD_RULE, CAN_CHANGE, PRIORITY_DAYS, SOLD_RULE_DAYS,
+  META_SOLD_RULE, CAN_CHANGE, PRIORITY_DAYS, SOLD_RULE_DAYS, WINDOW_SPAN_ROWS, spannedWindowSelect,
   soldRuleState, runSellerPriority, departureCohortLookup,
   rebuildProgress,
   signalCursor,
@@ -1512,6 +1623,7 @@ module.exports = {
   writeNoEvidence,
   windowCoverage,
   steadyWindowListSql,
+  steadyWindowList,
   recordWindowMarker,
   windowMarker, windowWalked,
   storedWindowReady,

@@ -3679,7 +3679,57 @@ function checkpointWal(db, { mode = 'TRUNCATE' } = {}) {
   }
 }
 
+/**
+ * WAL upkeep for a connection that writes all day (the indexer worker). The
+ * wave truncates the WAL at its stage boundaries, but only while a wave runs,
+ * and only when no reader is in the log at that instant (2026-12-01: `busy 1`
+ * on nine waves in a row while the file went from 2 GB to 20.9 GB). Returns a
+ * function to call between transactions: at most every `everyMs` it looks at
+ * the -wal file and, when it is over `overBytes`, runs a PASSIVE checkpoint
+ * (never takes the write lock) and then, only if that copied the whole log,
+ * a TRUNCATE with a short busy timeout so a reader in the log costs the
+ * writers `truncateWaitMs` at most. Each attempt is returned (and logged when
+ * the file shrank, or when it has been over the bound for `warnAfterMs`).
+ */
+function createWalKeeper(db, {
+  everyMs = 60000, overBytes = SALE_WATCH_JOURNAL_SIZE_LIMIT * 2, truncateWaitMs = 1500, busyTimeoutMs = 15000,
+  warnAfterMs = 15 * 60000, now = Date.now, log = console, label = 'indexer',
+} = {}) {
+  let lastAt = 0;
+  let overSince = null;
+  let warnedAt = 0;
+  const keep = () => {
+    const t = now();
+    if (t - lastAt < everyMs) return null;
+    lastAt = t;
+    if (!db || db.inTransaction) return null;
+    const beforeBytes = walFileBytes(db);
+    if (beforeBytes == null || beforeBytes <= overBytes) { overSince = null; return { beforeBytes, afterBytes: beforeBytes, skipped: true }; }
+    if (overSince == null) overSince = t;
+    const passive = checkpointWal(db, { mode: 'PASSIVE' });
+    let result = passive;
+    if (passive && !passive.error && passive.log === passive.checkpointed) {
+      try { db.pragma(`busy_timeout = ${Math.max(0, Math.floor(truncateWaitMs))}`); } catch (_) { /* keep the timeout */ }
+      try { result = checkpointWal(db, { mode: 'TRUNCATE' }); } finally {
+        try { db.pragma(`busy_timeout = ${Math.max(0, Math.floor(busyTimeoutMs))}`); } catch (_) { /* keep the timeout */ }
+      }
+    }
+    const afterBytes = walFileBytes(db);
+    if (afterBytes != null && afterBytes <= overBytes) {
+      if (log) { try { log.log(`[SaleWatchWal] ${label}: wal ${beforeBytes} B -> ${afterBytes} B (${result.mode})`); } catch (_) { /* advisory */ } }
+      overSince = null;
+    } else if (t - overSince >= warnAfterMs && t - warnedAt >= warnAfterMs) {
+      warnedAt = t;
+      // log > checkpointed: a reader's snapshot is older than the end of the log.
+      if (log) { try { log.warn(`[SaleWatchWal] ${label}: wal ${afterBytes} B for ${Math.round((t - overSince) / 60000)} min; ${passive && passive.log !== passive.checkpointed ? `a reader holds frame ${passive.checkpointed} of ${passive.log}` : `log copied, a reader is still in it (${result.mode} busy ${result.busy})`}`); } catch (_) { /* advisory */ } }
+    }
+    return { ...result, passive, afterBytes };
+  };
+  return keep;
+}
+
 module.exports = {
+  createWalKeeper,
   ensureReconstructionSchema,
   isLockError,
   withLockRetry,
