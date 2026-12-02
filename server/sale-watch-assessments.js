@@ -277,6 +277,11 @@ function ensureAssessmentSchema(db) {
     // The candidate-delete trigger below removes the ledger row, so the ledger tables exist first.
     ledger.ensureLedgerSchema(db);
     db.exec(ddl);
+    // stamp: the assessed_at of the write that placed the row in its view
+    // (metadata-only ALTER; rows written before it read NULL = "not rewritten
+    // since"). The daily snapshot reads it from this narrow table to know
+    // which rows changed without touching a stored assessment.
+    if (!db.prepare(`PRAGMA table_info(${VIEWS_TABLE})`).all().some(col => col.name === 'stamp')) db.exec(`ALTER TABLE ${VIEWS_TABLE} ADD COLUMN stamp TEXT`);
   };
   if (db.inTransaction) run();
   else db.transaction(run).immediate();
@@ -537,7 +542,15 @@ const statementCache = new WeakMap();
 function statementsFor(db) {
   let s = statementCache.get(db);
   if (!s) {
+    // Every writer stamps its view rows (see ensureAssessmentSchema). A handle
+    // whose schema predates the column gains it here, so no writer can leave a
+    // rewritten row unstamped; if the column cannot be added the write still
+    // goes through without it.
+    let stamped = viewsHaveStamp(db);
+    if (!stamped) { try { db.exec(`ALTER TABLE ${VIEWS_TABLE} ADD COLUMN stamp TEXT`); stamped = true; } catch (_) { stamped = viewsHaveStamp(db); } }
+    const addViewStamped = stamped;
     s = {
+      addViewStamped,
       selectRows: db.prepare(candidateSelectSql()),
       fingerprint: db.prepare(`SELECT ${INPUT_KEYS_SQL} FROM sale_watch_candidates WHERE domain = ?`),
       upsert: db.prepare(`INSERT INTO ${TABLE} (domain, version, assessed_at, refresh_at, dirty, eligible, tier, classification, report_date, evidence_rank, rationale, assessment_json, transfer_json, views, ledger_id)
@@ -549,7 +562,9 @@ function statementsFor(db) {
       ledgerId: db.prepare(`SELECT ledger_id AS id FROM ${TABLE} WHERE domain = ?`),
       clearLedgerMany: db.prepare(`DELETE FROM ${ledger.TABLE} WHERE id IN (SELECT ledger_id FROM ${TABLE} WHERE domain IN (SELECT value FROM json_each(?)) AND ledger_id IS NOT NULL)`),
       clearViews: db.prepare(`DELETE FROM ${VIEWS_TABLE} WHERE domain = ?`),
-      addView: db.prepare(`INSERT OR REPLACE INTO ${VIEWS_TABLE} (view, report_date, evidence_rank, dlen, domain) VALUES (?, ?, ?, ?, ?)`),
+      addView: db.prepare(stamped
+        ? `INSERT OR REPLACE INTO ${VIEWS_TABLE} (view, report_date, evidence_rank, dlen, domain, stamp) VALUES (?, ?, ?, ?, ?, ?)`
+        : `INSERT OR REPLACE INTO ${VIEWS_TABLE} (view, report_date, evidence_rank, dlen, domain) VALUES (?, ?, ?, ?, ?)`),
       drop: db.prepare(`DELETE FROM ${TABLE} WHERE domain = ?`),
       noEvidenceDomains: db.prepare(`SELECT c.domain AS domain FROM sale_watch_candidates c
         WHERE c.domain IN (SELECT value FROM json_each(@keys)) AND ${populationSql('c')} AND ${noEvidenceSql('c')}`),
@@ -612,7 +627,10 @@ function assessDomains(db, domains, { now = new Date(), onBatch = null } = {}) {
         rationale: record.rationale, assessmentJson: record.assessmentJson, transferJson: record.transferJson, views: record.views.join(','),
       });
       s.clearViews.run(record.domain);
-      for (const view of record.views) s.addView.run(view, record.orderDate, record.orderRank, record.domain.length, record.domain);
+      for (const view of record.views) {
+        if (s.addViewStamped) s.addView.run(view, record.orderDate, record.orderRank, record.domain.length, record.domain, assessedAt);
+        else s.addView.run(view, record.orderDate, record.orderRank, record.domain.length, record.domain);
+      }
       written += 1;
     }
     if (onBatch) onBatch(db);
@@ -1437,6 +1455,87 @@ function viewSearchMatches(db, { view, cutoff = null, needle }) {
   return matched;
 }
 
+// Names per hydration statement: small enough that one statement is a few
+// seconds of cold reads at worst (so a deadline is honoured between chunks and
+// no read snapshot is held long), large enough to keep statement overhead low.
+const HYDRATE_CHUNK = 25;
+
+// Match lists of recent searches, per database handle (see searchCacheMs).
+const SEARCH_CACHE_MAX = 8;
+const searchMatchCaches = new WeakMap();
+function cachedSearchMatches(db, key, maxAgeMs) {
+  const cache = searchMatchCaches.get(db);
+  const hit = cache && cache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > maxAgeMs) { cache.delete(key); return null; }
+  return hit.value;
+}
+function rememberSearchMatches(db, key, value) {
+  let cache = searchMatchCaches.get(db);
+  if (!cache) { cache = new Map(); searchMatchCaches.set(db, cache); }
+  cache.delete(key);
+  cache.set(key, { at: Date.now(), value });
+  while (cache.size > SEARCH_CACHE_MAX) cache.delete(cache.keys().next().value);
+}
+
+/**
+ * The full stored ledger entry of each given domain (candidate evidence, the
+ * stored assessment, the last 8 observations): Map domain -> entry. Primary-
+ * key reads only; a domain without a stored assessment or candidate is absent.
+ */
+function hydrateStoredEntries(db, domains) {
+  const out = new Map();
+  if (!domains.length) return out;
+  const rows = db.prepare(`
+    SELECT a.domain AS domain, c.state, c.next_probe_at, c.first_seen_day, c.updated_at, c.probe_count, c.outcome_tier, c.exit_observed_day, c.evidence_json,
+      a.version AS a_version, a.tier AS a_tier, a.classification AS a_classification, a.report_date AS a_report_date, a.rationale AS a_rationale,
+      a.assessment_json AS a_assessment, a.transfer_json AS a_transfer
+    FROM json_each(@domains) j
+    JOIN ${TABLE} a ON a.domain = j.value
+    JOIN sale_watch_candidates c ON c.domain = a.domain
+    WHERE ${populationSql('c')}`).all({ domains: JSON.stringify(domains) });
+  const observations = db.prepare('SELECT observed_at, kind, evidence_json FROM sale_watch_observations WHERE domain = ? ORDER BY observed_at DESC LIMIT 8');
+  for (const row of rows) {
+    const evidence = parseJson(row.evidence_json, {}) || {};
+    const base = candidateEntry(row, evidence);
+    const transfer = parseJson(row.a_transfer, null);
+    out.set(row.domain, {
+      ...base,
+      tier: row.a_tier,
+      classification: row.a_classification,
+      rationale: row.a_rationale || '',
+      reportDate: row.a_report_date || null,
+      assessment: parseJson(row.a_assessment, null),
+      discovery: base.discovery ? (transfer ? { ...base.discovery, transferEvidence: transfer } : base.discovery) : null,
+      reconstruction: {
+        state: row.state,
+        nextProbeAt: row.next_probe_at,
+        observations: observations.all(row.domain).reverse().map(o => ({ at: o.observed_at, kind: o.kind, ...parseJson(o.evidence_json, {}) })),
+      },
+      storedAssessment: row.a_version || VERSION,
+    });
+  }
+  return out;
+}
+
+/** True when the views table carries the stamp column (see ensureAssessmentSchema). */
+function viewsHaveStamp(db) {
+  try { return db.prepare(`PRAGMA table_info(${VIEWS_TABLE})`).all().some(col => col.name === 'stamp'); } catch (_) { return false; }
+}
+
+/**
+ * The narrow keys of one view between two report dates (inclusive), in display
+ * order: [{ domain, reportDate, stamp }]. One range of the views primary key;
+ * never touches a stored assessment. stamp is null on a store without the
+ * column or for a row not rewritten since the column was added.
+ */
+function readViewKeys(db, { view, from, to, limit = 200000 } = {}) {
+  const stamp = viewsHaveStamp(db) ? 'v.stamp' : 'NULL';
+  return db.prepare(`SELECT v.domain AS domain, v.report_date AS reportDate, ${stamp} AS stamp FROM ${VIEWS_TABLE} v
+    WHERE v.view = @view AND v.report_date >= @from AND v.report_date <= @to
+    ORDER BY v.report_date DESC, v.evidence_rank ASC, v.dlen ASC, v.domain ASC LIMIT @limit`).all({ view, from, to, limit });
+}
+
 /**
  * Reads one ledger page straight from the stored assessment, in display order
  * (reportDate DESC, evidenceRank, domain length, domain), via the
@@ -1445,9 +1544,10 @@ function viewSearchMatches(db, { view, cutoff = null, needle }) {
  * assesses. Returns { status: 'pending' } only when no stored assessment
  * exists yet (first boot), else { status: 'ready', entries, version }.
  */
-function readStoredLedgerEntries(db, { view = 'all', q = '', after = null, limit = 1000, offset = 0, days = null, now, searchDriving = null } = {}) {
+function readStoredLedgerEntries(db, { view = 'all', q = '', after = null, limit = 1000, offset = 0, days = null, now, searchDriving = null, budgetMs = null, searchCacheMs = 0 } = {}) {
   // A windowed read (days) is served once the window-first stage has stored
   // every departure in that window, before the whole-table pass completes.
+  const started = Date.now();
   if (!storedAssessmentsReady(db) && !storedWindowReady(db, { days, now })) return { status: 'pending', entries: [] };
   const v = SALE_VIEWS.includes(view) ? view : 'all';
   const params = { view: v, limit: Math.max(1, Math.floor(Number(limit) || 1)), offset: Math.max(0, Math.floor(Number(offset) || 0)) };
@@ -1474,11 +1574,22 @@ function readStoredLedgerEntries(db, { view = 'all', q = '', after = null, limit
     // searchDriving ('view' | 'index') pins the driving side (tests and
     // equivalence checks); the default follows the bounded count.
     if (searchDriving === 'view' || searchDriving === 'index') searchStrategy = { ...searchStrategy, driving: searchDriving, pinned: true };
+    // searchCacheMs: the match list of one (view, window, q) is kept in this
+    // process that long, so the pages after the first skip the match pass.
+    // 2026-12-02, production, q=agent (13,428 matches): 15.8 s for the search
+    // index pass on a cold file, on every page of the same search.
+    const cacheKey = JSON.stringify([v, params.cutoff || null, needle, searchStrategy.driving]);
+    const cacheMs = Number(searchCacheMs) > 0 ? Number(searchCacheMs) : 0;
+    const cached = cacheMs ? cachedSearchMatches(db, cacheKey, cacheMs) : null;
     if (searchStrategy.driving === 'view') {
-      params.matched = JSON.stringify(viewSearchMatches(db, { view: v, cutoff: params.cutoff || null, needle }));
+      const matched = cached ? cached.matched : viewSearchMatches(db, { view: v, cutoff: params.cutoff || null, needle });
+      if (cacheMs && !cached) rememberSearchMatches(db, cacheKey, { matched });
+      params.matched = JSON.stringify(matched);
       where.push('v.domain IN (SELECT value FROM json_each(@matched))');
     } else {
-      const found = indexSearchMatches(db, { view: v, needle });
+      const found = cached || indexSearchMatches(db, { view: v, needle });
+      if (cacheMs && !cached) rememberSearchMatches(db, cacheKey, found);
+      if (cached) searchStrategy = { ...searchStrategy, matchesCached: true };
       params.matched = JSON.stringify(found.matched);
       const clauses = ['v.domain IN (SELECT value FROM json_each(@matched))'];
       if (found.lookup) viewIndex = ` INDEXED BY idx_${VIEWS_TABLE}_domain`;
@@ -1487,51 +1598,40 @@ function readStoredLedgerEntries(db, { view = 'all', q = '', after = null, limit
       searchStrategy = { ...searchStrategy, matches: found.matched.length, read: found.lookup ? 'domain-index' : 'view-walk' };
     }
   }
-  // A search read through the domain index picks its page from the narrow
-  // view rows first (order and cursor are all there), so only the page's rows
-  // are joined to the stored assessments and candidates. Joining every match
-  // before the LIMIT cost two cold primary-key reads per match.
-  let pageOnly = false;
-  if (viewIndex) {
-    const page = db.prepare(`SELECT v.domain AS domain FROM ${VIEWS_TABLE} v${viewIndex}
-      WHERE ${where.filter(clause => clause !== populationSql('c')).join(' AND ')}
-      ORDER BY v.report_date DESC, v.evidence_rank ASC, v.dlen ASC, v.domain ASC
-      LIMIT @limit OFFSET @offset`).all(params).map(row => row.domain);
-    params.page = JSON.stringify(page);
-    where.push('v.domain IN (SELECT value FROM json_each(@page))');
-    pageOnly = true;
-  }
-  const rows = db.prepare(`
-    SELECT v.domain AS domain, c.state, c.next_probe_at, c.first_seen_day, c.updated_at, c.probe_count, c.outcome_tier, c.exit_observed_day, c.evidence_json,
-      a.version AS a_version, a.tier AS a_tier, a.classification AS a_classification, a.report_date AS a_report_date, a.rationale AS a_rationale,
-      a.assessment_json AS a_assessment, a.transfer_json AS a_transfer
-    FROM ${VIEWS_TABLE} v${viewIndex}
-    JOIN ${TABLE} a ON a.domain = v.domain
-    JOIN sale_watch_candidates c ON c.domain = v.domain
-    WHERE ${where.join(' AND ')}
+  // The page is picked from the narrow view rows first (order and cursor are
+  // all there), then only the page's rows are read from the stored
+  // assessments, candidates and observations, HYDRATE_CHUNK names at a time.
+  // 2026-12-02, production: each of those rows is 20-65 ms of cold reads on
+  // the 52 GB file (two primary-key lookups with overflow pages, plus the
+  // observation lookups), so a 1,000-row page took 24-83 s against a 20 s
+  // lane deadline and more than half of the requests failed. With budgetMs the
+  // read stops hydrating at the deadline and answers the rows it has, in
+  // display order, with partial: true; the caller continues from the last row
+  // by cursor. At least one chunk is always read. The deadline counts from the
+  // start of the read, so a slow match pass leaves less for the rows.
+  const keyRows = db.prepare(`SELECT v.domain AS domain, v.report_date AS date, v.evidence_rank AS rank FROM ${VIEWS_TABLE} v${viewIndex}
+    WHERE ${where.filter(clause => clause !== populationSql('c')).join(' AND ')}
     ORDER BY v.report_date DESC, v.evidence_rank ASC, v.dlen ASC, v.domain ASC
-    LIMIT @limit OFFSET ${pageOnly ? '0' : '@offset'}`).all(params);
-  const observations = db.prepare('SELECT observed_at, kind, evidence_json FROM sale_watch_observations WHERE domain = ? ORDER BY observed_at DESC LIMIT 8');
-  const entries = rows.map(row => {
-    const evidence = parseJson(row.evidence_json, {}) || {};
-    const base = candidateEntry(row, evidence);
-    const transfer = parseJson(row.a_transfer, null);
-    return {
-      ...base,
-      tier: row.a_tier,
-      classification: row.a_classification,
-      rationale: row.a_rationale || '',
-      reportDate: row.a_report_date || null,
-      assessment: parseJson(row.a_assessment, null),
-      discovery: base.discovery ? (transfer ? { ...base.discovery, transferEvidence: transfer } : base.discovery) : null,
-      reconstruction: {
-        state: row.state,
-        nextProbeAt: row.next_probe_at,
-        observations: observations.all(row.domain).reverse().map(o => ({ at: o.observed_at, kind: o.kind, ...parseJson(o.evidence_json, {}) })),
-      },
-      storedAssessment: row.a_version || VERSION,
-    };
-  });
+    LIMIT @limit OFFSET @offset`).all(params);
+  const keys = keyRows.map(row => row.domain);
+  const budget = Number(budgetMs);
+  const deadline = Number.isFinite(budget) && budget > 0 ? started + budget : null;
+  const entries = [];
+  let partial = false;
+  let read = 0;
+  for (let i = 0; i < keys.length; i += HYDRATE_CHUNK) {
+    if (i > 0 && deadline !== null && Date.now() >= deadline) { partial = true; break; }
+    const chunk = keys.slice(i, i + HYDRATE_CHUNK);
+    const byDomain = hydrateStoredEntries(db, chunk);
+    for (const domain of chunk) { const entry = byDomain.get(domain); if (entry) entries.push(entry); }
+    read += chunk.length;
+  }
+  // order: the store's own position of every key read, [domain, date, rank],
+  // in read order. A cursor made from the last of them resumes exactly after
+  // it (the stored date and rank are not always the ones an entry displays).
+  // more: keys remain after the last one read (deadline cut or a full page).
+  const order = keyRows.slice(0, read).map(row => [row.domain, row.date, row.rank]);
+  const more = partial || keys.length >= params.limit;
   // An empty windowed search says whether the longer windows have matches
   // ("No matches in the past week · 41 in the past 30 days").
   let widerMatches = null;
@@ -1539,7 +1639,8 @@ function readStoredLedgerEntries(db, { view = 'all', q = '', after = null, limit
     try { widerMatches = widerWindowMatchCounts(db, { view: v, needle, days: dayCount, now }); } catch (_) { widerMatches = null; }
   }
   return { status: 'ready', source: 'stored', entries, version: storedAssessmentVersion(db), ledgerStore: ledgerStoreStatus(db, { counts: false }),
-    ...(searchStrategy ? { search: searchStrategy } : {}), ...(widerMatches ? { widerMatches } : {}) };
+    ...(searchStrategy ? { search: searchStrategy } : {}), ...(widerMatches ? { widerMatches } : {}),
+    order, more, ...(partial ? { partial: true, pageKeys: keys.length } : {}) };
 }
 
 /** Departure windows the Probably sold page offers (days). */
@@ -1604,7 +1705,7 @@ function storeAssessmentsSync(db, { now = new Date(), batch = 500 } = {}) {
 
 module.exports = {
   TABLE,
-  VIEWS_TABLE,
+  VIEWS_TABLE, HYDRATE_CHUNK, hydrateStoredEntries, viewsHaveStamp, readViewKeys,
   SALE_VIEWS,
   META_READY,
   META_WINDOW,

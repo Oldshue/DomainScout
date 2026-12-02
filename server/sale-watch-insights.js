@@ -847,16 +847,220 @@ const SNAPSHOT_SCHEMA = 'domainscout.sale-watch-daily-snapshot/v1';
  * built in the Sale Watch read lane by the background producer only. The
  * ledgerVersion is a digest of the rows it was built from.
  */
-function buildDailySnapshot(db, { now = null, days = DEFAULT_WINDOW_DAYS } = {}) {
+function buildDailySnapshot(db, { now = null, days = DEFAULT_WINDOW_DAYS, budgetMs = SNAPSHOT_PASS_BUDGET_MS, refreshMs = SNAPSHOT_REFRESH_SLICE_MS, cache = null } = {}) {
   const windowDays = Number(days);
   if (!DAILY_WINDOWS.includes(windowDays)) throw new InsightQueryError(`days: must be one of ${DAILY_WINDOWS.join(', ')}`);
   const started = Date.now();
   const { from, to } = normalizeDailyQuery({ window: String(windowDays) }, { now });
-  const base = readDailyRows(db, { from, to, q: '', now });
+  const base = readDailyRowsIncremental(db, { from, to, now, budgetMs, refreshMs, cache });
+  if (base.status === 'building') return { schema: SNAPSHOT_SCHEMA, status: 'building', windowDays, from, to, progress: base.progress, buildMs: Date.now() - started };
   if (base.status !== 'ready') return { schema: SNAPSHOT_SCHEMA, status: 'pending' };
   const hash = require('crypto').createHash('sha256');
   for (const r of base.rows) hash.update(`${r.domain}|${r.reportDate}|${r.classification || ''}|${r.tier || ''}|${r.derived.tape}|${r.derived.leadReason || ''}\n`);
   return { schema: SNAPSHOT_SCHEMA, status: 'ready', generatedAt: new Date(now || Date.now()).toISOString(), ledgerVersion: hash.digest('hex').slice(0, 16), windowDays, from, to, ...base, buildMs: Date.now() - started };
+}
+
+// ── incremental window rows (2026-12-02: the 90-day snapshot never built) ──
+// Measured on production: one ledger row costs 20-65 ms of cold reads on the
+// 52 GB file (candidate evidence and stored assessment by primary key, with
+// overflow pages, plus its observations). The 90-day window holds about
+// 70,000 such rows (probable 53,732 + transfer 4,421 + alpha 14,868), so the
+// build that read every one of them on every refresh needed 25-70 minutes
+// against a 10-minute deadline and failed every time; the 30-day build passed
+// only on a warm cache.
+//
+// Each row's slim form and search wording is now kept in a small side file
+// (sale-watch-daily-rows.db beside the database), keyed by name and by the
+// stamp of the assessment write that produced it. A build
+//   1. reads the window's narrow view keys (name, day, stamp): one primary-
+//      key range per view and 14-day chunk, no stored assessment touched;
+//   2. reads the full row only for names that are new or whose stamp changed,
+//      HYDRATE chunk by chunk, newest day first, each chunk its own short
+//      statement (no long read snapshot) and saved as it is read;
+//   3. stops at its deadline and answers { status: 'building', progress }; the
+//      producer calls again and the next pass continues where this one
+//      stopped. Nothing is read twice;
+//   4. once nothing is missing, puts the snapshot together from the side file.
+// Rows older than SNAPSHOT_ROW_TTL_MS are read again a slice at a time, so a
+// row can never stay wrong for more than a day whatever missed its stamp.
+const SNAPSHOT_PASS_BUDGET_MS = 120000;
+const SNAPSHOT_REFRESH_SLICE_MS = 15000;
+const SNAPSHOT_ROW_TTL_MS = 24 * 60 * 60 * 1000;
+const SNAPSHOT_ROWS_FILE = 'sale-watch-daily-rows.db';
+const SNAPSHOT_ROWS_KEEP_DAYS = DAILY_MAX_WINDOW_DAYS + 7;
+
+// The cached row depends on the code that derives it: a release that changes
+// any of these files reads every row again instead of serving the old shape.
+let rowCodeSignatureValue = null;
+function rowCodeSignature() {
+  if (rowCodeSignatureValue) return rowCodeSignatureValue;
+  const fs = require('fs');
+  const hash = require('crypto').createHash('sha256');
+  for (const file of ['sale-watch-insights.js', 'sale-watch-derive.js', 'sale-watch.js', 'sale-watch-search.js', 'sale-watch-evidence.js', 'sale-watch-assessments.js', 'nameserver-classes.js']) {
+    try { hash.update(fs.readFileSync(path.join(__dirname, file))); } catch (_) { hash.update(`missing:${file}`); }
+  }
+  rowCodeSignatureValue = hash.digest('hex').slice(0, 16);
+  return rowCodeSignatureValue;
+}
+
+function memoryRowCache() {
+  const rows = new Map();
+  return {
+    kind: 'memory',
+    meta(domains, sig) { const out = new Map(); for (const d of domains) { const r = rows.get(d); if (r && r.sig === sig) out.set(d, { stamp: r.stamp, builtAt: r.builtAt }); } return out; },
+    put(items) { for (const it of items) rows.set(it.domain, it); },
+    get(domains, sig) { const out = new Map(); for (const d of domains) { const r = rows.get(d); if (r && r.sig === sig) out.set(d, r); } return out; },
+    prune(beforeDay) { for (const [d, r] of rows) if (r.keyDay < beforeDay) rows.delete(d); },
+    size: () => rows.size,
+  };
+}
+
+function fileRowCache(file) {
+  const Database = require('better-sqlite3');
+  const cdb = new Database(file, { timeout: 5000 });
+  cdb.pragma('journal_mode = WAL');
+  cdb.pragma('synchronous = NORMAL');
+  cdb.exec(`CREATE TABLE IF NOT EXISTS rows (
+    domain TEXT PRIMARY KEY, key_day TEXT NOT NULL, stamp TEXT NOT NULL DEFAULT '', sig TEXT NOT NULL, built_at INTEGER NOT NULL,
+    day TEXT, row TEXT, doc TEXT) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS rows_key_day ON rows (key_day);`);
+  const metaStmt = cdb.prepare('SELECT domain, stamp, built_at AS builtAt FROM rows WHERE sig = @sig AND domain IN (SELECT value FROM json_each(@domains))');
+  const getStmt = cdb.prepare('SELECT domain, day, row, doc FROM rows WHERE sig = @sig AND domain IN (SELECT value FROM json_each(@domains))');
+  const putStmt = cdb.prepare(`INSERT INTO rows (domain, key_day, stamp, sig, built_at, day, row, doc) VALUES (@domain, @keyDay, @stamp, @sig, @builtAt, @day, @row, @doc)
+    ON CONFLICT(domain) DO UPDATE SET key_day = excluded.key_day, stamp = excluded.stamp, sig = excluded.sig, built_at = excluded.built_at, day = excluded.day, row = excluded.row, doc = excluded.doc`);
+  const putMany = cdb.transaction(items => { for (const it of items) putStmt.run({ ...it, row: it.row ? JSON.stringify(it.row) : null, doc: it.doc ? JSON.stringify(it.doc) : null }); });
+  const each = (domains, fn) => { for (let i = 0; i < domains.length; i += 2000) fn(JSON.stringify(domains.slice(i, i + 2000))); };
+  return {
+    kind: 'file', file,
+    meta(domains, sig) { const out = new Map(); each(domains, list => { for (const r of metaStmt.all({ sig, domains: list })) out.set(r.domain, { stamp: r.stamp, builtAt: r.builtAt }); }); return out; },
+    put(items) { if (items.length) putMany(items); },
+    get(domains, sig) {
+      const out = new Map();
+      each(domains, list => { for (const r of getStmt.all({ sig, domains: list })) out.set(r.domain, { day: r.day, row: r.row ? JSON.parse(r.row) : null, doc: r.doc ? JSON.parse(r.doc) : null }); });
+      return out;
+    },
+    prune(beforeDay) { cdb.prepare('DELETE FROM rows WHERE key_day < ?').run(beforeDay); },
+    size: () => Number(cdb.prepare('SELECT count(*) AS n FROM rows').get().n) || 0,
+    close: () => { try { cdb.close(); } catch (_) { /* already closed */ } },
+  };
+}
+
+// One cache per database handle. A handle on a real file keeps its rows in the
+// side file; an in-memory handle (tests) or an unwritable directory keeps them
+// in this process (a restart then reads the window again, pass by pass).
+const rowCaches = new WeakMap();
+function snapshotRowCache(db) {
+  let cache = rowCaches.get(db);
+  if (cache) return cache;
+  const name = db && typeof db.name === 'string' ? db.name : '';
+  if (name && name !== ':memory:' && !name.startsWith('file:')) {
+    try { cache = fileRowCache(path.join(path.dirname(name), SNAPSHOT_ROWS_FILE)); } catch (error) { console.warn(`[SaleWatchSnapshot] row cache file unavailable (${error.message}); keeping rows in memory`); cache = null; }
+  }
+  if (!cache) cache = memoryRowCache();
+  rowCaches.set(db, cache);
+  return cache;
+}
+
+/** The slim row (without its insight) and search wording of one hydrated ledger entry; null row when it is not a feed row. */
+function snapshotItem(raw, key, sig, builtAt) {
+  const { normalizeEntry } = require('./sale-watch');
+  const { signalWeight } = require('./domain-signal-policy');
+  const { deriveRow, nameWords } = require('./sale-watch-derive');
+  const { evidenceRank } = require('./sale-watch-evidence');
+  const item = { domain: key.domain, keyDay: key.reportDate, stamp: key.stamp || '', sig, builtAt, day: null, row: null, doc: null };
+  const entry = raw ? normalizeEntry(raw) : null;
+  if (!entry) return item;
+  const day = String(entry.reportDate || '').slice(0, 10);
+  if (!day || signalWeight(entry.domain.split('.').at(-1)) === 0) return item;
+  const words = nameWords(entry.domain);
+  item.day = day;
+  item.doc = literalSearchDoc(entry, words.segments || []);
+  item.row = slimRow({ ...entry, derived: { ...deriveRow(entry), ...words }, insight: null, evidenceRank: evidenceRank(entry) });
+  return item;
+}
+
+/**
+ * readDailyRows for a snapshot window, from the row cache. { status: 'ready',
+ * rows, searchDocs, ... } exactly as readDailyRows answers, or { status:
+ * 'building', progress } when the pass reached its deadline with rows still
+ * to read, or { status: 'pending' } before the stored assessment exists.
+ */
+function readDailyRowsIncremental(db, { from, to, now = null, budgetMs = SNAPSHOT_PASS_BUDGET_MS, refreshMs = SNAPSHOT_REFRESH_SLICE_MS, cache = null } = {}) {
+  const store = require('./sale-watch-assessments');
+  const started = Date.now();
+  const today = isoDay(now);
+  const chunks = windowChunks(from, to);
+  const ready = store.storedAssessmentsReady(db);
+  // 1. The window's keys, in the order the full read listed its rows.
+  const keys = [];
+  const seen = new Set();
+  let truncated = false;
+  const readErrors = [];
+  for (const view of LEDGER_VIEWS) for (const chunk of chunks) {
+    if (!ready && !store.storedWindowReady(db, { days: Math.max(1, dayDiff(today, chunk.from)), now: now || undefined })) return { status: 'pending' };
+    const page = store.readViewKeys(db, { view, from: chunk.from, to: chunk.to, limit: WINDOW_READ_LIMIT });
+    if (page.length >= WINDOW_READ_LIMIT) {
+      truncated = true;
+      readErrors.push({ code: 'WINDOW_READ_LIMIT', view, from: chunk.from, to: chunk.to, rows: page.length, limit: WINDOW_READ_LIMIT, detail: `view '${view}' returned the read limit for ${chunk.from}..${chunk.to}; the window is incomplete` });
+    }
+    for (const key of page) {
+      if (seen.has(key.domain)) continue;
+      seen.add(key.domain);
+      keys.push({ ...key, from: chunk.from, to: chunk.to });
+    }
+  }
+  const rowCache = cache || snapshotRowCache(db);
+  const sig = rowCodeSignature();
+  const domains = keys.map(k => k.domain);
+  const meta = rowCache.meta(domains, sig);
+  // 2. Names to read: new, or rewritten since they were cached. Newest day first.
+  const missing = keys.filter(k => { const m = meta.get(k.domain); return !m || m.stamp !== (k.stamp || ''); })
+    .sort((a, b) => (a.reportDate < b.reportDate ? 1 : a.reportDate > b.reportDate ? -1 : 0));
+  const budget = Number(budgetMs);
+  const deadline = Number.isFinite(budget) && budget > 0 ? started + budget : null;
+  const hydrate = (list, until) => {
+    let done = 0;
+    for (let i = 0; i < list.length; i += store.HYDRATE_CHUNK) {
+      if (i > 0 && until !== null && Date.now() >= until) break;
+      const chunk = list.slice(i, i + store.HYDRATE_CHUNK);
+      const entries = store.hydrateStoredEntries(db, chunk.map(k => k.domain));
+      const builtAt = Date.now();
+      rowCache.put(chunk.map(k => snapshotItem(entries.get(k.domain) || null, k, sig, builtAt)));
+      done += chunk.length;
+    }
+    return done;
+  };
+  const hydrated = hydrate(missing, deadline);
+  if (hydrated < missing.length) {
+    return { status: 'building', progress: { rows: keys.length, cached: keys.length - missing.length + hydrated, read: hydrated, remaining: missing.length - hydrated, ms: Date.now() - started } };
+  }
+  // 3. With time left, read again the rows cached longest ago (past the TTL).
+  let refreshed = 0;
+  const slice = Number(refreshMs);
+  if (Number.isFinite(slice) && slice > 0 && (deadline === null || Date.now() < deadline)) {
+    const cutoff = Date.now() - SNAPSHOT_ROW_TTL_MS;
+    const old = keys.filter(k => { const m = meta.get(k.domain); return m && m.stamp === (k.stamp || '') && m.builtAt < cutoff; })
+      .sort((a, b) => meta.get(a.domain).builtAt - meta.get(b.domain).builtAt);
+    const until = Math.min(Date.now() + slice, deadline === null ? Infinity : deadline);
+    if (old.length) refreshed = hydrate(old, until);
+  }
+  // 4. The snapshot, from the cache.
+  const cached = rowCache.get(domains, sig);
+  const kept = [];
+  for (const key of keys) {
+    const item = cached.get(key.domain);
+    if (!item || !item.row || !item.day || item.day < key.from || item.day > key.to) continue;
+    kept.push(item);
+  }
+  const current = readCurrentInsights(db, kept.map(item => item.row.domain));
+  const searchDocs = {};
+  const rows = kept.map(item => {
+    searchDocs[item.row.domain] = item.doc || { name: '' };
+    return { ...item.row, insight: current[item.row.domain] || null };
+  });
+  try { rowCache.prune(dayMinus(today, SNAPSHOT_ROWS_KEEP_DAYS)); } catch (_) { /* pruning is housekeeping */ }
+  return { status: 'ready', rows, searchDocs, truncated, readErrors, insightsWrittenAt: lastInsightWrittenAt(db),
+    incremental: { keys: keys.length, read: hydrated, refreshed, cache: rowCache.kind } };
 }
 
 // In-memory name search over snapshot rows, with the database path's rule
@@ -1188,6 +1392,7 @@ module.exports = {
   SEARCH_DOC_MAX, literalSearchDoc, compileLiteral, literalMatch, RELATED_MIN,
   QUEUE_SCHEMA, WRITE_SCHEMA, DAILY_SCHEMA, TABLE, HISTORY_TABLE, LEDGER_VIEW, LEDGER_VIEWS,
   TAPES, DAILY_TAPES, CONSTRUCTIONS, BUYER_TYPES, SIGNALS, MAX_WRITE_ROWS, DAILY_PAGE_ROWS, WINDOW_READ_LIMIT,
+  readDailyRowsIncremental, snapshotRowCache, memoryRowCache, fileRowCache, rowCodeSignature, SNAPSHOT_ROWS_FILE, SNAPSHOT_PASS_BUDGET_MS, SNAPSHOT_ROW_TTL_MS,
   DAILY_WINDOWS, DAILY_MAX_WINDOW_DAYS, READ_CHUNK_DAYS, windowChunks, soldWords, WORDS_WINDOW_MAX, WORD_PAIRS_MAX, WORDS_DAY_MAX,
   SQL, SCHEMA_DDL, InsightQueryError,
   validateInsightRow, validateInsightPayload, normalizeQueueQuery, normalizeDailyQuery,
