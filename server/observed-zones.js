@@ -63,7 +63,8 @@ function observedZones(env = process.env) {
 // queries/s per server lost 0.27% of answers to response rate limiting, 40
 // lost 1.8%, 90 lost 2.5%. Override or add a zone with
 // DOMAINSCOUT_OBSERVED_PER_SERVER_QPS_<TLD>.
-const PER_SERVER_QPS = Object.freeze({ ai: 30 });
+// .io (four registry servers) starts at the .ai rate; the capture's own unknown-share gate fails the day visibly if that is too fast.
+const PER_SERVER_QPS = Object.freeze({ ai: 30, io: 30 });
 
 function perServerQpsByZone(env = process.env) {
   const out = { ...PER_SERVER_QPS };
