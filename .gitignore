@@ -27,3 +27,5 @@ research/
 
 # Sale Watch watchdog local state (GitHub Actions cache)
 .sale-watch-watchdog/
+# a local link to another checkout's modules is never committed (2026-12-02: it broke the release publish step)
+node_modules
