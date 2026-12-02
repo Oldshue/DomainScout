@@ -2169,7 +2169,11 @@ async function probeCandidate(db, row, { inspect, now } = {}) {
   // answer and is stored. (The RDAP sweep already kept the record this way.)
   const freshRdap = result.discovery?.rdap;
   const onFileRdap = previous?.discovery?.rdap;
-  const keepRdap = !!(freshRdap?.error && !/^404\b/.test(String(freshRdap.error).trim()) && onFileRdap && !onFileRdap.error && onFileRdap.registrar);
+  // Only a record read on or after the departure day: an older one says
+  // nothing about what happened to the name when it left.
+  const onFileDay = isoDay(onFileRdap?.checkedAt);
+  const keepRdap = !!(freshRdap?.error && !/^404\b/.test(String(freshRdap.error).trim()) && onFileRdap && !onFileRdap.error && onFileRdap.registrar
+    && onFileDay && row.exit_observed_day && onFileDay >= row.exit_observed_day);
   const stored = keepRdap
     ? { ...result, discovery: { ...result.discovery, rdap: { ...onFileRdap, lastAttemptAt: freshRdap.checkedAt || result.lastObservedAt, lastAttemptError: String(freshRdap.error).slice(0, 200) } } }
     : result;

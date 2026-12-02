@@ -1376,6 +1376,20 @@ function readStoredLedgerEntries(db, { view = 'all', q = '', after = null, limit
       searchStrategy = { ...searchStrategy, matches: found.matched.length, read: found.lookup ? 'domain-index' : 'view-walk' };
     }
   }
+  // A search read through the domain index picks its page from the narrow
+  // view rows first (order and cursor are all there), so only the page's rows
+  // are joined to the stored assessments and candidates. Joining every match
+  // before the LIMIT cost two cold primary-key reads per match.
+  let pageOnly = false;
+  if (viewIndex) {
+    const page = db.prepare(`SELECT v.domain AS domain FROM ${VIEWS_TABLE} v${viewIndex}
+      WHERE ${where.filter(clause => clause !== populationSql('c')).join(' AND ')}
+      ORDER BY v.report_date DESC, v.evidence_rank ASC, v.dlen ASC, v.domain ASC
+      LIMIT @limit OFFSET @offset`).all(params).map(row => row.domain);
+    params.page = JSON.stringify(page);
+    where.push('v.domain IN (SELECT value FROM json_each(@page))');
+    pageOnly = true;
+  }
   const rows = db.prepare(`
     SELECT v.domain AS domain, c.state, c.next_probe_at, c.first_seen_day, c.updated_at, c.probe_count, c.outcome_tier, c.exit_observed_day, c.evidence_json,
       a.version AS a_version, a.tier AS a_tier, a.classification AS a_classification, a.report_date AS a_report_date, a.rationale AS a_rationale,
@@ -1385,7 +1399,7 @@ function readStoredLedgerEntries(db, { view = 'all', q = '', after = null, limit
     JOIN sale_watch_candidates c ON c.domain = v.domain
     WHERE ${where.join(' AND ')}
     ORDER BY v.report_date DESC, v.evidence_rank ASC, v.dlen ASC, v.domain ASC
-    LIMIT @limit OFFSET @offset`).all(params);
+    LIMIT @limit OFFSET ${pageOnly ? '0' : '@offset'}`).all(params);
   const observations = db.prepare('SELECT observed_at, kind, evidence_json FROM sale_watch_observations WHERE domain = ? ORDER BY observed_at DESC LIMIT 8');
   const entries = rows.map(row => {
     const evidence = parseJson(row.evidence_json, {}) || {};

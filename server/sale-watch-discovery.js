@@ -466,7 +466,7 @@ async function registryRdapUrl(domain, fetchImpl) {
   const bootstrap=await cached.promise;
   const tld=domain.toLowerCase().split('.').at(-1);
   const bases=bootstrap?.services?.find(service=>Array.isArray(service[0])&&service[0].includes(tld))?.[1]||[];
-  const base=bases.find(value=>typeof value==='string'&&value.startsWith('https://')) || RDAP_BUILTIN_BASES[tld];
+  const base=bases.find(value=>typeof value==='string'&&value.startsWith('https://')) || (Object.hasOwn(RDAP_BUILTIN_BASES, tld) ? RDAP_BUILTIN_BASES[tld] : null);
   return base ? new URL('domain/'+encodeURIComponent(domain),base.endsWith('/')?base:base+'/').href : `https://rdap.org/domain/${encodeURIComponent(domain)}`;
 }
 async function inspectRdap(domain, fetchImpl = fetch, { pacer = defaultRdapPacer, env = process.env } = {}) {

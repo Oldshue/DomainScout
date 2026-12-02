@@ -265,6 +265,17 @@ test('a name search reads its matches through the domain index: found in every v
     const word = store.readStoredLedgerEntries(db, { view, q: 'inference', days: 30, now: NOW, limit: 50 });
     assert.deepEqual(word.entries.map(e => e.domain), ['edgeinference.com'], view);
   }
+  // The read through the domain index (what a large view gets): same rows, same order, paged.
+  for (const view of ['all', 'probable']) {
+    const walk = store.readStoredLedgerEntries(db, { view, q: 'filler', days: 30, now: NOW, limit: 100, searchDriving: 'view' }).entries.map(e => e.domain);
+    const index = store.readStoredLedgerEntries(db, { view, q: 'filler', days: 30, now: NOW, limit: 100, searchDriving: 'index' });
+    assert.equal(index.search.read, 'domain-index');
+    assert.equal(walk.length, 40);
+    assert.deepEqual(index.entries.map(e => e.domain), walk, view);
+    const second = store.readStoredLedgerEntries(db, { view, q: 'filler', days: 30, now: NOW, limit: 7, offset: 7, searchDriving: 'index' }).entries.map(e => e.domain);
+    assert.deepEqual(second, walk.slice(7, 14), `${view}: second page`);
+    assert.deepEqual(store.readStoredLedgerEntries(db, { view, q: 'mymcp', days: 30, now: NOW, limit: 50, searchDriving: 'index' }).entries.map(e => e.domain), ['mymcp.com']);
+  }
   const none = store.readStoredLedgerEntries(db, { view: 'all', q: 'zzzznotthere', days: 30, now: NOW, limit: 50 });
   assert.equal(none.status, 'ready');
   assert.equal(none.entries.length, 0);
@@ -323,6 +334,12 @@ test('a probe whose registry read fails keeps the registry record already on fil
   await recon.probeCandidate(db, db.prepare('SELECT * FROM sale_watch_candidates WHERE domain = ?').get('kept.com'), { inspect: gone, now: new Date('2026-12-02T10:00:05Z') });
   const last = JSON.parse(db.prepare('SELECT evidence_json FROM sale_watch_candidates WHERE domain = ?').get('kept.com').evidence_json);
   assert.equal(last.discovery.rdap.error, '404 Not Found');
+  // A record read before the name left says nothing about the departure: it is not kept.
+  insert(db, 'stale.com', DAY, AFTERNIC, CLOUDFLARE, { rdap: rdap(GD, { checkedAt: '2026-11-20T15:00:00Z' }), homepage: NO_SITE });
+  await recon.probeCandidate(db, db.prepare('SELECT * FROM sale_watch_candidates WHERE domain = ?').get('stale.com'), { inspect: failing, now: new Date('2026-12-02T09:25:40Z') });
+  const stale = JSON.parse(db.prepare('SELECT evidence_json FROM sale_watch_candidates WHERE domain = ?').get('stale.com').evidence_json);
+  assert.equal(stale.discovery.rdap.error, 'Registry rate limit; retry scheduled');
+  assert.notEqual(ev.ledgerVerdict(assess(stale)), 'sold');
   db.close();
 });
 
