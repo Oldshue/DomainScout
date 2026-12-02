@@ -33,7 +33,8 @@ const VERSION = 'sale-evidence-v22';
 // nameservers are a web host's.
 // 4 (2026-12-02): a busy day on a shared registrar pair no longer holds an
 // inventory seller's sale back (rows judged under 3 are judged again).
-const SOLD_RULE = 4;
+// 5 (2026-12-02): nor does a busy day on a web host's shared pair.
+const SOLD_RULE = 5;
 // Several marketplace departures on one exact nameserver set are one owner
 // moving names, not buyers. Applied where one set means one owner: a private
 // nameserver pair (three in a day or in the week around the departure), and a
@@ -470,7 +471,11 @@ function assessSaleEntry(entry, { now = new Date(), previous = null, learnedPlat
   // spike is the seller's busy day (2026-12-01, the day after Cyber Monday:
   // 161 departures on ns51/ns52.domaincontrol.com held a dozen HugeDomains
   // sales back as leads, mrdarcy.com and methodmad.com among them).
-  const oneOwnerCohort = oneOwnerBatch || (sharedSetSpike && !leftSellerAccount);
+  // The same holds for the seller's stock pointed at a web host's shared pair
+  // while the record stays at the seller's registrar: the buyer kept the name
+  // where it was sold and set up hosting (breakcart.com, pay018.com on
+  // dns1/dns2.namecheaphosting.com, 42 that day).
+  const oneOwnerCohort = oneOwnerBatch || (sharedSetSpike && !leftSellerAccount && !(inventorySeller && (destinationShared === CLASS_HOSTING || hostingCompanyDns(destinationHosts))));
   const hardExpiryStatus = (rdap.statuses || []).map(normalizedStatus).some(s => EXPIRY_STATUSES.includes(s));
   const lapsed = !!(anniversary || expiryStatus) && !transferNearDeparture && !recentTransfer && !buyerUse && !(leftSellerAccount && !hardExpiryStatus);
   // ── Left the marketplace it was listed on (owner, 2026-12-02) ────────────
