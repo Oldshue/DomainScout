@@ -608,9 +608,11 @@ test('the repair of 2026-12-02 undoes every "not listed" read of the degraded wi
   put.run('unlisted-after.com', sweep.S_UNLISTED, TO + 1000, null, null);                            // read by the cloud after the worker stopped: stands
   put.run('listed-in-window.com', sweep.S_MAKE_OFFER, FROM + 5000, FROM + 5000, sweep.S_MAKE_OFFER); // a degraded answer never says listed: stands
   put.run('unread.com', sweep.S_UNSEEN, 0, null, null);
+  put.run('reread-unlisted.com', sweep.S_UNLISTED, TO + 20 * MIN, listedAt, sweep.S_BUY_NOW);          // flipped in the window, read "not listed" again by the cloud since: a real flip
   const flipPut = db.prepare(`INSERT INTO ${sweep.FLIPS_TABLE}(domain, status, listed_state, listed_at, first_unlisted_at, confirmed_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`);
   flipPut.run('was-listed-buy.com', 'pending-confirm', sweep.S_BUY_NOW, listedAt, FROM + HOUR / 2, null, FROM + HOUR / 2);
   flipPut.run('was-listed-offer.com', 'pending-confirm', sweep.S_MAKE_OFFER, listedAt, TO - 1000, null, TO - 1000);
+  flipPut.run('reread-unlisted.com', 'pending-confirm', sweep.S_BUY_NOW, listedAt, FROM + 2000, null, FROM + 2000);
   flipPut.run('real-later.com', 'pending-confirm', sweep.S_BUY_NOW, listedAt, TO + HOUR, null, TO + HOUR);
   flipPut.run('real-earlier.com', 'pending-registry', sweep.S_BUY_NOW, listedAt, FROM - HOUR, FROM, FROM);
   const set = db.prepare(`INSERT INTO ${sweep.META_TABLE}(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`);
@@ -626,7 +628,8 @@ test('the repair of 2026-12-02 undoes every "not listed" read of the degraded wi
   assert.equal(row(db, 'unlisted-before.com').state, sweep.S_UNLISTED);
   assert.equal(row(db, 'unlisted-after.com').state, sweep.S_UNLISTED);
   assert.equal(row(db, 'listed-in-window.com').state, sweep.S_MAKE_OFFER);
-  assert.deepEqual(db.prepare(`SELECT domain FROM ${sweep.FLIPS_TABLE} ORDER BY domain`).all().map(r => r.domain), ['real-earlier.com', 'real-later.com']);
+  assert.deepEqual(db.prepare(`SELECT domain FROM ${sweep.FLIPS_TABLE} ORDER BY domain`).all().map(r => r.domain), ['real-earlier.com', 'real-later.com', 'reread-unlisted.com']);
+  assert.equal(row(db, 'reread-unlisted.com').state, sweep.S_UNLISTED);
   assert.equal(meta(db, 'pass_completed_at'), null);
   assert.equal(meta(db, 'cursor'), '8therapy.com', 'the pass under way goes on');
   const status = sweep.listingSweepStatus(db, TO + HOUR);

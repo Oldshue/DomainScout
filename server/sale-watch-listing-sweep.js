@@ -1261,7 +1261,8 @@ const REPAIR_TO = Date.parse('2026-12-02T00:34:00Z');
  * usual 20-30%, and 78,920 flips opened in the first two minutes of the next pass on names production
  * still read as listed. A "not listed" read of that window cannot be told true from false, so every
  * one is undone and read again:
- *   * a name that was listed before goes back to that listing state (its flip of the window is deleted);
+ *   * a name that was listed before goes back to that listing state (its flip of the window is deleted,
+ *     unless the name has been read "not listed" again after the window or its flip was already confirmed);
  *   * a name never seen before goes back to unseen;
  *   * the pass that "completed" at 00:31:34 is not a pass: its completion is cleared.
  * Reads of "listed" in the window stand (a degraded answer never says listed). Runs once; idempotent.
@@ -1293,7 +1294,10 @@ function repairDegradedReads(db, options = {}) {
     after = end.domain;
   }
   lockRetrySync(() => db.transaction(() => {
-    counts.flipsDeleted = Number(db.prepare(`DELETE FROM ${FLIPS_TABLE} WHERE status = 'pending-confirm' AND confirmed_at IS NULL AND first_unlisted_at >= ? AND first_unlisted_at <= ?`).run(from, to).changes) || 0;
+    // A flip of the window stands when the name has been read "not listed" again since, by a checker that was
+    // answered truthfully (the in-cloud sweep went on reading after the worker stopped), or was already confirmed.
+    counts.flipsDeleted = Number(db.prepare(`DELETE FROM ${FLIPS_TABLE} WHERE status = 'pending-confirm' AND confirmed_at IS NULL AND first_unlisted_at >= ? AND first_unlisted_at <= ?
+      AND NOT EXISTS (SELECT 1 FROM ${TABLE} AS r WHERE r.domain = ${FLIPS_TABLE}.domain AND r.state = ${S_UNLISTED} AND r.checked_at > ?)`).run(from, to, to).changes) || 0;
     const completed = Date.parse(metaGet('pass_completed_at') || '');
     if (Number.isFinite(completed) && completed >= from && completed <= to) {
       metaSet('pass_completed_at', null);
