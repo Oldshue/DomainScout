@@ -32,6 +32,7 @@
 // SELECTs and work on readonly connections.
 
 // Called through the module object so tests can count adjudicator calls.
+const path = require('path');
 const evidenceModule = require('./sale-watch-evidence');
 const { matchesSaleView, evidenceRank, VERSION } = evidenceModule;
 // The complete record of seller departures: one row per seller-origin
@@ -1220,7 +1221,7 @@ let spaceshipDayCache = null;
  * One round of the Spaceship pass (see SPACESHIP_PASS_DAYS). Returns
  * { ran, done, examined, written }. Writable handle only.
  */
-async function runSpaceshipPass(db, common, { directory = process.env.DOMAINSCOUT_UNIVERSE_DIR || null, runMs = SPACESHIP_PASS_RUN_MS, departures = spaceshipDepartures } = {}) {
+async function runSpaceshipPass(db, common, { directory = process.env.DOMAINSCOUT_UNIVERSE_DIR || (db.name && db.name !== ':memory:' && !db.memory ? path.join(path.dirname(db.name), 'universe') : null), runMs = SPACESHIP_PASS_RUN_MS, departures = spaceshipDepartures } = {}) {
   const rule = Number(evidenceModule.SOLD_RULE) || 0;
   const state = spaceshipRuleState(db);
   if (!(rule > 0) || (state && Number(state.rule) === rule && state.done)) return { ran: false, done: true };

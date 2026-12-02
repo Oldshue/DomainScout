@@ -46,7 +46,7 @@ const BUILT_BATCH_DAILY = 10;
 // redemption holding page, a parking page or a for-sale lander.
 // 2026-12-02 audit: exp1.judns.com, ns1.exp.4cun.com, please-renew-your-domain-in-www.22.cn,
 // ns1.domainreactivate.net, ns1.renewyourexpireddomain.com, parkpage.foundationapi.com.
-const SALE_OR_EXPIRY_HOST = /expir|redemption|pendingdelete|for-?sale|parking|suspend|unused|verif(?:y|ication)|renew|reactivat|(?:^|[.-])(?:parked|park|parkpage|exp)\d*(?=[.-]|$)/i;
+const SALE_OR_EXPIRY_HOST = /expir|redemption|pendingdelete|for-?sale|parking|suspend|unused|verif(?:y|ication)|reactivat|(?:^|[.-])renew(?:al|als)?\d*(?=[.-]|$)|(?:^|[.-])(?:parked|park|parkpage|exp)\d*(?=[.-]|$)/i;
 // On DNS every customer of a provider shares (a registrar's default set, Wix,
 // Vercel), one day's marketplace arrivals say nothing unless they jump: at
 // least this many, and more than this multiple of the week's daily average.

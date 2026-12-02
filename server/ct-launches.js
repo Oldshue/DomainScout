@@ -767,7 +767,9 @@ function readReplayRequests(paths) {
 
 /** Ranges the tailer queued itself when a log fell behind. */
 function readReplayHoles(paths) {
-  const body = readJsonSync(paths.replayHoles);
+  // An unreadable file (cut short by a crash) must not stop the tailer from starting.
+  let body = null;
+  try { body = readJsonSync(paths.replayHoles); } catch (error) { console.error(`[CT] replay holes file unreadable, starting with none: ${error.message}`); }
   return Array.isArray(body?.requests) ? body.requests : [];
 }
 
@@ -1247,7 +1249,7 @@ function createCtLaunchDetector(options = {}) {
       return false;
     });
     const body = { schema: REPLAY_SCHEMA, requests: holes.slice() };
-    holeChain = holeChain.then(() => atomicJson(paths.replayHoles, body)).catch(error => recordError('replay holes', error));
+    holeChain = holeChain.then(() => atomicJson(paths.replayHoles, body)).then(() => true).catch(error => { recordError('replay holes', error); return false; });
     return holeChain;
   }
 
@@ -1268,14 +1270,23 @@ function createCtLaunchDetector(options = {}) {
     const start = Math.max(from, to - config.maxHoleEntries);
     const lost = start - from;
     const at = new Date(clock()).toISOString();
+    const added = new Set();
+    const holesBefore = tail.holes;
     for (let a = start; a < to; a += REPLAY_MAX_RANGE) {
+      const id = crypto.randomUUID();
+      added.add(id);
       holes.push({
-        id: crypto.randomUUID(), logId: tail.id, name: tail.name || tail.id, api: tail.api === 'static' ? 'static' : 'rfc6962', url: tail.url,
+        id, logId: tail.id, name: tail.name || tail.id, api: tail.api === 'static' ? 'static' : 'rfc6962', url: tail.url,
         start: a, end: Math.min(to, a + REPLAY_MAX_RANGE), reason: String(why).slice(0, 300), requestedAt: at, source: 'tail',
       });
       tail.holes += 1;
     }
-    await persistHoles();
+    // The range is on disk or the position does not move: a failed write is retried at the next pace check.
+    if ((await persistHoles()) === false) {
+      holes = holes.filter(hole => !added.has(hole.id));
+      tail.holes = holesBefore;
+      return 0;
+    }
     tail.skipped += lag;
     tail.queuedForReplay += to - start;
     tail.lost += lost;
@@ -1311,7 +1322,13 @@ function createCtLaunchDetector(options = {}) {
     const gainedPerMs = (tail.paceLag - lag) / (now - tail.paceAt);
     tail.paceAt = now;
     tail.paceLag = lag;
-    if (lag <= config.holeMinLag) return false;
+    if (lag <= config.holeMinLag) {
+      // Behind enough to hold the replay back, and not gaining for six checks: set it aside too,
+      // or one stuck log would keep every queued hole waiting for good.
+      tail.stuckChecks = lag > config.batch * 40 && !(gainedPerMs > 0) ? (tail.stuckChecks || 0) + 1 : 0;
+      if (tail.stuckChecks < 6) return false;
+    }
+    tail.stuckChecks = 0;
     const clearMs = gainedPerMs > 0 ? lag / gainedPerMs : Infinity;
     if (clearMs <= config.maxCatchUpMs) return false;
     await queueHole(tail, `${lag} entries behind and ${Number.isFinite(clearMs) ? `${Math.round(clearMs / 60000)} min from catching up at the current pace` : 'not gaining'}`);

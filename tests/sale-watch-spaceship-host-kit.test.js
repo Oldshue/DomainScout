@@ -168,6 +168,7 @@ test('a private nameserver named for an expiry or renewal page is not a buyer', 
     assertNotSold(entry('lapsed.com', AFTERNIC, ns, held));
   }
   assertSold(entry('expo.com', AFTERNIC, ['ns1.expoevents.net', 'ns2.expoevents.net'], held), 'a name that merely contains "exp" is untouched');
+  assertSold(entry('solar.com', AFTERNIC, ['ns1.renewableenergy.net', 'ns2.renewableenergy.net'], held), 'a name that merely contains "renew" is untouched');
 });
 
 // ── the kit rule ─────────────────────────────────────────────────────────

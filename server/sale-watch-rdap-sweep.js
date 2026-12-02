@@ -322,6 +322,8 @@ async function rdapSweep(db, {
   let requeued = null;
   if (keysReady && requeue) {
     try { requeued = requeueFailedRegistryReads(db, { cutoff: cutoffDay }); } catch (error) { requeued = { ran: false, error: String(error && error.message || error) }; }
+    // Two long synchronous reads in a row would starve the wave's heartbeat timer.
+    await new Promise(resolve => setImmediate(resolve));
   }
   // 1. Seller departures with no registry record: those a record can turn
   // into a sale first, then newest departure first. More than the read budget
@@ -424,7 +426,9 @@ async function rdapSweep(db, {
     try { evidence = JSON.parse(row.evidence_json); } catch (_) { evidence = null; }
     const priorRdap = evidence?.discovery?.rdap && !evidence.discovery.rdap.error ? evidence.discovery.rdap : null;
     const priorTransfer = evidence?.discovery?.transferEvidence || {};
-    if (rdap.error && priorRdap) {
+    // A stored "not registered" answer is a record too: a later timeout does not erase it.
+    const priorNotFound = evidence?.discovery?.rdap && evidence.discovery.rdap.error && isNotFound(evidence.discovery.rdap);
+    if (rdap.error && (priorRdap || (priorNotFound && !isNotFound(rdap)))) {
       stampAttempt.run({ checkedAt, error: String(rdap.error), domain: row.domain });
       return;
     }
