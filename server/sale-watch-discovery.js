@@ -162,6 +162,7 @@ async function fetchText(url, { fetchImpl = fetch, timeoutMs = 20_000, headers =
       if (!response.ok) {
         const error = new Error(`${response.status} ${response.statusText}`);
         error.status = response.status;
+        error.url = response.url || null;
         error.retryAfter = Number(response.headers?.get?.('retry-after') || 0);
         throw error;
       }
@@ -360,7 +361,19 @@ async function inspectHomepage(domain, fetchImpl = fetch, opts = {}) {
       const active = response.status >= 200 && response.status < 300 && !parked && purpose.kind === 'operating';
       return { requestedUrl: requested, finalUrl: response.url, finalHost, status: response.status, title: title || null, description: description || null, textSample: textSample || null, brandText, purpose, checkedAt: new Date().toISOString(), parked, placeholder, active };
     } catch (error) {
-      if (scheme === 'http') return { requestedUrl: requested, finalUrl: null, status: null, title: null, parked: false, active: false, error: error.message, timedOut: Boolean(error.timedOut) };
+      if (scheme === 'http') {
+        // An error page reached through a redirect to another host still says
+        // where the name points: a marketplace lander that refuses the probe
+        // (403) is a for-sale page, not an unreadable buyer site.
+        let redirectedTo = null;
+        try {
+          const host = new URL(error.url).hostname.toLowerCase().replace(/^www\./, '');
+          if (host && host !== String(domain).toLowerCase().replace(/^www\./, '')) redirectedTo = { url: error.url, host };
+        } catch { redirectedTo = null; }
+        const lander = redirectedTo ? websitePurpose({ title: '', finalUrl: redirectedTo.url, status: 200 }) : null;
+        return { requestedUrl: requested, finalUrl: redirectedTo ? redirectedTo.url : null, ...(redirectedTo ? { finalHost: redirectedTo.host } : {}), status: null, title: null,
+          parked: !!(lander && lander.forSale), ...(lander && lander.forSale ? { purpose: lander } : {}), active: false, error: error.message, timedOut: Boolean(error.timedOut) };
+      }
     }
   }
   return { finalUrl: null, active: false };
@@ -428,16 +441,32 @@ async function mapLimitPaced(values, limit, mapper, { domainOf = value => value?
   await Promise.all([mapLimit(free, limit, run), mapLimit(paced, 1, runPaced)]);
   return output;
 }
+// The registries behind most Sale Watch names. Used when the IANA bootstrap
+// file cannot be read, so a failed bootstrap never sends every registry read
+// to rdap.org (2026-12-01: one failed bootstrap read was kept for a day, the
+// fallback answered 403/429, and 558 of 614 of that day's departures to
+// hosting DNS had no registry record a day later).
+const RDAP_BUILTIN_BASES = Object.freeze({
+  com: 'https://rdap.verisign.com/com/v1/',
+  net: 'https://rdap.verisign.com/net/v1/',
+  org: 'https://rdap.publicinterestregistry.org/rdap/',
+});
+const RDAP_BOOTSTRAP_TTL_MS = 86400000;
+const RDAP_BOOTSTRAP_RETRY_MS = 300000;
 async function registryRdapUrl(domain, fetchImpl) {
   let cached=rdapBootstrapCache.get(fetchImpl);
   if(!cached || cached.expiresAt<Date.now()){
-    cached={expiresAt:Date.now()+86400000,promise:fetchText('https://data.iana.org/rdap/dns.json',{fetchImpl,timeoutMs:10000,attempts:1}).then(({text})=>JSON.parse(text)).catch(()=>null)};
+    const entry={expiresAt:Date.now()+RDAP_BOOTSTRAP_TTL_MS,promise:null};
+    // A bootstrap read that failed is asked again in five minutes, not in a day.
+    entry.promise=fetchText('https://data.iana.org/rdap/dns.json',{fetchImpl,timeoutMs:10000,attempts:1}).then(({text})=>JSON.parse(text)).catch(()=>null)
+      .then(value=>{ if(!value || !Array.isArray(value.services)) { entry.expiresAt=Date.now()+RDAP_BOOTSTRAP_RETRY_MS; return null; } return value; });
+    cached=entry;
     rdapBootstrapCache.set(fetchImpl,cached);
   }
   const bootstrap=await cached.promise;
   const tld=domain.toLowerCase().split('.').at(-1);
   const bases=bootstrap?.services?.find(service=>Array.isArray(service[0])&&service[0].includes(tld))?.[1]||[];
-  const base=bases.find(value=>typeof value==='string'&&value.startsWith('https://'));
+  const base=bases.find(value=>typeof value==='string'&&value.startsWith('https://')) || RDAP_BUILTIN_BASES[tld];
   return base ? new URL('domain/'+encodeURIComponent(domain),base.endsWith('/')?base:base+'/').href : `https://rdap.org/domain/${encodeURIComponent(domain)}`;
 }
 async function inspectRdap(domain, fetchImpl = fetch, { pacer = defaultRdapPacer, env = process.env } = {}) {

@@ -99,6 +99,29 @@ const SEED_CHUNK = 2000;
 // Dirty window rows one steady-state pass lists (and sorts) in memory.
 const STEADY_WINDOW_LIST = 100000;
 const DAY_MS = 86400000;
+// ── Seller departures first ──────────────────────────────────────────────
+// A name that leaves a marketplace has to be on the Sale Watch list within a
+// day, and its verdict can only be written once its registry and site checks
+// are in (each write marks the row dirty). The dirty queue is drained longest
+// waiting first and held 195,000 rows on 2026-12-02 (two days deep), so such a
+// row would wait days behind rows that cannot become a sale. Two queues run
+// ahead of everything else, at the start of every assessment stage and again
+// every PRIORITY_INTERVAL_MS while a longer drain is under way:
+//   assess-departures  dirty rows of seller departures from the last
+//                      PRIORITY_DAYS days, newest departure first, read from
+//                      the partial seller index of the candidate keys;
+//   assess-sold-rule   once per SOLD_RULE: the stored seller departures of the
+//                      last SOLD_RULE_DAYS days whose verdict the rule can
+//                      change (CAN_CHANGE), newest first, from a saved position.
+// Neither reads a candidate it does not write. The rule pass is why a sale
+// rule change needs no VERSION bump (which would re-judge every stored row).
+const PRIORITY_DAYS = 7;
+const PRIORITY_INTERVAL_MS = 120000;
+const PRIORITY_RUN_MS = 300000;
+const SOLD_RULE_DAYS = 30;
+const SOLD_RULE_RUN_MS = 240000;
+const META_SOLD_RULE = 'assessment_sold_rule';
+const CAN_CHANGE = Object.freeze(['unconfirmed-move', 'acquisition-candidate', 'seller-departure', 'likely-sale', 'transfer-in-progress', 'transfer-completed', 'transferred-and-built']);
 const LIVE_STATES_SQL = "('detected','transferring','probing','parked-watch','exited')";
 // Candidate columns the adjudicator reads (candidateEntry / candidateSelectSql
 // eligibility): a change to one of their INPUT KEYS (inputKeySql) marks the
@@ -397,6 +420,39 @@ function candidateEntry(row, evidence = parseJson(row.evidence_json, {}) || {}) 
   };
 }
 
+/**
+ * How many seller departures one exact destination nameserver set took around
+ * a departure day, from the per-day counts the movement import keeps
+ * (sale_watch_learned_platform_days, primary key (ns_key, day)):
+ * (nsKey, day) -> { dailyCount, weekCount }. dailyCount is the largest count
+ * of the day itself or a day either side; weekCount sums a week before to a
+ * day after. One primary-key range read. null when the table is not there.
+ */
+const cohortLookupCache = new WeakMap();
+function departureCohortLookup(db) {
+  if (cohortLookupCache.has(db)) return cohortLookupCache.get(db);
+  let lookup = null;
+  try {
+    const range = db.prepare('SELECT day, count FROM sale_watch_learned_platform_days WHERE ns_key = ? AND day >= ? AND day <= ?');
+    lookup = (nsKey, day) => {
+      const d = String(day || '').slice(0, 10);
+      if (!nsKey || !/^\d{4}-\d{2}-\d{2}$/.test(d)) return null;
+      const near = dayMinus(d, 1);
+      let dailyCount = 0;
+      let weekCount = 0;
+      for (const row of range.all(nsKey, dayMinus(d, 7), dayMinus(d, -1))) {
+        const n = Number(row.count) || 0;
+        weekCount += n;
+        if (row.day >= near && n > dailyCount) dailyCount = n;
+      }
+      return { dailyCount, weekCount };
+    };
+  } catch (_) { lookup = null; }
+  // A handle opened before the movement tables exist asks again next time.
+  if (lookup) cohortLookupCache.set(db, lookup);
+  return lookup;
+}
+
 // Earliest future instant at which a clock-dependent rule in assessSaleEntry
 // could change this entry's result; null when nothing time-dependent remains.
 function nextRefreshAt(assessed, now) {
@@ -417,20 +473,21 @@ function nextRefreshAt(assessed, now) {
  * SQL predicates) exactly as the read-time path did: the row's ledger entry,
  * normalized by server/sale-watch.js normalizeEntry, through assessSaleEntry.
  */
-function assessCandidateRow(row, { now = new Date() } = {}) {
+function assessCandidateRow(row, { now = new Date(), cohortLookup = null } = {}) {
   const { normalizeEntry } = require('./sale-watch');
   const normalized = normalizeEntry(candidateEntry(row));
   if (!normalized) return null;
-  const assessed = evidenceModule.assessSaleEntry(normalized, { now: new Date(now) });
+  const assessed = evidenceModule.assessSaleEntry(normalized, { now: new Date(now), departureCohortLookup: cohortLookup });
   const eligible = Number(row.eligible) === 1;
   // The SQL strong gate only knows a built site or a registrar transfer. A
   // name that left marketplace DNS and stayed off the market (basis
   // 'off-market') is a likely sale the adjudicator reached with neither: a
   // same-registrar marketplace handover leaves no transfer record. That
   // verdict is its own strong evidence, so it is never hidden from the
-  // strong views.
+  // strong views. The same holds for a listed name that left for nameservers
+  // its seller does not run (basis 'left-marketplace').
   const strong = Number(row.strong) === 1
-    || (assessed.classification === 'likely-sale' && assessed.assessment?.basis === 'off-market');
+    || (assessed.classification === 'likely-sale' && ['off-market', 'left-marketplace'].includes(assessed.assessment?.basis));
   const views = eligible ? SALE_VIEWS.filter(view => matchesSaleView(assessed, view)
     && (!STRONG_VIEWS.has(view) || strong)
     && (view !== 'alpha' || Number(row.alpha_pre) === 1)) : [];
@@ -518,9 +575,10 @@ function assessDomains(db, domains, { now = new Date(), onBatch = null } = {}) {
   const found = new Set(rows.map(r => r.domain));
   const results = [];
   let failed = 0;
+  const cohortLookup = departureCohortLookup(db);
   for (const row of rows) {
     let record = null;
-    try { record = assessCandidateRow(row, { now }); } catch (_) { record = null; }
+    try { record = assessCandidateRow(row, { now, cohortLookup }); } catch (_) { record = null; }
     if (!record) {
       failed += 1;
       record = { domain: row.domain, eligible: 0, tier: null, classification: null, reportDate: '', rank: 7, rationale: 'assessment failed', assessmentJson: null, transferJson: null, views: [], ledger: undefined, refreshAt: null, orderDate: String(row.order_date || ''), orderRank: 7 };
@@ -722,7 +780,7 @@ const oldestDirtyQueue = (db, upTo = new Date().toISOString()) => ({
 });
 
 // Walks one keyset-ordered queue in `batch`-row transactions, yielding between them.
-async function drainQueue(db, { select, cursorOf, initial, now, batch, limit, onBatch, onProgress, onCursor = null, phase, totals, log = null, onSlice = null, sliceRows = DEFAULT_SLICE_ROWS }) {
+async function drainQueue(db, { select, cursorOf, initial, now, batch, limit, onBatch, onProgress, onCursor = null, phase, totals, log = null, onSlice = null, sliceRows = DEFAULT_SLICE_ROWS, until = null, onTick = null, silentWhenEmpty = false }) {
   let cursor = initial;
   let exhausted = false;
   const phaseStarted = Date.now();
@@ -757,6 +815,10 @@ async function drainQueue(db, { select, cursorOf, initial, now, batch, limit, on
       totals.sliceMark = totals.examined;
     }
     if (keys.length < take) { exhausted = true; break; }
+    // A time-boxed queue stops here and is resumed from its saved position.
+    if (until && until()) break;
+    // The seller-departure queues, every PRIORITY_INTERVAL_MS of a longer drain.
+    if (onTick) { try { await onTick(); } catch (_) { /* priority work never ends the drain */ } }
   }
   const ms = Date.now() - phaseStarted;
   const examined = totals.examined - before.examined;
@@ -764,8 +826,10 @@ async function drainQueue(db, { select, cursorOf, initial, now, batch, limit, on
     phase, examined, written: totals.written - before.written, bulk: (totals.bulk || 0) - before.bulk, skipped: totals.skipped - before.skipped,
     failed: totals.failed - before.failed, dropped: totals.dropped - before.dropped, exhausted, ms, rowsPerSec: ms > 0 ? Math.round(examined * 1000 / ms) : examined,
   };
-  if (totals.phases) totals.phases.push(stat);
-  if (log) {
+  // A priority queue that found nothing leaves no phase record (it runs every few minutes).
+  const record = !(silentWhenEmpty && examined === 0);
+  if (record && totals.phases) totals.phases.push(stat);
+  if (record && log) {
     try {
       log.log(`[SaleWatchAssessments] ${phase}: ${stat.examined} examined, ${stat.written} written (${stat.bulk} bulk), ${stat.skipped} skipped, ${stat.dropped} dropped, ${stat.failed} failed, ${exhausted ? 'drained' : 'limit reached'}, ${ms}ms, ${stat.rowsPerSec} rows/s`);
     } catch (_) { /* logging never fails the pass */ }
@@ -890,6 +954,82 @@ function steadyWindowListSql() {
     WHERE a.dirty = 1 AND ${windowSql('c')} LIMIT @cap`;
 }
 
+/** The sold-rule pass's saved state { rule, day, domain, done, at, examined, startedAt }, or null. Read-only. */
+function soldRuleState(db) {
+  const raw = metaValue(db, META_SOLD_RULE);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && Number.isFinite(Number(parsed.rule)) ? parsed : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+// The partial seller index of the candidate keys, newest departure first
+// (binds @from, @day, @domain, @take). `extra` narrows it to the queue's rows.
+function sellerQueueSelect(db, extra) {
+  const keys = require('./sale-watch-candidate-keys');
+  return db.prepare(`SELECT k.domain AS domain, k.exit_observed_day AS day, 0 AS noev
+    FROM ${keys.TABLE} k INDEXED BY idx_${keys.TABLE}_seller
+    WHERE ${keys.keySellerSql('k')} AND k.exit_observed_day >= @from AND (k.exit_observed_day, k.domain) < (@day, @domain) AND ${extra}
+    ORDER BY k.exit_observed_day DESC, k.domain DESC LIMIT @take`);
+}
+
+/**
+ * The two seller-departure queues (see PRIORITY_DAYS above). Returns
+ * { ran, departures, soldRule } or { ran: false } when the candidate keys are
+ * not there yet. Writable handle only; called by ensureStoredAssessments.
+ */
+async function runSellerPriority(db, common, { soldRuleMs = SOLD_RULE_RUN_MS, priorityMs = PRIORITY_RUN_MS } = {}) {
+  const keys = require('./sale-watch-candidate-keys');
+  let ready = false;
+  try { ready = keys.candidateKeysReady(db); } catch (_) { ready = false; }
+  if (!ready) return { ran: false };
+  const today = common.now.toISOString().slice(0, 10);
+  const top = { day: '￿', domain: '￿' };
+  const out = { ran: true, departures: null, soldRule: null };
+  const quiet = { ...common, onSlice: null, onTick: null, silentWhenEmpty: true };
+  // 1. Dirty seller departures of the last days, newest first.
+  {
+    const from = dayMinus(today, PRIORITY_DAYS);
+    const stop = Date.now() + priorityMs;
+    const before = common.totals.examined;
+    await drainQueue(db, {
+      ...quiet, phase: 'assess-departures', until: () => Date.now() >= stop,
+      initial: { ...top, from }, cursorOf: k => ({ day: k.day, domain: k.domain, from }),
+      select: sellerQueueSelect(db, `EXISTS (SELECT 1 FROM ${TABLE} a INDEXED BY idx_${TABLE}_dirty WHERE a.dirty = 1 AND a.domain = k.domain)`),
+    });
+    out.departures = common.totals.examined - before;
+  }
+  // 2. Once per sale rule: the stored seller departures it can change.
+  const rule = Number(evidenceModule.SOLD_RULE) || 0;
+  const state = soldRuleState(db);
+  if (rule > 0 && !(state && Number(state.rule) === rule && state.done)) {
+    const resume = state && Number(state.rule) === rule && typeof state.day === 'string' && typeof state.domain === 'string';
+    const from = resume && typeof state.from === 'string' ? state.from : dayMinus(today, SOLD_RULE_DAYS);
+    const startedAt = resume && state.startedAt ? state.startedAt : new Date().toISOString();
+    let examined = resume ? Number(state.examined) || 0 : 0;
+    const stop = Date.now() + soldRuleMs;
+    const before = common.totals.examined;
+    let last = before;
+    const save = (cursor, done) => setMeta(db, META_SOLD_RULE, JSON.stringify({ rule, from, day: cursor.day, domain: cursor.domain, done, startedAt, at: new Date().toISOString(), examined }));
+    const drained = await drainQueue(db, {
+      ...quiet, phase: 'assess-sold-rule', until: () => Date.now() >= stop,
+      initial: resume ? { day: state.day, domain: state.domain, from } : { ...top, from },
+      cursorOf: k => ({ day: k.day, domain: k.domain, from }),
+      onCursor: cursor => { examined += common.totals.examined - last; last = common.totals.examined; save(cursor, false); },
+      select: sellerQueueSelect(db, `EXISTS (SELECT 1 FROM ${TABLE} a WHERE a.domain = k.domain AND a.classification IN (${CAN_CHANGE.map(c => `'${c}'`).join(', ')}))`),
+    });
+    if (drained) {
+      const end = soldRuleState(db);
+      await retryBusy(() => save({ day: end && Number(end.rule) === rule ? end.day : '', domain: end && Number(end.rule) === rule ? end.domain : '' }, true), common.totals);
+    }
+    out.soldRule = { examined: common.totals.examined - before, done: drained };
+  }
+  return out;
+}
+
 /**
  * The stored-assessment pass, run by the indexer worker after the search pass.
  *   0. full pass only, unless the window is steady (below): the dirty rows
@@ -928,11 +1068,22 @@ async function ensureStoredAssessments(db, {
   common.onSlice = async () => {
     totals.slices = (totals.slices || 0) + 1;
     await drainQueue(db, {
-      ...common, onSlice: null, limit: Math.min(max, totals.examined + Math.min(SLICE_DIRTY_ROWS, slice)),
+      ...common, onSlice: null, onTick: null, limit: Math.min(max, totals.examined + Math.min(SLICE_DIRTY_ROWS, slice)),
       phase: 'assess-dirty-slice', ...oldestDirtyQueue(db),
     });
     if (onSlice) await onSlice();
   };
+  // Seller departures first, and again every PRIORITY_INTERVAL_MS of the drains below.
+  let priorityAt = 0;
+  const sellerPriority = async () => {
+    try { totals.priority = await runSellerPriority(db, common); } catch (error) {
+      totals.priority = { ran: false, error: String(error && error.message || error) };
+      if (common.log) { try { common.log.warn(`[SaleWatchAssessments] seller-departure queues failed: ${totals.priority.error}`); } catch (_) { /* advisory */ } }
+    }
+    priorityAt = Date.now();
+  };
+  await sellerPriority();
+  common.onTick = async () => { if (Date.now() - priorityAt >= PRIORITY_INTERVAL_MS) await sellerPriority(); };
   let windowDone = null;
   let steady = false;
   const wDays = Math.floor(Number(windowDays));
@@ -1107,6 +1258,34 @@ function dayMinus(today, days) {
 // that decides is itself capped at VIEW_WALK_MAX + 1 key reads.
 const VIEW_WALK_MAX = 5000;
 
+// An index-driven search with at most this many matches reads the view by its
+// domain index, one lookup per match. 2026-12-02: with the matches in an IN
+// list the planner still walked the whole view in display order (every row of
+// 'all', four million, to find mymcp.com) and the page read timed out at 20 s
+// for any q whose matches did not fill a page; by the domain index the same
+// read took 54 ms. Above this many matches the display-order walk fills its
+// page quickly and stays as it was.
+const INDEX_LOOKUP_MAX = 20000;
+const PREFIX_MATCH_MAX = 2000;
+
+/**
+ * The names an index-driven q search lists: the search index's matches (name
+ * words, site, theme) plus, for q longer than 3, the names that start with the
+ * text typed (one range of the view's domain index). { matched, lookup }:
+ * lookup false means too many to look up one by one.
+ */
+function indexSearchMatches(db, { view, needle }) {
+  const search = require('./sale-watch-search');
+  const compiled = search.compileSearch(needle);
+  const matched = new Set(compiled && compiled.any && search.searchIndexAvailable(db) ? search.searchCandidates(db, needle).matches.keys() : []);
+  if (matched.size > INDEX_LOOKUP_MAX) return { matched: [...matched], lookup: false };
+  if (needle.length > 3) {
+    for (const row of db.prepare(`SELECT domain FROM ${VIEWS_TABLE} INDEXED BY idx_${VIEWS_TABLE}_domain
+      WHERE domain >= @lo AND domain < @hi AND view = @view LIMIT @cap`).all({ lo: needle, hi: `${needle}\uffff`, view, cap: PREFIX_MATCH_MAX })) matched.add(row.domain);
+  }
+  return { matched: [...matched], lookup: true };
+}
+
 /** Bounded count of a view's rows in the window: { driving: 'view'|'index', viewRows, capped }. */
 function viewSearchStrategy(db, { view, cutoff = null } = {}) {
   const windowed = Boolean(cutoff);
@@ -1175,6 +1354,7 @@ function readStoredLedgerEntries(db, { view = 'all', q = '', after = null, limit
   }
   const needle = String(q || '').toLowerCase().slice(0, 100).trim();
   let searchStrategy = null;
+  let viewIndex = '';
   if (needle) {
     searchStrategy = viewSearchStrategy(db, { view: v, cutoff: params.cutoff || null });
     // searchDriving ('view' | 'index') pins the driving side (tests and
@@ -1184,20 +1364,20 @@ function readStoredLedgerEntries(db, { view = 'all', q = '', after = null, limit
       params.matched = JSON.stringify(viewSearchMatches(db, { view: v, cutoff: params.cutoff || null, needle }));
       where.push('v.domain IN (SELECT value FROM json_each(@matched))');
     } else {
-      const search = require('./sale-watch-search');
-      const compiled = search.compileSearch(needle);
-      const matched = compiled && compiled.any && search.searchIndexAvailable(db) ? [...search.searchCandidates(db, needle).matches.keys()] : [];
-      params.matched = JSON.stringify(matched);
+      const found = indexSearchMatches(db, { view: v, needle });
+      params.matched = JSON.stringify(found.matched);
       const clauses = ['v.domain IN (SELECT value FROM json_each(@matched))'];
-      if (needle.length > 3) { params.q = needle; clauses.push('instr(v.domain, @q) > 0'); }
+      if (found.lookup) viewIndex = ` INDEXED BY idx_${VIEWS_TABLE}_domain`;
+      else if (needle.length > 3) { params.q = needle; clauses.push('instr(v.domain, @q) > 0'); }
       where.push(`(${clauses.join(' OR ')})`);
+      searchStrategy = { ...searchStrategy, matches: found.matched.length, read: found.lookup ? 'domain-index' : 'view-walk' };
     }
   }
   const rows = db.prepare(`
     SELECT v.domain AS domain, c.state, c.next_probe_at, c.first_seen_day, c.updated_at, c.probe_count, c.outcome_tier, c.exit_observed_day, c.evidence_json,
       a.version AS a_version, a.tier AS a_tier, a.classification AS a_classification, a.report_date AS a_report_date, a.rationale AS a_rationale,
       a.assessment_json AS a_assessment, a.transfer_json AS a_transfer
-    FROM ${VIEWS_TABLE} v
+    FROM ${VIEWS_TABLE} v${viewIndex}
     JOIN ${TABLE} a ON a.domain = v.domain
     JOIN sale_watch_candidates c ON c.domain = v.domain
     WHERE ${where.join(' AND ')}
@@ -1251,16 +1431,13 @@ function widerWindowMatchCounts(db, { view = 'probable', needle, days, now, wind
   const widest = dayMinus(today, wider[wider.length - 1]);
   const strategy = viewSearchStrategy(db, { view, cutoff: widest });
   let matched;
+  let lookup = false;
   if (strategy.driving === 'view') matched = viewSearchMatches(db, { view, cutoff: widest, needle: q });
-  else {
-    const search = require('./sale-watch-search');
-    const compiled = search.compileSearch(q);
-    matched = compiled && compiled.any && search.searchIndexAvailable(db) ? [...search.searchCandidates(db, q).matches.keys()] : [];
-  }
+  else ({ matched, lookup } = indexSearchMatches(db, { view, needle: q }));
   const params = { view, cutoff: widest, matched: JSON.stringify(matched) };
   let where = 'v.domain IN (SELECT value FROM json_each(@matched))';
-  if (strategy.driving !== 'view' && q.length > 3) { params.q = q; where = `(${where} OR instr(v.domain, @q) > 0)`; }
-  const dates = db.prepare(`SELECT v.report_date AS d FROM ${VIEWS_TABLE} v WHERE v.view = @view AND v.report_date >= @cutoff AND ${where}`).all(params).map(r => r.d);
+  if (strategy.driving !== 'view' && !lookup && q.length > 3) { params.q = q; where = `(${where} OR instr(v.domain, @q) > 0)`; }
+  const dates = db.prepare(`SELECT v.report_date AS d FROM ${VIEWS_TABLE} v${lookup ? ` INDEXED BY idx_${VIEWS_TABLE}_domain` : ''} WHERE v.view = @view AND v.report_date >= @cutoff AND ${where}`).all(params).map(r => r.d);
   return wider.map(w => { const from = dayMinus(today, w); return { days: w, count: dates.filter(d => d >= from).length }; });
 }
 
@@ -1305,6 +1482,8 @@ module.exports = {
   META_WINDOW,
   META_SIGNAL_CURSOR,
   META_PROGRESS,
+  META_SOLD_RULE, CAN_CHANGE, PRIORITY_DAYS, SOLD_RULE_DAYS,
+  soldRuleState, runSellerPriority, departureCohortLookup,
   rebuildProgress,
   signalCursor,
   DEFAULT_WINDOW_DAYS,

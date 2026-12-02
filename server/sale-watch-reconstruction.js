@@ -2163,7 +2163,17 @@ async function probeCandidate(db, row, { inspect, now } = {}) {
 
   const probeCountBeforeThisProbe = Number(row.probe_count) || 0;
   const nextProbeCount = probeCountBeforeThisProbe + 1;
-  const evidenceJson = JSON.stringify(result);
+  // A registry read that failed (rate limit, timeout, network) never replaces
+  // the record already on file: the verdict needs that record, and the retry
+  // below reads it again. The failed attempt is noted beside it. A 404 is an
+  // answer and is stored. (The RDAP sweep already kept the record this way.)
+  const freshRdap = result.discovery?.rdap;
+  const onFileRdap = previous?.discovery?.rdap;
+  const keepRdap = !!(freshRdap?.error && !/^404\b/.test(String(freshRdap.error).trim()) && onFileRdap && !onFileRdap.error && onFileRdap.registrar);
+  const stored = keepRdap
+    ? { ...result, discovery: { ...result.discovery, rdap: { ...onFileRdap, lastAttemptAt: freshRdap.checkedAt || result.lastObservedAt, lastAttemptError: String(freshRdap.error).slice(0, 200) } } }
+    : result;
+  const evidenceJson = JSON.stringify(stored);
 
   let state;
   let outcome = null;
