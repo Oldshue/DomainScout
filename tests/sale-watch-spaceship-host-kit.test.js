@@ -344,6 +344,21 @@ test('methodmad.com / arrhomes.com: a HugeDomains name on a registrar\'s default
   }
 });
 
+test('mrdarcy.com: a busy day on the registrar pair (161 departures against none the week before) does not hold a HugeDomains sale back; an Afternic name on the same spike stays held', () => {
+  const spike = { departureCohortLookup: () => ({ dailyCount: 161, weekCount: 161 }) };
+  const sold = entry('mrdarcy.com', HUGEDOMAINS, ['ns51.domaincontrol.com', 'ns52.domaincontrol.com'], { rdap: after('GoDaddy.com, LLC'), homepage: site('mrdarcy.com', 'mrdarcy.com global coffee') });
+  sold.discovery.movement.currentClass = 'registrar';
+  assertSold(sold, spike);
+  // The record still inside HugeDomains' own registrars: the spike guard applies as before.
+  const stock = entry('stockspike.com', HUGEDOMAINS, ['ns51.domaincontrol.com', 'ns52.domaincontrol.com'], { rdap: after('TurnCommerce, Inc. DBA NameBright.com'), homepage: NO_SITE });
+  stock.discovery.movement.currentClass = 'registrar';
+  assertNotSold(stock, spike);
+  // A third-party listing (not the seller's own stock) landing on the spike is still read as one owner's batch.
+  const batch = entry('batchspike.com', AFTERNIC, CLOUDFLARE, { rdap: after('GoDaddy.com, LLC'), homepage: NO_SITE });
+  assertSold(batch);
+  assertNotSold(batch, { departureCohortLookup: () => ({ dailyCount: 161, weekCount: 161 }) });
+});
+
 test('the same move with the record still at NameBright, TurnCommerce or a DropCatch registrar is not a sale; nor is a record read before the name left', () => {
   for (const registrar of ['TurnCommerce, Inc. DBA NameBright.com', 'DropCatch.com 448 LLC', 'NameBright.com']) {
     assertNotSold(entry('stock.com', HUGEDOMAINS, GODADDY, { rdap: after(registrar), homepage: NO_SITE }));

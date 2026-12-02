@@ -414,7 +414,6 @@ function assessSaleEntry(entry, { now = new Date(), previous = null, learnedPlat
   const sharedSetSpike = !oneOwnerSet && cohortDaily >= SHARED_SET_SPIKE_MIN && cohortDaily > SHARED_SET_SPIKE_RATIO * (cohortUsual + 1);
   // One exact set that means one owner (a private pair, a Cloudflare account pair, a Route 53 zone set) took a batch.
   const oneOwnerBatch = oneOwnerSet && (cohortDaily >= ONE_OWNER_DAILY || cohortWeekly >= (destinationShared == null ? ONE_OWNER_WEEKLY : ONE_OWNER_WEEKLY_SHARED_PAIR));
-  const oneOwnerCohort = oneOwnerBatch || sharedSetSpike;
   const siteBuilt = moved && (d.buyerUse === true || (d.weakBuyerUse === true && !identity.labelOnlyTitle)) && identity.aligned && !hp.error && !hp.placeholder && !['placeholder','unavailable','unknown'].includes(hp.purpose?.kind) && purpose.kind === 'operating' && !hostDefaultPage && !forSale && !expiration && !delegation.suspended;
   // A built site on a name that only left its registrar's default parking as a new
   // registration is the registrant's own project, not a sale.
@@ -462,6 +461,14 @@ function assessSaleEntry(entry, { now = new Date(), previous = null, learnedPlat
   const registryReadAfterDeparture = !!rdap.checkedAt && Number.isFinite(Date.parse(rdap.checkedAt)) && Number.isFinite(Date.parse(observedDepartureDate))
     && Date.parse(rdap.checkedAt) >= Date.parse(observedDepartureDate);
   const leftSellerAccount = !!inventorySeller && !rdap.error && !!rdap.registrar && !inventorySeller.house.test(rdap.registrar) && registryReadAfterDeparture;
+  // A spike on a shared set (a registrar's default pair, a host's common pair)
+  // reads as one owner's batch, except for an inventory seller's name now held
+  // at an outside registrar: that is the seller's stock leaving its account,
+  // name by name, to many buyers who land on the same registrar pairs. The
+  // spike is the seller's busy day (2026-12-01, the day after Cyber Monday:
+  // 161 departures on ns51/ns52.domaincontrol.com held a dozen HugeDomains
+  // sales back as leads, mrdarcy.com and methodmad.com among them).
+  const oneOwnerCohort = oneOwnerBatch || (sharedSetSpike && !leftSellerAccount);
   const hardExpiryStatus = (rdap.statuses || []).map(normalizedStatus).some(s => EXPIRY_STATUSES.includes(s));
   const lapsed = !!(anniversary || expiryStatus) && !transferNearDeparture && !recentTransfer && !buyerUse && !(leftSellerAccount && !hardExpiryStatus);
   // ── Left the marketplace it was listed on (owner, 2026-12-02) ────────────
