@@ -31,7 +31,9 @@ const VERSION = 'sale-evidence-v22';
 // registry record sits at another registrar; a
 // web host's or registrar's own page is neither a site nor a kit; TransIP's
 // nameservers are a web host's.
-const SOLD_RULE = 3;
+// 4 (2026-12-02): a busy day on a shared registrar pair no longer holds an
+// inventory seller's sale back (rows judged under 3 are judged again).
+const SOLD_RULE = 4;
 // Several marketplace departures on one exact nameserver set are one owner
 // moving names, not buyers. Applied where one set means one owner: a private
 // nameserver pair (three in a day or in the week around the departure), and a

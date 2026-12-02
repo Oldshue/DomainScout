@@ -255,7 +255,7 @@ function insert(db, domain, day, from, to, discovery = {}, opts = {}) {
 }
 
 test('the rule number moved and VERSION did not; a stored portfolio-kit row is one the rule pass may change', () => {
-  assert.equal(ev.SOLD_RULE, 3);
+  assert.equal(ev.SOLD_RULE, 4);
   assert.equal(ev.VERSION, 'sale-evidence-v22');
   assert.ok(store.CAN_CHANGE.includes('portfolio-kit'));
 });
