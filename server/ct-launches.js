@@ -160,6 +160,11 @@ function resolveCtConfig(env = process.env) {
     storeCountsEveryMs: num(env, 'DOMAINSCOUT_CT_STORE_COUNTS_EVERY_MS', 30 * 60000, 1000, DAY_MS),
     memoSize: Math.trunc(num(env, 'DOMAINSCOUT_CT_MEMO_SIZE', 100000, 0, 5e6)),
     userAgent: String(env.DOMAINSCOUT_CT_USER_AGENT || '').trim() || ctLog.DEFAULT_USER_AGENT,
+    // Replay of past ranges shares the tailer's one thread with the live
+    // logs, so it reads at its own modest rate and waits while a live log is
+    // behind.
+    replayEntriesPerSec: num(env, 'DOMAINSCOUT_CT_REPLAY_ENTRIES_PER_SEC', 300, 1, 100000),
+    replayPollMs: num(env, 'DOMAINSCOUT_CT_REPLAY_POLL_MS', 30000, 10, 600000),
   };
 }
 
@@ -172,6 +177,10 @@ function ctPaths(dataDir) {
     db: path.join(dir, 'launches.db'),
     health: path.join(dir, 'health.json'),
     lock: path.join(dir, 'tailer.lock'),
+    // Replay of past index ranges (see requestCtReplay): the server writes the
+    // requests, the tailer writes how far it has read each one.
+    replayRequests: path.join(dir, 'replay-requests.json'),
+    replayProgress: path.join(dir, 'replay-progress.json'),
   };
 }
 
@@ -704,6 +713,107 @@ function createLaunchObserver({ universeDir, store, config, siteConfig, fetchImp
   };
 }
 
+// ── Replay of past index ranges ─────────────────────────────────────────────
+// The tail keeps only its current position per log, so entries it moved past
+// without recording (2026-12-01 22:50-22:56 UTC: a build whose name reduction
+// threw on every entry counted them as parse errors and advanced) are gone
+// unless that index range is read again. A replay request names a log and a
+// range [start, end); the tailer reads it beside the live logs through the
+// same processEntries, so a name already recorded is a duplicate and nothing
+// is stored twice. Evidence times of replayed names are the time of the
+// replay; a launch job still carries the certificate's own time (ctSeenAt).
+const REPLAY_SCHEMA = 'domainscout.ct-replay/v1';
+const REPLAY_MAX_RANGE = 5000000;
+const REPLAY_MAX_RANGES = 64;
+// A slice in which most entries cannot be read is a fault of this process or
+// of the log, never what the log holds: nothing moves past it.
+const UNREADABLE_MIN_SLICE = 8;
+const mostlyUnreadable = (failed, total) => total >= UNREADABLE_MIN_SLICE && failed * 2 > total;
+
+function readReplayRequests(paths) {
+  const body = readJsonSync(paths.replayRequests);
+  return Array.isArray(body?.requests) ? body.requests : [];
+}
+
+/**
+ * Queues index ranges for replay. `ranges` is [{ log, start, end }]; `log` is
+ * the name or id of a log the tailer has a stored position for (or carries its
+ * own `url` and `api`). Returns { queued, duplicates }. The same log and range
+ * asked for twice is one request until it has been read to its end.
+ */
+async function requestCtReplay({ dataDir, ranges, reason = null, now = Date.now } = {}) {
+  const fail = message => { throw Object.assign(new Error(message), { statusCode: 400 }); };
+  if (!Array.isArray(ranges) || !ranges.length) fail('ranges is required: [{ log, start, end }]');
+  if (ranges.length > REPLAY_MAX_RANGES) fail(`at most ${REPLAY_MAX_RANGES} ranges per request`);
+  const paths = ctPaths(dataDir);
+  const known = Object.entries(readJsonSync(paths.positions)?.logs || {}).map(([id, saved]) => ({ id, ...saved }));
+  const existing = readReplayRequests(paths);
+  const done = readJsonSync(paths.replayProgress)?.ranges || {};
+  const queued = [];
+  const duplicates = [];
+  for (const range of ranges) {
+    const wanted = String(range?.log || '').trim();
+    const start = Number(range?.start);
+    const end = Number(range?.end);
+    if (!wanted) fail('every range needs a log (name or id)');
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start) fail(`invalid range for ${wanted}: start ${range?.start}, end ${range?.end}`);
+    if (end - start > REPLAY_MAX_RANGE) fail(`range for ${wanted} is ${end - start} entries; at most ${REPLAY_MAX_RANGE} per range`);
+    let target = known.find(entry => entry.id === wanted) || known.find(entry => String(entry.name || '').toLowerCase() === wanted.toLowerCase());
+    if (!target && /^https?:\/\//i.test(String(range.url || '')) && ['rfc6962', 'static'].includes(range.api)) target = { id: wanted, name: wanted, api: range.api, url: String(range.url) };
+    if (!target || !target.url) fail(`unknown CT log: ${wanted}`);
+    // A range the log does not hold can never be read: refused here rather than retried for ever.
+    if (Number.isSafeInteger(target.treeSize) && end > target.treeSize) fail(`range for ${wanted} ends at ${end}, beyond the log's ${target.treeSize} entries`);
+    // A range that was already read to its end may be asked for again.
+    const same = [...existing, ...queued].find(r => r.logId === target.id && r.start === start && r.end === end && !done[r.id]?.completedAt);
+    if (same) { duplicates.push(same); continue; }
+    queued.push({
+      id: crypto.randomUUID(), logId: target.id, name: target.name || target.id, api: target.api === 'static' ? 'static' : 'rfc6962', url: target.url,
+      start, end, reason: reason ? String(reason).slice(0, 300) : null, requestedAt: new Date(now()).toISOString(),
+    });
+  }
+  if (queued.length) await atomicJson(paths.replayRequests, { schema: REPLAY_SCHEMA, requests: [...existing, ...queued] });
+  return { queued, duplicates };
+}
+
+/** Every replay request with how far the tailer has read it. */
+function readCtReplay({ dataDir } = {}) {
+  const paths = ctPaths(dataDir);
+  const progress = readJsonSync(paths.replayProgress)?.ranges || {};
+  const ranges = readReplayRequests(paths).map(request => replayView(request, progress[request.id]));
+  return { schema: REPLAY_SCHEMA, ranges, pending: ranges.filter(r => !r.completedAt).length, remaining: ranges.reduce((sum, r) => sum + r.remaining, 0) };
+}
+
+function replayView(request, state) {
+  const position = Number.isSafeInteger(state?.position) ? state.position : request.start;
+  return {
+    ...request, position, remaining: Math.max(0, request.end - position),
+    entries: state?.entries || 0, parseErrors: state?.parseErrors || 0, domains: state?.domains || 0, launches: state?.launches || 0,
+    errors: state?.errors || 0, lastError: state?.lastError || null, lastErrorAt: state?.lastErrorAt || null,
+    startedAt: state?.startedAt || null, updatedAt: state?.updatedAt || null, completedAt: state?.completedAt || null,
+  };
+}
+
+/** POST queues ranges, GET reports them. Token-gated like the other universe operator routes. */
+function registerCtReplayRoutes(app, { dataDir, env = process.env, jsonBody = null } = {}) {
+  const { importAuthorized } = require('./universe-lane');
+  const guard = handler => async (req, res) => {
+    try {
+      res.set('Cache-Control', 'no-store');
+      if (!importAuthorized(req, env)) return res.status(401).json({ error: 'Unauthorized CT replay request' });
+      await handler(req, res);
+    } catch (error) {
+      res.status(error.statusCode || 500).json({ error: error.message || 'CT replay request failed' });
+    }
+  };
+  const post = [guard(async (req, res) => {
+    const result = await requestCtReplay({ dataDir, ranges: req.body?.ranges, reason: req.body?.reason });
+    res.status(202).json({ ...result, replay: readCtReplay({ dataDir }) });
+  })];
+  if (jsonBody) post.unshift(jsonBody);
+  app.post('/api/universe/ct/replay', ...post);
+  app.get('/api/universe/ct/replay', guard(async (req, res) => { res.json(readCtReplay({ dataDir })); }));
+}
+
 // ── Detector (tailer + rule + observer + health) ────────────────────────────
 
 function retryAfterMs(value) {
@@ -1119,7 +1229,12 @@ function createCtLaunchDetector(options = {}) {
       for (let i = 0; i < entries.length; i += config.applySlice) {
         if (i) await yieldLoop();
         const slice = entries.slice(i, i + config.applySlice);
+        const unreadableBefore = tail.parseErrors;
         processEntries(tail, slice);
+        // Entries this process cannot read are not skipped in silence: the
+        // position stays, the log reports the error and reads them again.
+        const unreadable = tail.parseErrors - unreadableBefore;
+        if (mostlyUnreadable(unreadable, slice.length)) throw new Error(`${unreadable} of ${slice.length} entries from ${slice[0].index} could not be read; position held`);
         tail.position = slice[slice.length - 1].index + 1;
       }
       tail.lastReadAt = new Date(clock()).toISOString();
@@ -1148,6 +1263,111 @@ function createCtLaunchDetector(options = {}) {
       const delay = await stepTail(tail);
       await sleep(delay, tail.controller.signal);
     }
+  }
+
+  // ── replay of past ranges (requestCtReplay) ──
+  const replayProgress = readJsonSync(paths.replayProgress)?.ranges || {};
+  let replayActive = null;
+  let replayLoop = null;
+  let lastReplayWrite = 0;
+  let replayChain = Promise.resolve();
+
+  function persistReplay(force = false) {
+    const t = clock();
+    if (!force && t - lastReplayWrite < 2000) return replayChain;
+    lastReplayWrite = t;
+    const body = { schema: REPLAY_SCHEMA, ranges: JSON.parse(JSON.stringify(replayProgress)) };
+    replayChain = replayChain.then(() => atomicJson(paths.replayProgress, body)).catch(error => recordError('replay progress', error));
+    return replayChain;
+  }
+
+  // A live log that is behind comes first: the replay never costs the feed its place at the head.
+  const liveBehind = () => [...tails.values()].some(tail => !tail.retired && tail.position !== null && tail.treeSize !== null && tail.treeSize - tail.position > config.batch * 8);
+
+  function nextReplay() {
+    let requests;
+    try { requests = readReplayRequests(paths); } catch (error) { recordError('replay requests', error); return null; }
+    // In the order asked, except that a range whose last read failed goes behind the others
+    // (least recently failed first): one range that cannot be read never holds up the rest.
+    const open = requests.filter(request => request && request.id && request.url && !replayProgress[request.id]?.completedAt);
+    const failedAt = request => { const state = replayProgress[request.id]; return state?.failing ? String(state.lastErrorAt || '') : ''; };
+    return open.sort((a, b) => (failedAt(a) < failedAt(b) ? -1 : failedAt(a) > failedAt(b) ? 1 : 0))[0] || null;
+  }
+
+  /** Reads one step of a replay range. Returns the pause before the next step. */
+  async function stepReplay(request) {
+    const state = replayProgress[request.id] || (replayProgress[request.id] = {
+      position: request.start, entries: 0, parseErrors: 0, domains: 0, launches: 0, errors: 0, lastError: null, lastErrorAt: null,
+      startedAt: new Date(clock()).toISOString(), updatedAt: null, completedAt: null,
+    });
+    if (state.position >= request.end) {
+      state.completedAt = new Date(clock()).toISOString();
+      state.updatedAt = state.completedAt;
+      log.log?.(`[CtLaunches] replay of ${request.name} ${request.start}-${request.end} complete: ${state.entries} entries, ${state.parseErrors} unreadable, ${state.launches} launches`);
+      await persistReplay(true);
+      return 0;
+    }
+    if (!indexReady || store.deferredRows() > 0 || liveBehind()) return config.pollMs;
+    if (!replayActive || replayActive.id !== request.id) {
+      replayActive = { id: request.id, client: (options.clientFactory || ctLog.createLogClient)({ id: request.logId, name: request.name, api: request.api, url: request.url }, httpOpts), consecutiveErrors: 0 };
+    }
+    // processEntries counts into this as it does into a live tail.
+    const reader = { name: request.name, entries: 0, parseErrors: 0 };
+    try {
+      const stepStart = performance.now();
+      // A tiled log is asked for whole tiles (a partial tile of a past width is no longer published).
+      const readEnd = request.api === 'static' ? Math.ceil(request.end / ctLog.TILE_WIDTH) * ctLog.TILE_WIDTH : request.end;
+      const read = await replayActive.client.read(state.position, readEnd, config.batch);
+      const entries = (read || []).filter(entry => entry.index >= state.position && entry.index < request.end);
+      if (!entries.length || entries[0].index !== state.position) throw new Error(`read returned no entries at ${state.position}`);
+      for (let i = 0; i < entries.length; i += config.applySlice) {
+        if (i) await yieldLoop();
+        if (controller.signal.aborted) return 0;
+        const slice = entries.slice(i, i + config.applySlice);
+        const before = { unreadable: reader.parseErrors, domains: counters.domains };
+        const launches = processEntries(reader, slice);
+        const unreadable = reader.parseErrors - before.unreadable;
+        if (mostlyUnreadable(unreadable, slice.length)) throw new Error(`${unreadable} of ${slice.length} entries from ${slice[0].index} could not be read; replay held`);
+        state.position = slice[slice.length - 1].index + 1;
+        state.entries += slice.length;
+        state.parseErrors += unreadable;
+        state.domains += counters.domains - before.domains;
+        state.launches += launches.length;
+        counters.replayed = (counters.replayed || 0) + slice.length;
+      }
+      state.updatedAt = new Date(clock()).toISOString();
+      state.failing = false;
+      replayActive.consecutiveErrors = 0;
+      persistReplay();
+      const owed = (entries.length * 1000) / config.replayEntriesPerSec - (performance.now() - stepStart);
+      return Math.max(config.requestIntervalMs, owed);
+    } catch (error) {
+      state.errors += 1;
+      state.failing = true;
+      state.lastError = String(error?.message || error).slice(0, 300);
+      state.lastErrorAt = new Date(clock()).toISOString();
+      replayActive.consecutiveErrors += 1;
+      recordError(`replay ${request.name}`, error);
+      persistReplay();
+      const hinted = retryAfterMs(error?.retryAfter);
+      const backoff = Math.min(config.backoffMaxMs, config.backoffMs * 2 ** Math.min(10, replayActive.consecutiveErrors - 1));
+      return Math.min(config.backoffMaxMs, hinted !== null ? Math.max(hinted, backoff) : backoff);
+    }
+  }
+
+  async function runReplay() {
+    while (!controller.signal.aborted) {
+      const request = nextReplay();
+      const delay = request ? await stepReplay(request) : config.replayPollMs;
+      await sleep(delay, controller.signal);
+    }
+  }
+
+  function replayHealth() {
+    let requests = [];
+    try { requests = readReplayRequests(paths); } catch { /* reported by nextReplay */ }
+    const ranges = requests.map(request => replayView(request, replayProgress[request.id]));
+    return { pending: ranges.filter(r => !r.completedAt).length, remaining: ranges.reduce((sum, r) => sum + r.remaining, 0), ranges };
   }
 
   const explicitOnly = () => config.logs.length > 0 && config.logs.every(v => /^(?:rfc6962:|static:)?https?:\/\//i.test(v));
@@ -1240,6 +1460,7 @@ function createCtLaunchDetector(options = {}) {
       firstSeen: firstSeenHealth(),
       config: { windowDays: config.windowDays, zonelessZones: config.zonelessZones, firstSeenHistoryDays: config.firstSeenHistoryDays, batch: config.batch, pollMs: config.pollMs, maxEntriesPerSec: config.maxEntriesPerSec, concurrency: config.concurrency, maxLag: config.maxLag },
       catchUp: { catchingUp: catchingUp(), indexReady, deferred: store.deferredRows(), maxDeferred: config.maxDeferred, drained: counters.drained },
+      replay: replayHealth(),
       logList,
       logs: [...tails.values()].filter(tail => !tail.retired).map(tail => ({
         id: tail.id, name: tail.name, operator: tail.operator, api: tail.api, url: tail.url,
@@ -1302,6 +1523,7 @@ function createCtLaunchDetector(options = {}) {
     Promise.resolve(store.buildRecentFilter?.()).catch(error => recordError('recent filter', error));
     const synced = syncLogs().catch(error => recordError('log list', error));
     if (!resumed) await synced;
+    replayLoop = runReplay().catch(error => recordError('replay', error));
     await writeHealth();
     every(config.healthEveryMs, () => { writeHealth(); });
     every(config.indexRefreshMs, () => { refreshIndex(); });
@@ -1318,13 +1540,15 @@ function createCtLaunchDetector(options = {}) {
     for (const t of timers) clearInterval(t);
     try { await tableCounter?.stop(); } catch { /* already stopped */ }
     await Promise.all([...tails.values()].map(tail => tail.loop).filter(Boolean));
+    await replayLoop;
     await persistPositions(true);
+    await persistReplay(true);
     await observer.stop();
     await writeHealth();
     if (!options.store) store.close();
   }
 
-  return { start, stop, health, writeHealth, refreshIndex, drainDeferred, processEntries, processDomains, stepTail, newTail, syncLogs, tails, observer, store, config, paths, persistPositions, isIndexReady: () => indexReady };
+  return { start, stop, health, writeHealth, refreshIndex, drainDeferred, processEntries, processDomains, stepTail, stepReplay, nextReplay, newTail, syncLogs, tails, observer, store, config, paths, persistPositions, isIndexReady: () => indexReady };
 }
 
 // ── Server side: health read, public line, supervisor ──────────────────────
@@ -1450,4 +1674,5 @@ module.exports = {
   JOURNAL_FILE, SOURCE, LAUNCH_SOURCES, launchSourceOf, domainHash, HEALTH_SCHEMA, ctEnabled, resolveCtConfig, ctPaths, openSqlite, openLaunchStore,
   refreshRecentIndex, evaluateLaunch, createLaunchObserver, createCtLaunchDetector,
   readCtHealth, publicLiveLine, createCtLaunchSupervisor, utcDay, shiftDay,
+  REPLAY_SCHEMA, requestCtReplay, readCtReplay, registerCtReplayRoutes,
 };

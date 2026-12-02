@@ -683,6 +683,44 @@ test('an observed capture that finishes after the day was loaded joins the same 
   assert.equal((await sweep.refreshListingUniverse(db, { store, prefix: cap.prefix, observedZones: ['ai'], clock: () => T0 })).reason, 'current');
 });
 
+test('an observed zone captured again the same day is read again: its new names join, loaded zones are not re-read, the count stays true', async () => {
+  const db = new Database(':memory:');
+  recon.ensureReconstructionSchema(db);
+  const cap = captureStore('2026-11-29', { com: [ns('alpha.com', 'ns3.afternic.com', 'ns4.afternic.com'), ''].join('\n') });
+  const extra = new Map();
+  const publish = (key, names) => {
+    const body = zlib.gzipSync(Buffer.from([...names.map(name => ns(name, 'ns1.afternic.com', 'ns2.afternic.com')), ''].join('\n')));
+    extra.set(key, body);
+    extra.set(`${cap.prefix}/observed/ai/latest.json`, Buffer.from(JSON.stringify({ tld: 'ai', day: '2026-11-29', complete: true, receipt: { tld: 'ai', snapshot: { key, bytes: body.length, sha256: crypto.createHash('sha256').update(body).digest('hex') } } })));
+  };
+  const reads = [];
+  const store = {
+    async get(key) { return extra.has(key) ? extra.get(key) : cap.store.get(key); },
+    async getStream(key) { reads.push(key); return extra.has(key) ? Readable.from([extra.get(key)]) : cap.store.getStream(key); },
+  };
+  const refresh = () => sweep.refreshListingUniverse(db, { store, prefix: cap.prefix, observedZones: ['ai'], clock: () => T0 });
+  publish('snap/observed-ai-small.gz', ['brand.ai']);
+  assert.equal((await refresh()).names, 2);
+  assert.equal((await refresh()).reason, 'current');
+  db.prepare(`UPDATE ${sweep.TABLE} SET state = 1 WHERE domain = 'brand.ai'`).run();
+
+  publish('snap/observed-ai-full.gz', ['brand.ai', 'compute.ai', 'inference.ai']);
+  reads.length = 0;
+  const again = await refresh();
+  assert.equal(again.refreshed, true);
+  assert.deepEqual(reads, ['snap/observed-ai-full.gz'], 'only the zone captured again is read');
+  assert.equal(again.names, 4, 'names the day already held are not counted twice');
+  assert.deepEqual(db.prepare(`SELECT domain, state FROM ${sweep.TABLE} ORDER BY domain`).all().map(x => `${x.domain}:${x.state}`), ['alpha.com:0', 'brand.ai:1', 'compute.ai:0', 'inference.ai:0'], 'a name already there keeps its listing state');
+  assert.equal((await refresh()).reason, 'current');
+
+  // A lane that loaded the day before it recorded which capture it read reads the observed zone once more.
+  db.prepare(`DELETE FROM ${sweep.META_TABLE} WHERE key = 'universe_observed_runs'`).run();
+  reads.length = 0;
+  assert.equal((await refresh()).names, 4);
+  assert.deepEqual(reads, ['snap/observed-ai-full.gz']);
+  assert.equal((await refresh()).reason, 'current');
+});
+
 test('by default only .com and .ai are swept; a name in any other zone is left out of the universe', async () => {
   assert.deepEqual([...sweep.sweptZones({})].sort(), ['ai', 'com']);
   assert.equal(sweep.sweptZones({ DOMAINSCOUT_SALE_WATCH_LISTING_SWEEP_ZONES: '*' }), null);

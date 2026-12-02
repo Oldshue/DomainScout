@@ -11,6 +11,8 @@ const UNIVERSE_TOKEN_POST_PATHS = Object.freeze([
   '/api/universe/ns-movement/import',
   '/api/universe/pull',
   '/api/universe/observed/run',
+  // Read a past index range of a CT log again (server/ct-launches.js requestCtReplay).
+  '/api/universe/ct/replay',
 ]);
 
 // Mutating automation routes that require the narrower agent token. The
