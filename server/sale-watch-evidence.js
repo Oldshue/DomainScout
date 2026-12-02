@@ -8,6 +8,7 @@ const { assessNameAlpha } = require('./domain-quality');
 const {
   buildClassifier, classifyNameservers, CLASS_REGISTRAR, CLASS_HOSTING, CLASS_SELLER, CLASS_PARKING,
   isExpiryDestination, buildPlatformMatcher, learnedPlatformDecision, sharedDnsClass, nsSetKey, registrableNsDomain,
+  registrarRunsNameservers, accountScopedDns, hostingCompanyDns,
 } = require('./nameserver-classes');
 const DAY = 86400000;
 // v19: registration-anniversary expiries are classified as expirations (never
@@ -19,6 +20,39 @@ const DAY = 86400000;
 // hosting DNS, and a re-admitted departure is not called a likely sale before
 // it has been checked once.
 const VERSION = 'sale-evidence-v22';
+// The sale rule's own revision. VERSION is deliberately NOT bumped for it: a
+// VERSION change re-judges every stored row (4 million, at 8-20 rows a second),
+// and only seller departures can change under this rule. The stored-assessment
+// lane re-judges those alone, newest departure first, and records this number
+// when it is done (server/sale-watch-assessments.js, sold-rule pass).
+// 2 (2026-12-02): a name that was listed at a marketplace and left for
+// nameservers its seller does not run is a sale, site or no site.
+const SOLD_RULE = 2;
+// Several marketplace departures on one exact nameserver set are one owner
+// moving names, not buyers. Applied where one set means one owner: a private
+// nameserver pair (three in a day or in the week around the departure), and a
+// Cloudflare account pair or Route 53 zone set (three in a day, six in the
+// week: unrelated accounts do share a pair by chance, about 0.17 arrivals a
+// day per pair in use, so three in a week happens to one single buyer in six).
+const ONE_OWNER_DAILY = 3;
+const ONE_OWNER_WEEKLY = 3;
+const ONE_OWNER_WEEKLY_SHARED_PAIR = 6;
+// A private nameserver whose own name says what it serves: an expiry or
+// redemption holding page, a parking page or a for-sale lander.
+const SALE_OR_EXPIRY_HOST = /expir|redemption|pendingdelete|for-?sale|parking|suspend|unused|verif(?:y|ication)|(?:^|[.-])(?:parked|park)\d*(?=[.-]|$)/i;
+// On DNS every customer of a provider shares (a registrar's default set, Wix,
+// Vercel), one day's marketplace arrivals say nothing unless they jump: at
+// least this many, and more than this multiple of the week's daily average.
+// (2026-11-20/21: one Atom seller moved about 300 names from eNom to GoDaddy,
+// each with a registrar transfer; eNom's default set normally takes a handful.)
+const SHARED_SET_SPIKE_MIN = 10;
+const SHARED_SET_SPIKE_RATIO = 3;
+// A name registered this recently is still its registrant's new registration
+// (a drop catch being delivered, a hand registration being set up), not a
+// listing that sold: 2026-11-18..12-01, 218 of 575 HugeDomains / NameBright
+// internal departures and 84 of 91 Juming ones were under 30 days old, against
+// 21 of 1,297 from Afternic.
+const NEW_REGISTRATION_DAYS = 30;
 // A name that leaves seller DNS within this many days after its registration
 // anniversary, with no registrar transfer and no built site, lapsed: the
 // registrar pulled the marketplace nameservers when the term ended.
@@ -54,7 +88,7 @@ function websitePurpose({ html = '', title = '', finalUrl = '', status = 200, ho
   if ($) $('script, style, noscript, template, svg').remove();
   const text = `${title} ${$ ? $('*').contents().filter((_, node) => node.type === 'text').map((_, node) => $(node).text()).get().join(' ') : ''}`.replace(/\s+/g, ' ').trim();
   const domainSaleLatin = /\b(?:this domain (?:name )?(?:is |may be )?(?:for sale|available|can be yours)|buy (?:this|the) domain|purchase (?:this|the) domain|domain (?:name )?for sale|acquire (?:this|the) domain|inquire about this domain|make an offer (?:on|for) (?:this|the) domain|steht zum verkauf|domain kaufen|domain zu verkaufen|domaine (?:est )?[àa] vendre|acheter ce domaine|dominio (?:est[áa] )?en venta|comprar este dominio|dominio in vendita|domein te koop|dom[ííi]nio [àa] venda|sat[ıi]l[ıi]k (?:alan ad[ıi]|domain))\b/i.test(text);
-  const domainSaleNonLatin = /(?<![a-z0-9])(?:домен продается|купить домен|域名出售|域名转让|出售此域名)(?![a-z0-9])/i.test(text);
+  const domainSaleNonLatin = /(?<![a-z0-9])(?:домен продается|купить домен|域名出售|域名转让|出售此域名|转让出售|域名交易|域名售卖|売り出し中のドメイン|ドメイン(?:名)?(?:を)?(?:販売|売却|売り出し))(?![a-z0-9])/i.test(text);
   const domainSale = domainSaleLatin || domainSaleNonLatin;
   const storefront = /\b(?:premium domain (?:name |names )?(?:available|for (?:sale|your brand))|premium domains?\b.{0,40}\b(?:available|for sale|turnkey)|turnkey businesses\b.{0,30}\bpremium domains?|(?:business|company|brand) name generator|business name - company name|parking landing|domain parked|parked (?:domain|page)|domain is parked|this domain is (?:parked|reserved)|domain name for your brand)\b/i.test(text);
   const offer = /\b(?:make an offer|buy now|lease.to.own|inquire now|request (?:a )?price|purchase domain|acquire domain)\b/i.test(text);
@@ -234,7 +268,7 @@ function classifyPlatformDestination(hosts, day, learnedPlatformLookup) {
   return { isPlatform: true, provider: registrableNsDomain(nsKey.split(',')[0]), matchedHost: nsKey.split(',')[0], learned: true };
 }
 
-function assessSaleEntry(entry, { now = new Date(), previous = null, learnedPlatformLookup = null } = {}) {
+function assessSaleEntry(entry, { now = new Date(), previous = null, learnedPlatformLookup = null, departureCohortLookup = null } = {}) {
   const d = entry.discovery || {};
   const hp = d.homepage || {};
   const rdap = d.rdap || {};
@@ -350,6 +384,64 @@ function assessSaleEntry(entry, { now = new Date(), previous = null, learnedPlat
   const expiryStatus = (rdap.statuses || []).map(normalizedStatus).find(s => EXPIRY_STATUSES.includes(s))
     || (anniversary && (rdap.statuses || []).map(normalizedStatus).find(s => EXPIRY_SUPPORT_STATUSES.includes(s))) || null;
   const lapsed = !!(anniversary || expiryStatus) && !transferNearDeparture && !recentTransfer && !buyerUse;
+  // ── Left the marketplace it was listed on (owner, 2026-12-02) ────────────
+  // A name listed for sale at a marketplace (its nameservers were the
+  // marketplace's) that now sits on nameservers the seller does not run was
+  // sold or changed hands: a DNS / hosting provider, a private nameserver, or
+  // another registrar's. No site is needed. What a seller does to their own
+  // name leaves other footprints, and each stays excluded: the same
+  // registrar's default nameservers with no registrar change (a delisted
+  // listing), another marketplace or parking set, an expiry, a for-sale page
+  // still up, and several names landing on one owner's nameservers at once.
+  // Both first checks must be in: the registry record (anniversary, transfer,
+  // registrar) and the site (a for-sale lander can sit on any nameserver).
+  const lowerHost = ns => String(ns).toLowerCase().replace(/\.$/, '');
+  const sedoListed = priorNsPresent && entry.sellerNameservers.every(ns => /(?:^|\.)sedoparking\.com$/.test(lowerHost(ns)));
+  // ns1/ns2.namebrightdns.com is where a NameBright account's names sit: a
+  // HugeDomains purchase after delivery, and every DropCatch win. A name under
+  // a year old there is its registrant's own catch moving to its DNS, not a
+  // listing that sold (2026-11-30: 8 of 25 such departures, all 58-81 days old).
+  const accountDnsOrigin = priorNsPresent && entry.sellerNameservers.every(ns => /^ns[12]\.namebrightdns\.com$/.test(lowerHost(ns)));
+  const listedOrigin = (marketplaceOrigin || sedoListed) && !(accountDnsOrigin && !(ageAtDeparture != null && ageAtDeparture >= 365));
+  const destinationShared = sharedDnsClass(destinationHosts);
+  const saleNamedDestination = destinationShared == null && destinationHosts.some(ns => SALE_OR_EXPIRY_HOST.test(lowerHost(ns)));
+  const registrarRuns = registrarRunsNameservers(destinationHosts, rdap.registrar);
+  const registryChecked = !!d.rdap && !rdap.error && ((rdap.events || []).length > 0 || !!rdap.registrar);
+  const siteChecked = !!d.homepage;
+  let cohort = null;
+  if (typeof departureCohortLookup === 'function' && destinationHosts.length) {
+    try { cohort = departureCohortLookup(nsSetKey(destinationHosts), movement.day || observedDepartureDate) || null; } catch { cohort = null; }
+  }
+  // dailyCount: the most seller departures this exact set took on one day (the
+  // departure day or a day either side: a refined departure day can sit a day
+  // off the tape's); weekCount: all of them from a week before to a day after.
+  const cohortDaily = Number(cohort?.dailyCount) || 0;
+  const cohortWeekly = Math.max(cohortDaily, Number(cohort?.weekCount) || 0);
+  const cohortUsual = Math.max(0, cohortWeekly - cohortDaily) / 8;
+  const oneOwnerSet = destinationShared === CLASS_HOSTING ? accountScopedDns(destinationHosts) : destinationShared == null;
+  const sharedSetSpike = !oneOwnerSet && cohortDaily >= SHARED_SET_SPIKE_MIN && cohortDaily > SHARED_SET_SPIKE_RATIO * (cohortUsual + 1);
+  const oneOwnerCohort = (oneOwnerSet && (cohortDaily >= ONE_OWNER_DAILY || cohortWeekly >= (destinationShared == null ? ONE_OWNER_WEEKLY : ONE_OWNER_WEEKLY_SHARED_PAIR))) || sharedSetSpike;
+  // Nameservers under the name itself (ns1.<name>): each name has its own set,
+  // so a batch cannot be seen as one. 2026-11-18..12-01: 319 of 668 private
+  // destinations, in same-day runs of one registrar and one registration age.
+  const ownLabelNameservers = destinationShared == null && destinationHosts.length > 0
+    && destinationHosts.every(ns => lowerHost(ns).endsWith(`.${String(entry.domain).toLowerCase()}`));
+  // The registrar's own DNS is where a delisted name lands, and where an owner
+  // moving registrars lands too: neither is a sale without a site (the
+  // built-site rule judges that). So a registrar's default set never counts
+  // here, registrar change or not. 2026-11-18..12-01, a one-in-five sample of
+  // such departures with a registrar change on record: 98 of 104 were two
+  // sellers' portfolios (about 300 Atom names from eNom to GoDaddy, a run of
+  // .tech names into Squarespace). A web host's nameservers count when the
+  // registry record is at another company: a customer pointed the name there.
+  const sellerCouldRunDestination = destinationShared === CLASS_REGISTRAR
+    ? !(hostingCompanyDns(destinationHosts) && registrarRuns === false)
+    : registrarRuns === true;
+  const newRegistration = ageAtDeparture != null && ageAtDeparture < NEW_REGISTRATION_DAYS && !transferNearDeparture;
+  const leftListedCandidate = listedOrigin && moved && destinationHosts.length > 0 && cleanDestination && !ownerMigration && !lapsed && !relisted && !uncheckedReadmission && !reported;
+  const leftMarketplace = leftListedCandidate && !saleNamedDestination && !ownLabelNameservers && !oneOwnerCohort && !newRegistration && registryChecked && siteChecked
+    && !sellerCouldRunDestination;
+  const redirectedSite = purpose.kind === 'operating' && !!identity.finalHost && identity.finalHost !== String(entry.domain).toLowerCase().replace(/^www\./, '');
   let tier = 'suspected', classification = 'unconfirmed-move', reason, basis = null;
   if (reported) { tier = entry.tier; classification = 'reported-sale'; reason = entry.rationale; }
   else if (expiration) { tier = 'excluded'; classification = 'expiration'; reason = priorExpiryOrigin && !delegation.expiration ? 'Prior delegation was an expiry, renewal-reminder or redemption provider (e.g. expiry/redemption DNS or an expiration/renewal notice host). This reads as the owner renewing or recovering the name from expiry, not a marketplace sale; retain the history and recheck.' : `Current delegation or registry status indicates expiration or deletion processing${expiryMatch.isExpiry ? ` (destination nameservers are ${expiryMatch.provider || 'an expiry/redemption host'}${expiryMatch.matchedHost ? `, ${expiryMatch.matchedHost}` : ''})` : ''}. This is not evidence of an end-user purchase; retain the history and recheck.`; }
@@ -365,6 +457,7 @@ function assessSaleEntry(entry, { now = new Date(), previous = null, learnedPlat
     ? `Left seller DNS ${anniversary.daysAfter} day${anniversary.daysAfter === 1 ? '' : 's'} after its ${anniversary.basis === 'expiration' ? 'yearly expiry date' : 'registration anniversary'} on ${anniversary.anniversary}${anniversary.registeredDay ? ` (registered ${anniversary.registeredDay})` : ''}`
     : `Registry status "${(rdap.statuses || []).find(s => normalizedStatus(s) === expiryStatus)}" marks the end of the registration term`}${anniversary && expiryStatus ? `, with registry status "${(rdap.statuses || []).find(s => normalizedStatus(s) === expiryStatus)}"` : ''}. No registrar transfer and no built site followed: the registration lapsed or auto-renewed at the registrar and the marketplace nameservers were removed. This is an expiry, not a purchase.`; }
   else if (marketplaceOrigin && moved && transferNearDeparture && cleanDestination && !relisted) { tier = 'probable'; classification = 'likely-sale'; basis = 'transfer'; reason = 'Left marketplace DNS and the registry recorded a transfer to another registrar within 14 days. Buyer use is not required: the control change is the sale footprint. Owner consolidation across registrars remains possible.'; }
+  else if (leftMarketplace) { tier = 'probable'; classification = 'likely-sale'; basis = 'left-marketplace'; reason = `Listed for sale at ${priorOriginClass?.provider || 'a marketplace'} and left for ${destinationShared === CLASS_HOSTING ? 'a DNS or hosting provider' : destinationShared === CLASS_REGISTRAR ? 'the nameservers of a registrar that does not hold the name' : 'private nameservers'}${platformLabel(destinationHosts)} that the seller does not run. That is what a sale or a change of hands looks like the day after it happens; no site is required${buyerUse ? ', and a site already runs on it' : redirectedSite ? `, and it redirects to a live site on ${identity.finalHost}` : ''}. Not an expiry, not a delisting to the registrar's default nameservers, not a move to another marketplace and not one owner moving a batch. Payment and the new owner are not observed.`; }
   else if (moved && (entry.sellerNameservers || []).length > 0 && !registrarOrigin && buyerUse && !bulkMigration && !bulkAdoption && (recentTransfer || registrarChanged || recordedRegistrarChange) && !relisted) { tier = 'probable'; classification = 'likely-sale'; basis = 'built'; reason = 'Seller-DNS departure and operating use are corroborated by a dated registrar transfer. A same-owner transfer or owner development remains possible; payment and ownership are not confirmed.'; }
   else if (offMarketQuiet) { tier = 'probable'; classification = 'likely-sale'; basis = 'off-market'; reason = `Left marketplace DNS for registrar-default or hosting nameservers in a small cohort and stayed off-market for ${daysSinceDeparture} days with no relisting or expiry. A same-registrar account transfer (marketplace fast transfer) leaves exactly this footprint; a withdrawn listing usually reappears on another marketplace instead.`; }
   else if (registrarOrigin && moved && buyerUse && (recentTransfer || registrarChanged || recordedRegistrarChange) && !bulkMigration && !bulkAdoption) { tier = 'suspected'; classification = 'transferred-and-built'; reason = 'The name changed registrar near its move off registrar-default DNS and now serves an operating site under its own brand. No marketplace listing was observed, so this may be a private sale or an owner consolidating registrars; treat as a lead, not a confirmed sale.'; }
@@ -382,13 +475,28 @@ function assessSaleEntry(entry, { now = new Date(), previous = null, learnedPlat
     reason = `Prior delegation was ${priorDescription}, not a marketplace or parking lander, and no independent prior for-sale evidence (parked/for-sale homepage classification or aftermarket listing) is on file. This reads as the existing owner moving hosts or registrars, not a sale.`;
   }
   return { ...entry, tier, classification, rationale: reason, reportDate: observedDepartureDate,
-    assessment: { version: VERSION, assessedAt: new Date(now).toISOString(), stale, reprobeDue: stale, relisted, reported, delegation, buyerUse: !!buyerUse, ownRegistration, ageAtDeparture, registrationDateNeeded: !!(siteBuilt && ownRegistration && ageAtDeparture == null), identity, parkingOrigin, transfer, basis, daysSinceDeparture, departureDay: observedDepartureDate, departureDaySource, nameQuality, contentQuality: purpose.spam ? 'spam' : 'ok',
-      signals: [moved && 'Seller-DNS departure observed', stale && classification === 'likely-sale' && 'Re-probe due: last observation is older than 72 hours (verdict held until counter-evidence)', buyerUse && 'Matching-brand operating destination observed', pending && 'Registry pending transfer', recentTransfer && 'Dated registry transfer', (registrarChanged || recordedRegistrarChange) && 'Observed registrar change', rdap.lastChangedAt && 'RDAP last changed (not sale proof)', registrarOrigin && 'Registrar-default origin (no marketplace listing observed)', transferNearDeparture && 'Registry transfer within 14 days of departure', offMarketQuiet && 'Stayed off-market after leaving marketplace DNS', registrarPlaceholder && 'Registrar default DNS with the registrar\'s parked page (not sale or parking evidence)'].filter(Boolean),
-      counterEvidence: [classification === 'expiration' && basis === 'anniversary' && reason, expiration && `Expiration/deletion evidence contradicts a purchase inference${expiryMatch.isExpiry && expiryMatch.provider ? ` (destination is ${expiryMatch.provider}${expiryMatch.matchedHost ? `, ${expiryMatch.matchedHost}` : ''})` : ''}`, delegation.parking && 'Destination DNS remains on known parking or sale infrastructure', platformDestination.isPlatform && `Destination nameservers remain on ${platformDestination.provider || 'a cataloged platform'}${platformDestination.matchedHost ? ` (${platformDestination.matchedHost})` : ''}, ${platformDestination.learned ? 'a newly-learned platform destination' : 'known marketplace/parking/investor-platform infrastructure'}`, parkingOrigin && 'Prior delegation was parking infrastructure, not proof of a seller lander', !identity.aligned && moved && 'Destination branding does not establish adoption of this name', ownRegistration && `Left a registrar's default parking${ageAtDeparture != null ? ` ${ageAtDeparture} days after it was registered` : ' and its registration date is not known'}: a new registration being set up by its registrant, not a sale`, purpose.kind === 'placeholder' && purpose.reason, bulkMigration && `${d.movement.cohortSize} departures share this exact destination DNS set; a coordinated migration is possible`, bulkAdoption && `${d.kit.size} names share this destination brand; one operator adopting many names is a portfolio, not an end-user purchase`, rdap.error && `RDAP lookup unavailable: ${rdap.error}`, hp.error && `Website lookup unavailable: ${hp.error}`, forSale && (purpose.reason || 'Sale/parking destination persists'), ownerMigration && reason, classification === 'no-seller-origin' && reason, stale && classification !== 'likely-sale' && 'Current observation is stale', relisted && 'Name was relisted on marketplace or parking DNS after departure', !reported && 'Payment and change of owner are not observed', !transferNearDeparture && 'No dated registrar transfer evidence'].filter(Boolean),
+    assessment: { version: VERSION, assessedAt: new Date(now).toISOString(), stale, reprobeDue: stale, relisted, reported, delegation, buyerUse: !!buyerUse, ...(leftMarketplace ? { leftMarketplace: true } : {}), ownRegistration, ageAtDeparture, registrationDateNeeded: !!(siteBuilt && ownRegistration && ageAtDeparture == null), identity, parkingOrigin, transfer, basis, daysSinceDeparture, departureDay: observedDepartureDate, departureDaySource, nameQuality, contentQuality: purpose.spam ? 'spam' : 'ok',
+      signals: [moved && 'Seller-DNS departure observed', leftMarketplace && 'Left the marketplace it was listed on for nameservers the seller does not run', leftMarketplace && redirectedSite && `Redirects to a live site on ${identity.finalHost}`, stale && classification === 'likely-sale' && 'Re-probe due: last observation is older than 72 hours (verdict held until counter-evidence)', buyerUse && 'Matching-brand operating destination observed', pending && 'Registry pending transfer', recentTransfer && 'Dated registry transfer', (registrarChanged || recordedRegistrarChange) && 'Observed registrar change', rdap.lastChangedAt && 'RDAP last changed (not sale proof)', registrarOrigin && 'Registrar-default origin (no marketplace listing observed)', transferNearDeparture && 'Registry transfer within 14 days of departure', offMarketQuiet && 'Stayed off-market after leaving marketplace DNS', registrarPlaceholder && 'Registrar default DNS with the registrar\'s parked page (not sale or parking evidence)'].filter(Boolean),
+      counterEvidence: [classification === 'expiration' && basis === 'anniversary' && reason,
+        leftListedCandidate && sellerCouldRunDestination && !saleNamedDestination && !oneOwnerCohort && (registrarRuns === true
+          ? `Left the marketplace for ${rdap.registrar}'s own nameservers: a delisted listing leaves exactly this footprint`
+          : `Left the marketplace for a registrar's default nameservers${transferNearDeparture ? ' with a registrar change: an owner moving registrars leaves this footprint as often as a buyer does' : ': a delisted listing leaves this footprint'}`),
+        leftListedCandidate && oneOwnerCohort && `${sharedSetSpike ? `${cohortDaily} marketplace departures landed on this shared nameserver set in one day, against about ${Math.round(cohortUsual)} a day around it` : cohortDaily >= ONE_OWNER_DAILY ? `${cohortDaily} marketplace departures landed on this exact nameserver set that day` : `${cohortWeekly} marketplace departures landed on this exact nameserver set within a week`}: one owner moving names, not a buyer`,
+        leftListedCandidate && saleNamedDestination && 'Destination nameservers are named for an expiry, parking, verification or for-sale page',
+        leftListedCandidate && ownLabelNameservers && 'Destination nameservers sit under the name itself; batches set up this way cannot be told from one buyer',
+        leftListedCandidate && newRegistration && `Left the marketplace ${ageAtDeparture} days after it was registered, with no registrar change: a new registration being set up or delivered, not a listing that sold`,
+        leftListedCandidate && !saleNamedDestination && !ownLabelNameservers && !oneOwnerCohort && !registryChecked && 'Registry record not read yet: an expiry cannot be ruled out',
+        leftListedCandidate && !saleNamedDestination && !ownLabelNameservers && !oneOwnerCohort && !newRegistration && registryChecked && !siteChecked && 'Site not checked yet: a for-sale page cannot be ruled out', expiration && `Expiration/deletion evidence contradicts a purchase inference${expiryMatch.isExpiry && expiryMatch.provider ? ` (destination is ${expiryMatch.provider}${expiryMatch.matchedHost ? `, ${expiryMatch.matchedHost}` : ''})` : ''}`, delegation.parking && 'Destination DNS remains on known parking or sale infrastructure', platformDestination.isPlatform && `Destination nameservers remain on ${platformDestination.provider || 'a cataloged platform'}${platformDestination.matchedHost ? ` (${platformDestination.matchedHost})` : ''}, ${platformDestination.learned ? 'a newly-learned platform destination' : 'known marketplace/parking/investor-platform infrastructure'}`, parkingOrigin && 'Prior delegation was parking infrastructure, not proof of a seller lander', !identity.aligned && moved && 'Destination branding does not establish adoption of this name', ownRegistration && `Left a registrar's default parking${ageAtDeparture != null ? ` ${ageAtDeparture} days after it was registered` : ' and its registration date is not known'}: a new registration being set up by its registrant, not a sale`, purpose.kind === 'placeholder' && purpose.reason, bulkMigration && `${d.movement.cohortSize} departures share this exact destination DNS set; a coordinated migration is possible`, bulkAdoption && `${d.kit.size} names share this destination brand; one operator adopting many names is a portfolio, not an end-user purchase`, rdap.error && `RDAP lookup unavailable: ${rdap.error}`, hp.error && `Website lookup unavailable: ${hp.error}`, forSale && (purpose.reason || 'Sale/parking destination persists'), ownerMigration && reason, classification === 'no-seller-origin' && reason, stale && classification !== 'likely-sale' && 'Current observation is stale', relisted && 'Name was relisted on marketplace or parking DNS after departure', !reported && 'Payment and change of owner are not observed', !transferNearDeparture && 'No dated registrar transfer evidence'].filter(Boolean),
     },
     ...(entry.discovery ? { discovery: { ...d, transferEvidence: transfer } } : {}),
   };
 }
+// " (Cloudflare)" for a cataloged destination, " (ns1.example.net)" for a private one.
+function platformLabel(hosts) {
+  const label = require('./nameserver-classes').destinationLabel(hosts);
+  return label ? ` (${label})` : '';
+}
+
 function isAcquisitionLead(entry) {
   return ['likely-sale', 'acquisition-candidate', 'seller-departure', 'transfer-in-progress', 'transfer-completed', 'transferred-and-built'].includes(entry.classification) && !entry.assessment?.delegation?.expiration;
 }
@@ -412,7 +520,7 @@ function evidenceRank(entry) {
 // strength, under exactly one verdict group. The order is the display order.
 const LEDGER_VERDICTS = Object.freeze(['sold', 'lead', 'moved', 'expired', 'unknown', 'portfolio']);
 const LEDGER_VERDICT_OF = Object.freeze({
-  // Sold only with a built site (see ledgerVerdict); otherwise these are leads.
+  // Sold when the name left the marketplace it was listed on, or a built site runs on it (see ledgerVerdict); otherwise these are leads.
   'likely-sale': 'lead', 'transferred-and-built': 'lead', 'transfer-completed': 'lead',
   'acquisition-candidate': 'lead', 'seller-departure': 'lead', 'transfer-in-progress': 'lead',
   'platform-destination': 'moved', 'lander-migration': 'moved',
@@ -421,12 +529,17 @@ const LEDGER_VERDICT_OF = Object.freeze({
   'portfolio-kit': 'portfolio',
 });
 // An actual sale (owner rule, 2026-11-30: "actual sales, no more, no less"; "this
-// is supposed to perfectly capture non-reported sales"): the name left a seller
-// or parking nameserver AND a built site now runs on it. A sale someone
-// reported is not what this ledger is for and has no verdict here. Leaving a marketplace and staying off it, or a
-// registrar transfer alone, is not a sale: an owner pulling listings or moving
-// registrars leaves the same footprint (13 names of one owner left Afternic
-// for registrar-default DNS on 2026-11-09 and were all counted sold).
+// is supposed to perfectly capture non-reported sales"; 2026-12-02: "i need to
+// know what sells", the day after it happens). Two ways in:
+//   * the name was listed at a marketplace and left for nameservers its seller
+//     does not run (assessment.leftMarketplace, decided in assessSaleEntry with
+//     every exclusion applied). No site needed;
+//   * the name left a seller or parking nameserver AND a built site runs on it.
+// A sale someone reported is not what this ledger is for and has no verdict
+// here. Leaving a marketplace for the same registrar's default nameservers and
+// staying off it is not a sale: an owner pulling listings leaves that footprint
+// (13 names of one owner left Afternic for registrar-default DNS on 2026-11-09
+// and were all counted sold).
 const BUILT_SALE_CLASSIFICATIONS = Object.freeze(['likely-sale', 'transferred-and-built', 'transfer-completed', 'acquisition-candidate', 'seller-departure', 'transfer-in-progress']);
 /**
  * The ledger verdict group of an assessed entry, or null when the entry never
@@ -436,7 +549,7 @@ const BUILT_SALE_CLASSIFICATIONS = Object.freeze(['likely-sale', 'transferred-an
 function ledgerVerdict(entry) {
   let verdict = LEDGER_VERDICT_OF[entry?.classification];
   if (!verdict) return null;
-  if (BUILT_SALE_CLASSIFICATIONS.includes(entry.classification) && entry.assessment?.buyerUse === true) verdict = 'sold';
+  if (BUILT_SALE_CLASSIFICATIONS.includes(entry.classification) && (entry.assessment?.buyerUse === true || entry.assessment?.leftMarketplace === true)) verdict = 'sold';
   const prior = Array.isArray(entry.sellerNameservers) ? entry.sellerNameservers : [];
   if (!prior.length) return null;
   const klass = classifyNameservers(prior, classifyDelegationHost).klass;
@@ -452,4 +565,4 @@ function matchesSaleView(entry, view = 'all') {
   return true;
 }
 
-module.exports = { LEDGER_VERDICTS, LEDGER_VERDICT_OF, ledgerVerdict, anniversaryExpiry, ANNIVERSARY_EXPIRY_DAYS, matchesSaleView, isAcquisitionLead, isAlphaEntry, evidenceRank, VERSION, websitePurpose, destinationIdentity, rdapEvidence, isCoordinatedMigration, assessSaleEntry };
+module.exports = { SOLD_RULE, ONE_OWNER_DAILY, LEDGER_VERDICTS, LEDGER_VERDICT_OF, ledgerVerdict, anniversaryExpiry, ANNIVERSARY_EXPIRY_DAYS, matchesSaleView, isAcquisitionLead, isAlphaEntry, evidenceRank, VERSION, websitePurpose, destinationIdentity, rdapEvidence, isCoordinatedMigration, assessSaleEntry };

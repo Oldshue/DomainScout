@@ -77,6 +77,18 @@ const REGISTRAR_DEFAULT_NAMESERVERS = Object.freeze([
   { provider: 'iPage default', nameserver: 'ipage.com' },
   { provider: 'Joker.com default', nameserver: 'joker.com' },
   { provider: 'United Domains default', nameserver: 'ns14.net' },
+  // Registrar defaults seen as destinations of marketplace departures in
+  // production (2026-11-18..12-01); each name on them was registered at that
+  // registrar or one of its resellers.
+  { provider: 'STRATO default', nameserver: 'rzone.de' },
+  { provider: 'DonDominio default', nameserver: 'dondominio.com' },
+  { provider: 'TierraNet default', nameserver: 'domaindiscover.com' },
+  { provider: 'ResellerClub / PDR default', nameserver: 'orderbox-dns.com' },
+  { provider: 'Domeneshop default', nameserver: 'hyp.net' },
+  { provider: 'Simply.com default', nameserver: 'simply.com' },
+  { provider: 'OVH default', nameserver: 'anycast.me' },
+  { provider: 'Rakko Domain default', nameserver: 'rakko.zone' },
+  { provider: 'Fabulous default', nameserver: 'fabulous.com' },
 ]);
 
 const HOSTING_NAMESERVERS = Object.freeze([
@@ -206,6 +218,8 @@ const SELLER_NAMESERVERS = Object.freeze([
   { provider: 'Nameify', nameserver: 'nameify.com' },
   { provider: 'NameAgents', nameserver: 'nameagents.com' },
   { provider: 'DNX', nameserver: 'dnx.com' },
+  // A marketplace's own nameservers, seen as a destination of Sedo departures (2026-11-29).
+  { provider: 'EliteDomains', nameserver: 'elitedomains.com' },
 ]);
 
 const PARKING_NAMESERVERS = Object.freeze([
@@ -447,6 +461,86 @@ function sharedDnsClass(hosts) {
   return klass === CLASS_REGISTRAR || klass === CLASS_HOSTING ? klass : null;
 }
 
+// ── Whose default nameservers are these ───────────────────────────────────
+// A name on a registrar's default nameservers is normally registered at that
+// registrar. REGISTRAR_DNS_FAMILIES says which registrar names (as the registry
+// record spells them) run each cataloged default set, so a caller can tell
+// "left the marketplace for its own registrar's default DNS" (what a delisted
+// listing looks like) from "now on another company's DNS". Only sets listed
+// here can be told apart; any other set answers null (unknown).
+const REGISTRAR_DNS_FAMILIES = Object.freeze([
+  { suffixes: ['domaincontrol.com', 'godaddy.com', 'secureserver.net'], registrar: /go ?daddy|wild west domains|blue razor|domains by proxy/i },
+  { suffixes: ['registrar-servers.com', 'namecheaphosting.com'], registrar: /namecheap|enom/i },
+  { suffixes: ['dns-parking.com', 'hostinger.com'], registrar: /hostinger/i },
+  { suffixes: ['name-services.com'], registrar: /enom|tucows/i },
+  { suffixes: ['ui-dns.com', 'ui-dns.org', 'ui-dns.biz', 'ui-dns.de', '1and1.com'], registrar: /ionos|1\s*&\s*1|1and1|united.?domains/i },
+  { suffixes: ['dynadot.com'], registrar: /dynadot/i },
+  { suffixes: ['dnsowl.com', 'namesilo.com'], registrar: /namesilo/i },
+  { suffixes: ['porkbun.com'], registrar: /porkbun/i },
+  { suffixes: ['spaceship.net'], registrar: /spaceship/i },
+  { suffixes: ['name.com'], registrar: /name\.com/i },
+  { suffixes: ['worldnic.com', 'register.com', 'domain.com', 'bluehost.com', 'hostgator.com', 'ipage.com'], registrar: /network solutions|register\.com|web\.com|newfold|domain\.com|fastdomain|bluehost|hostgator|endurance|public ?domain ?registry|pdr ltd/i },
+  { suffixes: ['gandi.net'], registrar: /gandi/i },
+  { suffixes: ['ovh.net'], registrar: /ovh/i },
+  { suffixes: ['hover.com'], registrar: /hover|tucows/i },
+  { suffixes: ['googledomains.com', 'squarespacedns.com'], registrar: /google|squarespace|tucows/i },
+  { suffixes: ['wixdomains.com'], registrar: /wix|network solutions|tucows/i },
+  { suffixes: ['hichina.com', 'alidns.com'], registrar: /alibaba|hichina/i },
+  { suffixes: ['dnspod.net'], registrar: /dnspod|tencent/i },
+  { suffixes: ['xincache.com'], registrar: /xin ?net/i },
+  { suffixes: ['myhostadmin.net'], registrar: /west263|chengdu west|west\.cn/i },
+  { suffixes: ['sav.com'], registrar: /\bsav\b/i },
+  { suffixes: ['siteground.net'], registrar: /siteground/i },
+  { suffixes: ['dreamhost.com'], registrar: /dreamhost/i },
+  { suffixes: ['cloudflare-registrar.com'], registrar: /cloudflare/i },
+  { suffixes: ['transip.net', 'transip.nl', 'transip.eu'], registrar: /transip/i },
+  { suffixes: ['reg.ru'], registrar: /reg\.ru|registrar of domain names reg/i },
+  { suffixes: ['technorail.com'], registrar: /aruba/i },
+  { suffixes: ['joker.com'], registrar: /joker|csl computer/i },
+  { suffixes: ['ns14.net'], registrar: /united.?domains/i },
+]);
+
+/**
+ * Does the registrar that holds the name run these nameservers?
+ *   true   every host is that registrar's own default / hosting DNS;
+ *   false  the hosts are a cataloged registrar's DNS and the name is held
+ *          somewhere else (the registrar name matches no family of the set);
+ *   null   unknown: no registrar name, or a host outside the table.
+ */
+function registrarRunsNameservers(hosts, registrarName) {
+  const list = (hosts || []).map(normalizeHost).filter(Boolean);
+  const name = String(registrarName || '').trim();
+  if (!list.length || !name) return null;
+  let own = true;
+  for (const host of list) {
+    const family = REGISTRAR_DNS_FAMILIES.find(f => f.suffixes.some(suffix => host === suffix || host.endsWith(`.${suffix}`)));
+    if (!family) return null;
+    if (!family.registrar.test(name)) own = false;
+  }
+  return own;
+}
+
+// Web-hosting nameservers cataloged with the registrar defaults: a customer
+// points a name at them from whatever registrar holds it. On these, a name
+// held at another company is hosted there by its owner; on a pure registrar
+// default (domaincontrol.com, registrar-servers.com) the registry record of
+// the registrar is too often a reseller or sister brand to read that way.
+const HOSTING_COMPANY_DNS = Object.freeze(['namecheaphosting.com', 'siteground.net', 'dreamhost.com', 'bluehost.com', 'hostgator.com', 'ipage.com', '1and1.com', 'dns-parking.com']);
+function hostingCompanyDns(hosts) {
+  const list = (hosts || []).map(normalizeHost).filter(Boolean);
+  return list.length > 0 && list.every(host => HOSTING_COMPANY_DNS.some(suffix => host === suffix || host.endsWith(`.${suffix}`)));
+}
+
+// Nameserver sets a DNS provider hands out per account (Cloudflare's pair) or
+// per zone (Route 53's four): unrelated owners rarely share one exact set, so
+// several marketplace departures landing on one set on one day are one owner.
+// Providers whose customers all share a few sets (Vercel, Wix, NS1) are not here.
+const ACCOUNT_SCOPED_DNS = /(?:\.ns\.cloudflare\.com|\.awsdns-\d+\.(?:com|net|org|co\.uk))$/i;
+function accountScopedDns(hosts) {
+  const list = (hosts || []).map(normalizeHost).filter(Boolean);
+  return list.length > 0 && list.every(host => ACCOUNT_SCOPED_DNS.test(host));
+}
+
 /** A short label for a destination nameserver set: its cataloged provider, else the registrable domain of its first host. */
 function destinationLabel(hosts) {
   const list = [...new Set((hosts || []).map(normalizeHost).filter(Boolean))].sort();
@@ -487,4 +581,5 @@ module.exports = {
   LEARNED_PLATFORM_DAILY_THRESHOLD, LEARNED_PLATFORM_TRAILING_THRESHOLD, LEARNED_PLATFORM_TRAILING_DAYS,
   isLearnedPlatformCohort,
   SHARED_HOSTING_BULK_THRESHOLD, sharedDnsClass, learnedPlatformDecision, destinationLabel,
+  REGISTRAR_DNS_FAMILIES, registrarRunsNameservers, accountScopedDns, hostingCompanyDns,
 };

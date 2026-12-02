@@ -110,7 +110,8 @@ test('production-sized fixture: slim snapshot rows <= 1.2 KB, no evidence blob; 
     let longest = 0; JSON.parse(json, (k, v) => { if (typeof v === 'string' && v.length > longest) longest = v.length; return v; });
     assert.ok(longest <= 300, `longest string in the ${days}-day snapshot is ${longest} characters`);
     const perRow = Math.round(Buffer.byteLength(JSON.stringify(s.rows)) / s.rows.length);
-    assert.ok(perRow <= 1200, `${days}-day slim row is ${perRow} bytes of JSON`);
+    // 1.3 KB: a name that left its marketplace for a live site is in the feed now, and its row carries the site title (the registrar-change rows stay under 1.1 KB).
+    assert.ok(perRow <= 1300, `${days}-day slim row is ${perRow} bytes of JSON`);
     // Production row count: the fixture's slim rows repeated under distinct names.
     const rows = Array.from({ length: PROD_ROWS[days] }, (_, i) => ({ ...s.rows[i % s.rows.length], domain: `p${i}${s.rows[i % s.rows.length].domain}` }));
     const prodDocs = {}; rows.forEach((r, i) => { prodDocs[r.domain] = searchDocs[s.rows[i % s.rows.length].domain]; });
