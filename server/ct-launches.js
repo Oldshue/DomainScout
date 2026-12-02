@@ -739,7 +739,7 @@ function readReplayRequests(paths) {
  * Queues index ranges for replay. `ranges` is [{ log, start, end }]; `log` is
  * the name or id of a log the tailer has a stored position for (or carries its
  * own `url` and `api`). Returns { queued, duplicates }. The same log and range
- * asked for twice is one request.
+ * asked for twice is one request until it has been read to its end.
  */
 async function requestCtReplay({ dataDir, ranges, reason = null, now = Date.now } = {}) {
   const fail = message => { throw Object.assign(new Error(message), { statusCode: 400 }); };
@@ -748,6 +748,7 @@ async function requestCtReplay({ dataDir, ranges, reason = null, now = Date.now 
   const paths = ctPaths(dataDir);
   const known = Object.entries(readJsonSync(paths.positions)?.logs || {}).map(([id, saved]) => ({ id, ...saved }));
   const existing = readReplayRequests(paths);
+  const done = readJsonSync(paths.replayProgress)?.ranges || {};
   const queued = [];
   const duplicates = [];
   for (const range of ranges) {
@@ -760,7 +761,10 @@ async function requestCtReplay({ dataDir, ranges, reason = null, now = Date.now 
     let target = known.find(entry => entry.id === wanted) || known.find(entry => String(entry.name || '').toLowerCase() === wanted.toLowerCase());
     if (!target && /^https?:\/\//i.test(String(range.url || '')) && ['rfc6962', 'static'].includes(range.api)) target = { id: wanted, name: wanted, api: range.api, url: String(range.url) };
     if (!target || !target.url) fail(`unknown CT log: ${wanted}`);
-    const same = [...existing, ...queued].find(r => r.logId === target.id && r.start === start && r.end === end);
+    // A range the log does not hold can never be read: refused here rather than retried for ever.
+    if (Number.isSafeInteger(target.treeSize) && end > target.treeSize) fail(`range for ${wanted} ends at ${end}, beyond the log's ${target.treeSize} entries`);
+    // A range that was already read to its end may be asked for again.
+    const same = [...existing, ...queued].find(r => r.logId === target.id && r.start === start && r.end === end && !done[r.id]?.completedAt);
     if (same) { duplicates.push(same); continue; }
     queued.push({
       id: crypto.randomUUID(), logId: target.id, name: target.name || target.id, api: target.api === 'static' ? 'static' : 'rfc6962', url: target.url,
@@ -1283,7 +1287,11 @@ function createCtLaunchDetector(options = {}) {
   function nextReplay() {
     let requests;
     try { requests = readReplayRequests(paths); } catch (error) { recordError('replay requests', error); return null; }
-    return requests.find(request => request && request.id && request.url && !replayProgress[request.id]?.completedAt) || null;
+    // In the order asked, except that a range whose last read failed goes behind the others
+    // (least recently failed first): one range that cannot be read never holds up the rest.
+    const open = requests.filter(request => request && request.id && request.url && !replayProgress[request.id]?.completedAt);
+    const failedAt = request => { const state = replayProgress[request.id]; return state?.failing ? String(state.lastErrorAt || '') : ''; };
+    return open.sort((a, b) => (failedAt(a) < failedAt(b) ? -1 : failedAt(a) > failedAt(b) ? 1 : 0))[0] || null;
   }
 
   /** Reads one step of a replay range. Returns the pause before the next step. */
@@ -1328,12 +1336,14 @@ function createCtLaunchDetector(options = {}) {
         counters.replayed = (counters.replayed || 0) + slice.length;
       }
       state.updatedAt = new Date(clock()).toISOString();
+      state.failing = false;
       replayActive.consecutiveErrors = 0;
       persistReplay();
       const owed = (entries.length * 1000) / config.replayEntriesPerSec - (performance.now() - stepStart);
       return Math.max(config.requestIntervalMs, owed);
     } catch (error) {
       state.errors += 1;
+      state.failing = true;
       state.lastError = String(error?.message || error).slice(0, 300);
       state.lastErrorAt = new Date(clock()).toISOString();
       replayActive.consecutiveErrors += 1;

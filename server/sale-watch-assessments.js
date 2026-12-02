@@ -60,6 +60,10 @@ const META_WINDOW = 'assessment_store_window';
 // after every batch so a restarted reassessment resumes where it stopped
 // instead of rescanning the window from the top; cleared once the phase drains.
 const META_SIGNAL_CURSOR = 'assessment_store_signal_cursor';
+// Window walk mark: JSON { version, from, at }, written when the full walk of
+// the window (assess-window) drains on VERSION. From then on a window row can
+// only need work by being dirty, so the walk is not repeated (windowSteady).
+const META_WINDOW_WALKED = 'assessment_store_window_walked';
 // Rebuild progress mark: JSON { version, at, examined }, rewritten after every
 // committed batch. The freshness contract reads it to tell a rebuild that is
 // making progress (informational) from one that has stopped (degraded).
@@ -73,7 +77,11 @@ const META_SIGNAL_DONE = 'assessment_store_signal_done';
 // Rows between two slice boundaries of a long drain, and how many dirty rows
 // are written at each boundary so new evidence never waits for the drain to end.
 const DEFAULT_SLICE_ROWS = 40000;
-const SLICE_DIRTY_ROWS = 5000;
+const SLICE_DIRTY_ROWS = 50000;
+// The window marker's count reads the whole window (44 minutes in production
+// on 2026-12-02). In steady state it is attempted only once the dirty backlog
+// is this small, when it can succeed.
+const MARKER_ATTEMPT_MAX_DIRTY = 5000;
 const DEFAULT_WINDOW_DAYS = 30;
 // The window marker tolerates this share of dirty rows in the window: a dirty
 // row keeps serving its previous stored assessment until the worker rewrites
@@ -701,10 +709,17 @@ function oldestDirtySelect(db) {
   return db.prepare(`SELECT a.domain AS domain, a.dirty_since AS since,
       CASE WHEN c.domain IS NOT NULL AND ${noEvidenceSql('c')} THEN 1 ELSE 0 END AS noev
     FROM ${TABLE} a INDEXED BY idx_${TABLE}_dirty_since LEFT JOIN sale_watch_candidates c ON c.domain = a.domain
-    WHERE a.dirty = 1 AND a.dirty_since IS NOT NULL AND (a.dirty_since, a.domain) > (@since, @domain)
+    WHERE a.dirty = 1 AND a.dirty_since IS NOT NULL AND (a.dirty_since, a.domain) > (@since, @domain) AND a.dirty_since <= @upTo
     ORDER BY a.dirty_since, a.domain LIMIT @take`);
 }
-const oldestDirtyQueue = db => ({ initial: { since: '', domain: '' }, cursorOf: k => ({ since: k.since, domain: k.domain }), select: oldestDirtySelect(db) });
+// `upTo` bounds the walk to rows that were already waiting at that time (the
+// triggers stamp dirty_since from the real clock, in toISOString's format): a
+// row written and dirtied again during the walk comes back with a later
+// dirty_since, and without the bound a walk in this order would follow the
+// writers for as long as they kept writing.
+const oldestDirtyQueue = (db, upTo = new Date().toISOString()) => ({
+  initial: { since: '', domain: '', upTo }, cursorOf: k => ({ since: k.since, domain: k.domain, upTo }), select: oldestDirtySelect(db),
+});
 
 // Walks one keyset-ordered queue in `batch`-row transactions, yielding between them.
 async function drainQueue(db, { select, cursorOf, initial, now, batch, limit, onBatch, onProgress, onCursor = null, phase, totals, log = null, onSlice = null, sliceRows = DEFAULT_SLICE_ROWS }) {
@@ -842,7 +857,29 @@ function storedWindowReady(db, { days = null, now = new Date() } = {}) {
 function windowSteady(db, from) {
   if (metaValue(db, META_SEEDED) !== '1') return false;
   const marker = windowMarker(db);
-  return Boolean(marker && marker.version === VERSION && marker.from <= from);
+  if (marker && marker.version === VERSION && marker.from <= from) return true;
+  // The same holds once the window walk has drained on VERSION, whatever the
+  // dirty share was at that moment: the walk wrote every row that needed it,
+  // and a row it could not write, or one that changed or arrived since, is
+  // dirty. The marker above also needs the dirty share under 0.5%, which a
+  // walk of hours never met while the wave kept writing (2026-12-02: three
+  // days on v22, every sampled window row already on v22, 3.3% dirty, and
+  // each pass still spent 44 minutes per phase walking the window to find
+  // nothing), so the lane never reached this state by the marker alone.
+  const walked = windowWalked(db);
+  return Boolean(walked && walked.version === VERSION && walked.from <= from);
+}
+
+/** The window walk mark { version, from, at }, or null. Read-only. */
+function windowWalked(db) {
+  const raw = metaValue(db, META_WINDOW_WALKED);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed.version === 'string' && typeof parsed.from === 'string' ? parsed : null;
+  } catch (_) {
+    return null;
+  }
 }
 
 // The steady-state window list (binds @from, @cap), unordered: the caller sorts.
@@ -931,6 +968,14 @@ async function ensureStoredAssessments(db, {
       ...common, phase: 'assess-window-dirty', initial: {}, cursorOf: () => ({}),
       select: { all: ({ take }) => { const page = listed.slice(position, position + take); position += page.length; return page; } },
     }) && listed.length < STEADY_WINDOW_LIST;
+    // Steady by the walk mark alone: the marker that lets windowed reads use
+    // the stored rows is still owed. Its count is tried once the backlog is
+    // small enough for it to pass.
+    const marker = windowMarker(db);
+    if (windowDone && !(marker && marker.version === VERSION && marker.from <= from)
+      && db.prepare(`SELECT COUNT(*) AS n FROM ${TABLE} INDEXED BY idx_${TABLE}_dirty WHERE dirty = 1`).get().n <= MARKER_ATTEMPT_MAX_DIRTY) {
+      await retryBusy(() => recordWindowMarker(db, { now: nowDate, windowDays: wDays }), totals);
+    }
   } else if (Number.isFinite(wDays) && wDays >= 1) {
     const from = dayMinus(nowDate.toISOString().slice(0, 10), wDays);
     // The population fragments windowCoverage counts: every window row
@@ -988,7 +1033,10 @@ async function ensureStoredAssessments(db, {
     });
     // Rows a concurrent writer re-dirtied stay dirty and keep serving their
     // previous assessment; the marker tolerates up to 0.5% of the window.
-    if (windowDone) await retryBusy(() => recordWindowMarker(db, { now: nowDate, windowDays: wDays }), totals);
+    if (windowDone) {
+      await retryBusy(() => setMeta(db, META_WINDOW_WALKED, JSON.stringify({ version: VERSION, from, at: new Date().toISOString() })), totals);
+      await retryBusy(() => recordWindowMarker(db, { now: nowDate, windowDays: wDays }), totals);
+    }
   }
   if (windowOnly) {
     return { version: VERSION, windowOnly: true, windowComplete: Boolean(windowMarker(db) && windowMarker(db).version === VERSION),
@@ -1269,7 +1317,7 @@ module.exports = {
   windowCoverage,
   steadyWindowListSql,
   recordWindowMarker,
-  windowMarker,
+  windowMarker, windowWalked,
   storedWindowReady,
   ensureAssessmentSchema,
   storeMarker,

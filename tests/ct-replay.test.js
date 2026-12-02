@@ -63,6 +63,7 @@ test('a request names a log the tail follows and a valid range; the same range t
   await assert.rejects(ct.requestCtReplay({ dataDir: dirs.dataDir, ranges: [{ log: 'Nobody', start: 1, end: 2 }] }), /unknown CT log/);
   await assert.rejects(ct.requestCtReplay({ dataDir: dirs.dataDir, ranges: [{ log: 'Log A', start: 10, end: 10 }] }), /invalid range/);
   await assert.rejects(ct.requestCtReplay({ dataDir: dirs.dataDir, ranges: [{ log: 'Log A', start: 0, end: 6000000 }] }), /at most/);
+  await assert.rejects(ct.requestCtReplay({ dataDir: dirs.dataDir, ranges: [{ log: 'Log A', start: 4000, end: 5001 }] }), /beyond the log's 5000 entries/);
   assert.equal(ct.readCtReplay({ dataDir: dirs.dataDir }).ranges.length, 0, 'a refused request queues nothing');
 
   const first = await ct.requestCtReplay({ dataDir: dirs.dataDir, ranges: [{ log: 'log a', start: 100, end: 400 }, { log: 'id-s', start: 300, end: 700 }], reason: 'test', now: () => NOW });
@@ -146,6 +147,31 @@ test('a replay interrupted part-way resumes from where it stopped', async t => {
   assert.deepEqual(reads, [228, 356], 'nothing before the stored position is read again');
   assert.equal(firstSeen(restarted).length, 300);
   await restarted.stop();
+});
+
+test('a range that keeps failing does not hold up the ranges behind it, and a finished range can be asked for again', async t => {
+  const dirs = await tmp(t);
+  let now = NOW;
+  const clientFactory = log => ({ api: log.api, async head() { return { treeSize: 5000 }; }, async read(start, size, batch) {
+    if (log.name === 'Log A') throw new Error('HTTP 503');
+    const end = Math.min(size, (Math.floor(start / 256) + 1) * 256);
+    return Array.from({ length: end - start }, (_, i) => entryFor(start + i, [`tile${start + i}.ai`]));
+  } });
+  await ct.requestCtReplay({ dataDir: dirs.dataDir, ranges: [{ log: 'Log A', start: 100, end: 200 }, { log: 'Log S', start: 300, end: 700 }], now: () => NOW });
+  const d = make(dirs, { clientFactory, clock: () => now });
+  await d.refreshIndex();
+  assert.equal(d.nextReplay().name, 'Log A', 'asked first, read first');
+  await d.stepReplay(d.nextReplay());
+  for (let i = 0; i < 20 && d.nextReplay()?.name === 'Log S'; i += 1) { now += 1000; await d.stepReplay(d.nextReplay()); }
+  const ranges = d.health().replay.ranges;
+  assert.deepEqual(ranges.map(r => [r.name, r.position, !!r.completedAt]), [['Log A', 100, false], ['Log S', 700, true]]);
+  assert.equal(d.nextReplay().name, 'Log A', 'the failing range is still tried once the others are done');
+  await d.stop();
+
+  const again = await ct.requestCtReplay({ dataDir: dirs.dataDir, ranges: [{ log: 'Log S', start: 300, end: 700 }, { log: 'Log A', start: 100, end: 200 }], now: () => NOW });
+  assert.equal(again.queued.length, 1, 'the finished range is queued again');
+  assert.equal(again.queued[0].name, 'Log S');
+  assert.equal(again.duplicates.length, 1, 'the unfinished one is still one request');
 });
 
 test('entries that cannot be read are never moved past: not by a replay, not by the live tail', async t => {

@@ -783,12 +783,47 @@ test('a VERSION bump leaves steady state: the window is walked again so clean ol
   await store.ensureStoredAssessments(db, { now: NOW, log: null });
   const marker = store.windowMarker(db);
   db.prepare("UPDATE sale_watch_meta SET value = ? WHERE key = 'assessment_store_window'").run(JSON.stringify({ ...marker, version: 'older-version' }));
+  // The walk mark belongs to the version that walked: a bump leaves it behind as well.
+  assert.equal(store.windowWalked(db).version, evidenceModule.VERSION);
+  db.prepare("UPDATE sale_watch_meta SET value = ? WHERE key = 'assessment_store_window_walked'").run(JSON.stringify({ ...store.windowWalked(db), version: 'older-version' }));
   db.prepare("UPDATE sale_watch_assessments SET version = 'older-version'").run();
   const win = await store.ensureStoredAssessments(db, { now: NOW, windowOnly: true, log: null });
   assert.ok(win.phases.some(p => p.phase === 'assess-window'));
   assert.ok(win.examined > 0);
   assert.equal(store.windowCoverage(db, { now: NOW }).stale, 0);
   assert.equal(store.windowMarker(db).version, evidenceModule.VERSION);
+});
+
+test('one drained window walk per version is enough: without the marker the next pass still does not walk the window again', async () => {
+  const db = buildDb();
+  seedEveryView(db);
+  const first = await store.ensureStoredAssessments(db, { now: NOW, log: null });
+  assert.ok(first.phases.some(p => p.phase === 'assess-window'), 'the first pass walks the window');
+  assert.equal(store.windowWalked(db).version, evidenceModule.VERSION, 'the drained walk is recorded');
+  // The state production was in: the walk done, but the marker refused because too much of the window was dirty at its end.
+  db.exec("DELETE FROM sale_watch_meta WHERE key = 'assessment_store_window'");
+  const touch = domain => {
+    const ev = JSON.parse(db.prepare('SELECT evidence_json FROM sale_watch_candidates WHERE domain = ?').get(domain).evidence_json);
+    ev.discovery.rdap = { pendingTransfer: 1, statuses: ['pending transfer'] };
+    db.prepare('UPDATE sale_watch_candidates SET evidence_json = ? WHERE domain = ?').run(JSON.stringify(ev), domain);
+  };
+  touch('quietaa.com'); touch('quietba.com');
+  const dirtyCount = () => db.prepare('SELECT COUNT(*) AS n FROM sale_watch_assessments WHERE dirty = 1').get().n;
+  assert.equal(dirtyCount(), 2);
+
+  // The next pass writes the dirty window rows from the dirty index, with no walk, and then records the marker.
+  const second = await store.ensureStoredAssessments(db, { now: NOW, windowOnly: true, log: null });
+  assert.deepEqual(second.phases.map(p => p.phase), ['assess-window-dirty']);
+  assert.equal(second.examined, 2);
+  assert.equal(dirtyCount(), 0);
+  assert.equal(store.windowMarker(db).version, evidenceModule.VERSION, 'with the backlog written the marker is recorded');
+  assert.equal(store.windowCoverage(db, { now: NOW }).stale, 0, 'nothing in the window was left on an older version');
+
+  // A walk that did not reach its end records nothing.
+  const fresh = buildDb();
+  seedEveryView(fresh);
+  await store.ensureStoredAssessments(fresh, { now: NOW, log: null, batch: 10, limit: 20 });
+  assert.equal(store.windowWalked(fresh), null);
 });
 
 test('the steady-state window list is driven by the dirty index and never walks candidates by departure day', () => {
@@ -887,6 +922,15 @@ test('while the window still needs its walks, the full pass writes the waiting d
   const full = await store.ensureStoredAssessments(db, { now: NOW });
   assert.deepEqual(dirty(), []);
   assert.equal(full.complete, true);
+
+  // A row dirtied after the walk began is not chased by it: it waits for the queues behind.
+  db.exec("DELETE FROM sale_watch_meta WHERE key IN ('assessment_store_window', 'assessment_store_window_walked')");
+  db.prepare("UPDATE sale_watch_assessments SET dirty = 1, dirty_since = '2099-01-01T00:00:00.000Z' WHERE domain = 'mmm-middle.com'").run();
+  db.prepare("UPDATE sale_watch_assessments SET dirty = 1, dirty_since = '2026-10-02T00:00:00.000Z' WHERE domain = 'zzz-oldest.com'").run();
+  const bounded = await store.ensureStoredAssessments(db, { now: NOW, batch: 1 });
+  assert.deepEqual([bounded.phases[0].phase, bounded.phases[0].examined, bounded.phases[0].exhausted], ['assess-dirty-oldest', 1, true], 'only the row that was waiting when the walk began');
+  assert.equal(bounded.phases.find(p => p.phase === 'assess-dirty').examined, 1, 'the later row is written by the dirty queue behind');
+  assert.deepEqual(dirty(), []);
 
   // Once the window is steady the pass is the dirty list alone, as before.
   db.prepare("UPDATE sale_watch_assessments SET dirty = 1, dirty_since = '2026-10-28T00:00:00.000Z' WHERE domain = 'zzz-oldest.com'").run();
