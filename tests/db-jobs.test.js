@@ -54,7 +54,7 @@ test('one job never runs twice at once; a job that dies or hangs resolves as a f
   assert.equal(hung.calls[0].child.killed, true);
 
   assert.equal((await runDbJob('no-such-job')).ok, false);
-  assert.deepEqual(Object.keys(JOBS).sort(), ['availability-backlog', 'availability-candidates', 'availability-preview', 'discovered-hygiene', 'fts-sync', 'registration-clusters', 'sale-watch-listing-remote', 'sale-watch-listing-sweep', 'sale-watch-listing-universe', 'sale-watch-site-sweep']);
+  assert.deepEqual(Object.keys(JOBS).sort(), ['availability-backlog', 'availability-candidates', 'availability-preview', 'discovered-hygiene', 'fts-sync', 'registration-clusters', 'sale-watch-listing-remote', 'sale-watch-listing-sweep', 'sale-watch-listing-universe', 'sale-watch-retention', 'sale-watch-site-sweep']);
 
   // Different arguments are different work and do not share a run.
   const two = fakeFork(child => setImmediate(() => { child.emit('message', { ok: true, result: {} }); child.emit('exit', 0, null); }));
@@ -69,4 +69,34 @@ test('the refresh route previews due names in a database job, never on the reque
   const body = source.slice(start, source.indexOf('\n}\n', start));
   assert.match(body, /runDbJob\('availability-preview', \{ args: options/);
   assert.doesNotMatch(body, /[^.]selectAvailabilityCandidates\(/);
+});
+
+test('Sale Watch retention runs as a child job, never on the server thread', async () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const source = fs.readFileSync(path.join(__dirname, '..', 'server', 'index.js'), 'utf8');
+  assert.ok(!/runSaleWatchRetention\(/.test(source), 'the server never calls the retention pass itself');
+  assert.match(source, /runDbJob\('sale-watch-retention'/);
+
+  // The job opens the database itself and returns the pass's summary.
+  const Database = require('better-sqlite3');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'domainscout-retention-job-'));
+  try {
+    const file = path.join(dir, 'sale_watch.db');
+    const db = new Database(file);
+    require('../server/sale-watch-reconstruction').ensureReconstructionSchema(db);
+    db.prepare(`INSERT INTO sale_watch_candidates (domain, first_seen_day, last_seen_day, last_stream, exit_observed_day, state, probe_count, updated_at)
+      VALUES ('longgone.com', '2025-01-01', '2025-01-01', 'zone-seller-departure', '2025-01-01', 'dropped', 1, '2025-01-01T00:00:00Z'),
+             ('kept.com', '2025-01-01', '2025-01-01', 'zone-seller-departure', '2025-01-01', 'detected', 1, '2025-01-01T00:00:00Z')`).run();
+    db.close();
+    const summary = await JOBS['sale-watch-retention'](null, { saleWatchDbPath: file });
+    assert.equal(summary.candidatesDropped, 1);
+    const after = new Database(file, { readonly: true });
+    assert.deepEqual(after.prepare('SELECT domain FROM sale_watch_candidates ORDER BY domain').all().map(r => r.domain), ['kept.com']);
+    after.close();
+    await assert.rejects(async () => JOBS['sale-watch-retention'](null, { saleWatchDbPath: path.join(dir, 'missing.db') }));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

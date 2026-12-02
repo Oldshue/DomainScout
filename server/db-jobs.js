@@ -48,6 +48,23 @@ const JOBS = {
       try { db.close(); } catch { /* advisory */ }
     }
   },
+  // Sale Watch retention: the daily delete of candidates and observations past
+  // their keep time (server/sale-watch-retention.js). Its selects scan
+  // sale_watch_candidates and sale_watch_observations once per batch; on
+  // 2026-12-02 the 04:50 UTC run held the server's main thread for more than
+  // 16 minutes (stall watch: `deleteInBatches`), with /api/health and every
+  // other request unanswered meanwhile.
+  'sale-watch-retention': async (_domainsDb, args) => {
+    const Database = require('better-sqlite3');
+    const db = new Database(args.saleWatchDbPath, { fileMustExist: true });
+    try {
+      db.pragma('busy_timeout = 30000');
+      require('./sale-watch-reconstruction').configureSaleWatchDb(db);
+      return require('./sale-watch-retention').runSaleWatchRetention(db);
+    } finally {
+      try { db.close(); } catch { /* advisory */ }
+    }
+  },
   // Sale Watch listing sweep: one /lander read per name on Afternic
   // nameservers, so a listing that closes while the name stays there is seen
   // (server/sale-watch-listing-sweep.js).

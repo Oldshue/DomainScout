@@ -9093,9 +9093,14 @@ cron.schedule('15 5 * * *', () => {
 
 cron.schedule('50 4 * * *', () => {
   if (!RECON_ENABLED) return;
+  // In a child process with its own connection (server/db-jobs.js): the deletes scan the two largest
+  // Sale Watch tables, and on this thread they left every request unanswered until they finished.
   try {
-    const summary = require('./sale-watch-retention').runSaleWatchRetention(getSaleWatchReconDb());
-    console.log(`[SaleWatchRecon] retention: ${JSON.stringify(summary)}`);
+    saleWatchMigration.assertMigrationReady();
+    require('./db-jobs').runDbJob('sale-watch-retention', { args: { saleWatchDbPath: path.join(DATA_BASE_PATH, 'sale_watch.db') }, timeoutMs: 6 * 60 * 60_000 })
+      .then(done => (done.ok
+        ? console.log(`[SaleWatchRecon] retention: ${JSON.stringify(done.result)}`)
+        : console.warn('[SaleWatchRecon] retention failed:', done.error)));
   } catch (err) {
     console.warn('[SaleWatchRecon] retention failed:', err.message);
   }
