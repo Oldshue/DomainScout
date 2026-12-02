@@ -181,7 +181,7 @@ function readSaleWatchLedger(
 
 // Merge retained evidence and reconstruction into a single chronological page.
 // Cursor keys use the displayed departure date, never the latest probe date.
-function pageSaleLedger(ledger, reconstructionEntries, { view = 'all', q = '', after = null, pageSize = 500, scanLimit = 1000 } = {}) {
+function pageSaleLedger(ledger, reconstructionEntries, { view = 'all', q = '', after = null, pageSize = 500, scanLimit = 1000, storeOrder = null, storeMore = null } = {}) {
   // q matches only buyer-meaningful text (domain, label words, observed site
   // text, theme families) -- never JSON keys, classifier reasons,
   // counterEvidence, nameservers or registrars.
@@ -191,7 +191,20 @@ function pageSaleLedger(ledger, reconstructionEntries, { view = 'all', q = '', a
   const key = entry => ({ date: recencyKey(entry), rank: evidenceRank(entry), domain: entry.domain });
   const compare = (a, b) => b.date.localeCompare(a.date)
     || (a.domain < b.domain ? -1 : a.domain > b.domain ? 1 : 0);
-  const boundary = reconstructionEntries.length === scanLimit ? key(reconstructionEntries.at(-1)) : null;
+  // storeOrder ([[domain, date, rank], ...], the stored read's own positions in
+  // read order) makes paging exact. The store reads by (date, evidence rank,
+  // length, name) with its stored date and rank; a page shows rows by date and
+  // name, and an entry's displayed rank is not always its stored one. Without
+  // the store's positions (2026-12-02) a cursor built from the displayed key
+  // resumed at the wrong place and a scanned row sorting after the boundary by
+  // name was dropped for good; both lost rows at every page boundary.
+  const scan = new Map();
+  if (Array.isArray(storeOrder)) storeOrder.forEach((row, index) => { if (Array.isArray(row) && !scan.has(row[0])) scan.set(row[0], { index, date: String(row[1] || ''), rank: Number(row[2]) || 0, domain: row[0] }); });
+  const exact = scan.size > 0;
+  const lastScan = exact ? [...scan.values()].at(-1) : null;
+  const more = exact ? (storeMore === null ? reconstructionEntries.length === scanLimit : !!storeMore) : reconstructionEntries.length === scanLimit;
+  const boundary = more && reconstructionEntries.length
+    ? (exact ? { date: lastScan.date, rank: lastScan.rank, domain: lastScan.domain } : key(reconstructionEntries.at(-1))) : null;
   const rows = [...ledger.entries, ...ledger.excludedEntries].filter(entry => {
     const position = key(entry);
     // Tape-merged leads rows (same q and window as /api/sale-watch/candidates)
@@ -205,20 +218,33 @@ function pageSaleLedger(ledger, reconstructionEntries, { view = 'all', q = '', a
       entry.matchedOn = match.matchedOn;
       entry.matchedTerm = match.matchedTerm;
     }
+    // A row the store read is already after the cursor and at or before the
+    // boundary by the store's order; only rows from elsewhere are placed by
+    // date and name.
+    if (scan.has(entry.domain)) return true;
     return true
       && (!after || compare(position, after) > 0)
       && (!boundary || compare(position, boundary) <= 0);
   }).sort((a,b) => compare(key(a),key(b)));
-  const page = rows.slice(0,pageSize);
-  const more = rows.length > pageSize || !!boundary;
-  const last = rows.length > pageSize ? key(page.at(-1)) : boundary;
+  let page = rows.slice(0,pageSize);
+  let last = rows.length > pageSize ? key(page.at(-1)) : boundary;
+  if (exact && rows.length > pageSize && rows.every(entry => scan.has(entry.domain))) {
+    // More rows than a page: the page is the first pageSize in the store's
+    // order (shown by date and name), and the cursor is the store's position
+    // of the last of them, so the next read starts at the first row not shown.
+    const byScan = [...rows].sort((a, b) => scan.get(a.domain).index - scan.get(b.domain).index).slice(0, pageSize);
+    const end = scan.get(byScan.at(-1).domain);
+    page = byScan.sort((a, b) => compare(key(a), key(b)));
+    last = { date: end.date, rank: end.rank, domain: end.domain };
+  }
+  const hasMore = rows.length > pageSize || !!boundary;
   ledger.entries = page.filter(entry => entry.tier !== 'excluded');
   ledger.excludedEntries = page.filter(entry => entry.tier === 'excluded');
   ledger.view = view;
   ledger.counts = { verified: page.filter(e=>e.tier==='verified').length, probable: page.filter(e=>e.tier==='probable').length, suspected: page.filter(e=>e.tier==='suspected').length, admitted: ledger.entries.length, auctionPricesShown: 0 };
   ledger.transferCount = page.filter(e=>e.tier==='transfer').length;
   ledger.excludedCount = ledger.excludedEntries.length;
-  ledger.pagination = { pageSize, nextCursor: more && last ? Buffer.from(JSON.stringify(last)).toString('base64url') : null };
+  ledger.pagination = { pageSize, nextCursor: hasMore && last ? Buffer.from(JSON.stringify(last)).toString('base64url') : null };
   return ledger;
 }
 
@@ -295,6 +321,13 @@ function compactEntry(entry) {
 // route answers 202) while the read finishes in the background for the next poll.
 // Completed values are reused for ttlMs. A failed read is reported once to the caller
 // that observes it and then cleared so the next poll retries.
+// How long one reconstruction page read may spend before it answers the rows
+// it has (see readStoredLedgerEntries); the read lane's own deadline is far
+// above it, for the one case the budget does not cover: the first match pass
+// of a broad search on a cold file. The match list of a search is then kept
+// for the pages that follow.
+const PAGE_READ_BUDGET_MS = 10000;
+const PAGE_SEARCH_CACHE_MS = 5 * 60 * 1000;
 function createDeferredRead({ waitMs = 8000, ttlMs = 30000, maxEntries = 16, now = Date.now } = {}) {
   const entries = new Map();
   function settledWithin(promise, ms) {
@@ -470,8 +503,11 @@ function registerSaleWatchRoutes(app, options = {}) {
       let pageEvidenceCoverage = null;
       let pageEvidenceGeneratedAt = null;
       let pageWiderMatches = null;
+      let pagePartial = false;
+      let pageStoreOrder = null;
+      let pageStoreMore = null;
       if (typeof options.reconstructionLoader === 'function') {
-        const loaderQuery = {q:String(_req.query?.q||'').slice(0,100),offset:after ? 0 : offset,limit:reconstructionScanLimit,view,after,...(days ? { days } : {})};
+        const loaderQuery = {q:String(_req.query?.q||'').slice(0,100),offset:after ? 0 : offset,limit:reconstructionScanLimit,view,after,...(days ? { days } : {}),budgetMs:PAGE_READ_BUDGET_MS,searchCacheMs:PAGE_SEARCH_CACHE_MS};
         const pageKey = JSON.stringify(loaderQuery);
         let outcome;
         try {
@@ -519,6 +555,8 @@ function registerSaleWatchRoutes(app, options = {}) {
         if (value && !Array.isArray(value) && typeof value.generatedAt === 'string' && value.generatedAt) pageEvidenceGeneratedAt = value.generatedAt;
         if (value && !Array.isArray(value) && typeof value.source === 'string') lastLedgerSource = value.source;
         if (value && !Array.isArray(value) && Array.isArray(value.widerMatches)) pageWiderMatches = value.widerMatches;
+        pagePartial = !!(value && !Array.isArray(value) && value.partial === true && reconstructionEntries.length);
+        if (value && !Array.isArray(value) && Array.isArray(value.order)) { pageStoreOrder = value.order; pageStoreMore = typeof value.more === 'boolean' ? value.more : null; }
       }
       const ledger=readSaleWatchLedger(options.ledgerPath, options.discoveryPath, reconstructionEntries);
       // The desktop intentionally never parses the raw discovery corpus on an
@@ -535,7 +573,12 @@ function registerSaleWatchRoutes(app, options = {}) {
         };
       }
       if (pageEvidenceGeneratedAt) ledger.generatedAt = pageEvidenceGeneratedAt;
-      pageSaleLedger(ledger, reconstructionEntries, { view, q: String(_req.query?.q || '').slice(0,100), after, pageSize, scanLimit: reconstructionScanLimit });
+      // A read cut at its deadline answers the rows it has; the page then ends at
+      // the last of them and the cursor continues from there, exactly as a
+      // read that reached its scan limit does.
+      pageSaleLedger(ledger, reconstructionEntries, { view, q: String(_req.query?.q || '').slice(0,100), after, pageSize,
+        scanLimit: pagePartial ? reconstructionEntries.length : reconstructionScanLimit, storeOrder: pageStoreOrder, storeMore: pageStoreMore });
+      if (pagePartial) ledger.pagination.partial = true;
       if (days) applyDaysWindow(ledger, days);
       const reconstructionCoverageValue = await coverageForResponse();
       // ledgerStore: which read path served this page (fresh, from the page) plus

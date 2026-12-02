@@ -2789,8 +2789,8 @@ function readReconstructionEntriesAssessed(db, { limit, q = '', offset = 0, view
  * VERSION, the stored path serves; a later VERSION bump is rebuilt in place and
  * never falls back. Returns { status: 'ready', source, entries, version, ledgerStore }.
  */
-function readReconstructionPage(db, { limit, q = '', offset = 0, view = 'all', after = null, days = null, now } = {}) {
-  const page = readLedgerPageBase(db, { limit, q, offset, view, after, days, now });
+function readReconstructionPage(db, { limit, q = '', offset = 0, view = 'all', after = null, days = null, now, budgetMs = null, searchCacheMs = 0 } = {}) {
+  const page = readLedgerPageBase(db, { limit, q, offset, view, after, days, now, budgetMs, searchCacheMs });
   return mergeTapeLeads(db, page, { limit, q, offset, view, after, days, now });
 }
 
@@ -2872,14 +2872,15 @@ function mergeTapeLeads(db, page, { limit, q = '', offset = 0, view = 'all', aft
   const key = e => ({ date: String(e.reportDate || '').slice(0, 10), rank: evidenceRank(e), domain: e.domain });
   const cmp = (x, y) => y.date.localeCompare(x.date) || ((x.rank || 0) - (y.rank || 0)) || (x.domain.length - y.domain.length) || (x.domain < y.domain ? -1 : x.domain > y.domain ? 1 : 0);
   const cap = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : Infinity;
-  const boundary = page.entries.length >= cap ? key(page.entries[page.entries.length - 1]) : null;
+  // A page cut at its read deadline (partial) ends at its last row just as a full one does.
+  const boundary = page.entries.length && (page.entries.length >= cap || page.partial) ? key(page.entries[page.entries.length - 1]) : null;
   const keep = added.filter(e => (!after || !after.domain || cmp(key(e), { date: String(after.date || ''), rank: Number(after.rank) || 0, domain: after.domain }) > 0)
     && (!boundary || cmp(key(e), boundary) <= 0));
   const merged = [...page.entries, ...keep].sort((x, y) => cmp(key(x), key(y))).slice(0, cap);
   return { ...page, entries: merged, tapeMerge: { tape: tapeRows.length, added: keep.length } };
 }
 
-function readLedgerPageBase(db, { limit, q = '', offset = 0, view = 'all', after = null, days = null, now } = {}) {
+function readLedgerPageBase(db, { limit, q = '', offset = 0, view = 'all', after = null, days = null, now, budgetMs = null, searchCacheMs = 0 } = {}) {
   const store = require('./sale-watch-assessments');
   if (!store.storedAssessmentsReady(db) && !store.storedWindowReady(db, { days, now })) {
     const entries = readReconstructionEntriesAssessed(db, { limit, q, offset, view, after, now });
@@ -2887,7 +2888,7 @@ function readLedgerPageBase(db, { limit, q = '', offset = 0, view = 'all', after
   }
   const maxLimit = view === 'alpha' ? 5000 : 1000;
   const cappedLimit = Number.isFinite(limit) && limit > 0 ? Math.min(maxLimit, Math.floor(limit)) : maxLimit;
-  return store.readStoredLedgerEntries(db, { view, q, after, limit: cappedLimit, offset, days, now });
+  return store.readStoredLedgerEntries(db, { view, q, after, limit: cappedLimit, offset, days, now, budgetMs, searchCacheMs });
 }
 
 /**
