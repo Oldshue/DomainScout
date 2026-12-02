@@ -118,11 +118,23 @@ function resolveCtConfig(env = process.env) {
     pollMs: num(env, 'DOMAINSCOUT_CT_POLL_MS', 10000, 10, 600000),
     maxEntriesPerSec: num(env, 'DOMAINSCOUT_CT_MAX_ENTRIES_PER_SEC', 1500, 1, 100000),
     maxLag: Math.trunc(num(env, 'DOMAINSCOUT_CT_MAX_LAG', 1000000, 256, 1e12)),
-    // A log is replayed only while it can be caught up: its pace is measured
-    // every paceWindowMs, and a backlog that would take longer than
-    // maxCatchUpMs to clear at that pace is skipped to the head (below).
+    // A log is read from its own position only while it can be caught up: its
+    // pace is measured every paceWindowMs, and a backlog of more than
+    // holeMinLag entries that would take longer than maxCatchUpMs to clear at
+    // that pace is set aside as a hole: the live read moves to the head and
+    // the entries between are queued for replay (queueHole), never dropped.
     paceWindowMs: num(env, 'DOMAINSCOUT_CT_PACE_WINDOW_MS', 5 * 60000, 100, DAY_MS),
     maxCatchUpMs: num(env, 'DOMAINSCOUT_CT_MAX_CATCH_UP_MS', 45 * 60000, 1000, 30 * DAY_MS),
+    // 100,000 entries is six minutes of the busiest log: a shorter backlog is
+    // simply read (a stall of the disk under the store looks like "not
+    // gaining" for one pace window and then clears).
+    holeMinLag: Math.trunc(num(env, 'DOMAINSCOUT_CT_HOLE_MIN_LAG', 100000, 1, 1e12)),
+    // The most one fall-behind queues for replay (two days of the busiest
+    // log). Anything older is reported as lost, in so many words.
+    maxHoleEntries: Math.trunc(num(env, 'DOMAINSCOUT_CT_MAX_HOLE_ENTRIES', 50000000, 1, 1e12)),
+    // Store helper threads (ct-store-threads.js): page readers and the checkpointer.
+    storeReaders: Math.trunc(num(env, 'DOMAINSCOUT_CT_STORE_READERS', 4, 0, 16)),
+    checkpointEveryMs: num(env, 'DOMAINSCOUT_CT_CHECKPOINT_EVERY_MS', 10000, 0, 600000),
     // Boot catch-up: domains read before the recent-add index finished loading
     // are parked durably (launches.db `deferred`) and evaluated once it is
     // ready. Reading pauses (never drops) while this many are parked.
@@ -161,9 +173,11 @@ function resolveCtConfig(env = process.env) {
     memoSize: Math.trunc(num(env, 'DOMAINSCOUT_CT_MEMO_SIZE', 100000, 0, 5e6)),
     userAgent: String(env.DOMAINSCOUT_CT_USER_AGENT || '').trim() || ctLog.DEFAULT_USER_AGENT,
     // Replay of past ranges shares the tailer's one thread with the live
-    // logs, so it reads at its own modest rate and waits while a live log is
-    // behind.
-    replayEntriesPerSec: num(env, 'DOMAINSCOUT_CT_REPLAY_ENTRIES_PER_SEC', 300, 1, 100000),
+    // logs, so it has its own rate and waits while a live log is behind.
+    // 2,500 a second is a ceiling, not a promise: the store sets the real pace.
+    // At the 300 it began with, the holes of one afternoon (3.4 million
+    // entries on 2026-12-02) took over three hours.
+    replayEntriesPerSec: num(env, 'DOMAINSCOUT_CT_REPLAY_ENTRIES_PER_SEC', 2500, 1, 100000),
     replayPollMs: num(env, 'DOMAINSCOUT_CT_REPLAY_POLL_MS', 30000, 10, 600000),
   };
 }
@@ -181,6 +195,9 @@ function ctPaths(dataDir) {
     // requests, the tailer writes how far it has read each one.
     replayRequests: path.join(dir, 'replay-requests.json'),
     replayProgress: path.join(dir, 'replay-progress.json'),
+    // Ranges the tailer itself set aside when a log fell behind (queueHole).
+    // Only the tailer writes this file; the server only writes replayRequests.
+    replayHoles: path.join(dir, 'replay-holes.json'),
   };
 }
 
@@ -470,6 +487,8 @@ function openLaunchStore(file) {
     dropDeferred: throughId => { const n = Number(q.deferredDrop.run(throughId).changes) || 0; deferredRows = Math.max(0, deferredRows - n); return n; },
     deferredRows: () => deferredRows,
     persistMeta: () => { q.metaSet.run('seen_any_rows', String(seenAnyRows)); },
+    /** Pages a commit lets the write-ahead log reach before it checkpoints itself; 0 leaves that to the checkpointer thread. */
+    setAutoCheckpoint: pages => { try { db.exec(`PRAGMA wal_autocheckpoint = ${Math.max(0, Math.trunc(Number(pages) || 0))}`); return true; } catch { return false; } },
     counts: () => ({ ...q.counts.get(), driver }),
     close: () => { try { q.metaSet.run('seen_any_rows', String(seenAnyRows)); } catch { /* closed */ } try { db.close(); } catch { /* closed */ } },
   };
@@ -723,16 +742,38 @@ function createLaunchObserver({ universeDir, store, config, siteConfig, fetchImp
 // is stored twice. Evidence times of replayed names are the time of the
 // replay; a launch job still carries the certificate's own time (ctSeenAt).
 const REPLAY_SCHEMA = 'domainscout.ct-replay/v1';
-const REPLAY_MAX_RANGE = 5000000;
-const REPLAY_MAX_RANGES = 64;
+// One range is at most two days of the busiest log; one request at most a
+// thousand ranges (a month of fall-behinds was 587 of them on 2026-12-02).
+const REPLAY_MAX_RANGE = 50000000;
+const REPLAY_MAX_RANGES = 1000;
 // A slice in which most entries cannot be read is a fault of this process or
 // of the log, never what the log holds: nothing moves past it.
 const UNREADABLE_MIN_SLICE = 8;
 const mostlyUnreadable = (failed, total) => total >= UNREADABLE_MIN_SLICE && failed * 2 > total;
 
+// The replay loop asks for the list before every step; the file is parsed again only when it has changed.
+const replayRequestCache = new Map();
 function readReplayRequests(paths) {
+  let stamp = null;
+  try { const stat = fs.statSync(paths.replayRequests); stamp = `${stat.mtimeMs}:${stat.size}:${stat.ino}`; }
+  catch (error) { if (error.code === 'ENOENT') { replayRequestCache.delete(paths.replayRequests); return []; } }
+  const cached = replayRequestCache.get(paths.replayRequests);
+  if (stamp && cached && cached.stamp === stamp) return cached.requests.slice();
   const body = readJsonSync(paths.replayRequests);
+  const requests = Array.isArray(body?.requests) ? body.requests : [];
+  if (stamp) replayRequestCache.set(paths.replayRequests, { stamp, requests });
+  return requests.slice();
+}
+
+/** Ranges the tailer queued itself when a log fell behind. */
+function readReplayHoles(paths) {
+  const body = readJsonSync(paths.replayHoles);
   return Array.isArray(body?.requests) ? body.requests : [];
+}
+
+/** Everything queued for replay: what an operator asked for, then the tailer's own holes, oldest first. */
+function readAllReplay(paths) {
+  return [...readReplayRequests(paths), ...readReplayHoles(paths)];
 }
 
 /**
@@ -764,14 +805,16 @@ async function requestCtReplay({ dataDir, ranges, reason = null, now = Date.now 
     // A range the log does not hold can never be read: refused here rather than retried for ever.
     if (Number.isSafeInteger(target.treeSize) && end > target.treeSize) fail(`range for ${wanted} ends at ${end}, beyond the log's ${target.treeSize} entries`);
     // A range that was already read to its end may be asked for again.
-    const same = [...existing, ...queued].find(r => r.logId === target.id && r.start === start && r.end === end && !done[r.id]?.completedAt);
+    const same = [...existing, ...readReplayHoles(paths), ...queued].find(r => r.logId === target.id && r.start === start && r.end === end && !done[r.id]?.completedAt);
     if (same) { duplicates.push(same); continue; }
     queued.push({
       id: crypto.randomUUID(), logId: target.id, name: target.name || target.id, api: target.api === 'static' ? 'static' : 'rfc6962', url: target.url,
       start, end, reason: reason ? String(reason).slice(0, 300) : null, requestedAt: new Date(now()).toISOString(),
     });
   }
-  if (queued.length) await atomicJson(paths.replayRequests, { schema: REPLAY_SCHEMA, requests: [...existing, ...queued] });
+  // A range read to its end stays on the list a week for the record, then makes room.
+  const kept = existing.filter(r => !(Date.parse(done[r.id]?.completedAt || '') < now() - 7 * DAY_MS));
+  if (queued.length) await atomicJson(paths.replayRequests, { schema: REPLAY_SCHEMA, requests: [...kept, ...queued] });
   return { queued, duplicates };
 }
 
@@ -779,7 +822,7 @@ async function requestCtReplay({ dataDir, ranges, reason = null, now = Date.now 
 function readCtReplay({ dataDir } = {}) {
   const paths = ctPaths(dataDir);
   const progress = readJsonSync(paths.replayProgress)?.ranges || {};
-  const ranges = readReplayRequests(paths).map(request => replayView(request, progress[request.id]));
+  const ranges = readAllReplay(paths).map(request => replayView(request, progress[request.id]));
   return { schema: REPLAY_SCHEMA, ranges, pending: ranges.filter(r => !r.completedAt).length, remaining: ranges.reduce((sum, r) => sum + r.remaining, 0) };
 }
 
@@ -867,7 +910,10 @@ function createCtLaunchDetector(options = {}) {
   // Where the reading time goes, in wall-clock ms since start: waiting on the
   // logs, parsing certificates, and applying them to the store. Published in
   // health so a slow detector names its own limit.
-  const pace = { fetchMs: 0, parseMs: 0, storeMs: 0, reads: 0, readsDiscarded: 0 };
+  const pace = { fetchMs: 0, parseMs: 0, prewarmMs: 0, storeMs: 0, reads: 0, readsDiscarded: 0, longestApplyMs: 0 };
+  // Readers and checkpointer on other threads (ct-store-threads.js); null in tests that pass their own store.
+  let storeThreads = null;
+  let autoCheckpointOff = false;
   const ruleCounts = {};
   const sourceCounts = {};
   const memo = new Map();
@@ -904,7 +950,8 @@ function createCtLaunchDetector(options = {}) {
     seenAnyTrimmedThrough = Math.max(seenAnyTrimmedThrough ?? 0, clock());
   }
   function checkSeenAnyCapacity() {
-    seenAnyCapacity = store.seenAnyCapacity?.(config.seenAnyMinFreeBytes) || { ok: true, known: false };
+    // options.statfs: the disk as a test describes it (the default reads the real one).
+    seenAnyCapacity = store.seenAnyCapacity?.(config.seenAnyMinFreeBytes, options.statfs) || { ok: true, known: false };
     if (!seenAnyCapacity.ok) {
       pauseSeenAny('storage reserve reached');
       return false;
@@ -1013,23 +1060,54 @@ function createCtLaunchDetector(options = {}) {
     return result;
   }
 
-  function processEntries(tail, entries) {
+  /** Certificates -> registrable domains. No store access and nothing counted: `null` marks an entry that could not be read. */
+  function parseEntries(entries) {
+    const parseStart = performance.now();
+    const parsed = [];
+    for (const entry of entries) {
+      if (entry.error) { parsed.push(null); continue; }
+      try { parsed.push({ entry, domains: ctLog.entryDomains(entry) }); }
+      catch { parsed.push(null); }
+    }
+    pace.parseMs += performance.now() - parseStart;
+    return parsed;
+  }
+
+  /**
+   * Has the store's helper threads read the pages these names' lookups will
+   * touch, and waits for them without holding this thread. After it the
+   * batch is applied against a warm file cache. Best effort: with no helper,
+   * or one that is slow, the batch is applied as it always was.
+   */
+  async function prewarm(domains) {
+    if (!storeThreads || !config.storeReaders) return false;
+    const names = new Set();
+    for (const d of domains) if (d && d.domain && !memo.has(d.domain)) names.add(d.domain);
+    if (!names.size) return false;
+    const keys = { seenAny: [], emitted: [...names], firstSeen: [], refreshBefore: clock() - DAY_MS };
+    for (const domain of names) {
+      if (seenAnyRecording) keys.seenAny.push(domainHash(domain));
+      const tld = lastLabel(domain);
+      if (config.zonelessZones.includes('*') || config.zonelessZones.includes(tld)) keys.firstSeen.push(domain);
+    }
+    const started = performance.now();
+    try { return await storeThreads.prewarm(keys); }
+    catch (error) { recordError('store readers', error); return false; }
+    finally { pace.prewarmMs += performance.now() - started; }
+  }
+
+  /** Applies entries already parsed (parseEntries) as one batch; counts them into `tail`. */
+  function applyParsed(tail, items) {
     const launches = [];
     const parked = [];
-    // Certificates are parsed first (no store access), then applied together.
     const parsed = [];
-    const parseStart = performance.now();
-    for (const entry of entries) {
+    for (const item of items) {
       counters.entries += 1;
       if (tail) tail.entries += 1;
-      if (entry.error) { counters.parseErrors += 1; if (tail) tail.parseErrors += 1; continue; }
-      let domains;
-      try { domains = ctLog.entryDomains(entry); }
-      catch { counters.parseErrors += 1; if (tail) tail.parseErrors += 1; continue; }
-      parsed.push({ entry, domains });
+      if (!item) { counters.parseErrors += 1; if (tail) tail.parseErrors += 1; continue; }
+      parsed.push(item);
     }
     const storeStart = performance.now();
-    pace.parseMs += storeStart - parseStart;
     try {
       applyBatch(() => {
         // The recent-registration rows of every name in the batch, read together.
@@ -1048,9 +1126,43 @@ function createCtLaunchDetector(options = {}) {
         // Parked before the position advances, so a restart never skips them.
         if (parked.length) store.deferDomains(parked, clock());
       });
-    } finally { pace.storeMs += performance.now() - storeStart; }
+    } finally {
+      const took = performance.now() - storeStart;
+      pace.storeMs += took;
+      if (took > pace.longestApplyMs) pace.longestApplyMs = took;
+    }
     counters.deferred += parked.length;
     return launches;
+  }
+
+  function processEntries(tail, entries) {
+    return applyParsed(tail, parseEntries(entries));
+  }
+
+  /**
+   * Applies what one read returned, slice by slice, each slice one
+   * transaction with the thread released between slices. `advance(next,
+   * slice, unreadable, launches)` is called after each slice commits. A slice
+   * in which most entries cannot be read throws (`held` names what is held).
+   */
+  async function applyRead(reader, entries, { advance, held, aborted = () => false }) {
+    const items = parseEntries(entries);
+    const domains = [];
+    for (const item of items) if (item) for (const d of item.domains) domains.push(d);
+    if (indexReady) await prewarm(domains);
+    for (let i = 0; i < entries.length; i += config.applySlice) {
+      if (i) await yieldLoop();
+      if (aborted()) return false;
+      const slice = entries.slice(i, i + config.applySlice);
+      const unreadableBefore = reader.parseErrors;
+      const launches = applyParsed(reader, items.slice(i, i + config.applySlice));
+      // Entries this process cannot read are not skipped in silence: the
+      // position stays, the log reports the error and reads them again.
+      const unreadable = reader.parseErrors - unreadableBefore;
+      if (mostlyUnreadable(unreadable, slice.length)) throw new Error(`${unreadable} of ${slice.length} entries from ${slice[0].index} could not be read; ${held}`);
+      advance(slice[slice.length - 1].index + 1, slice, unreadable, launches);
+    }
+    return true;
   }
 
   /** Evaluates parked domains in bounded transactions once the index is ready. Idempotent across restarts. */
@@ -1060,6 +1172,7 @@ function createCtLaunchDetector(options = {}) {
       while (!controller.signal.aborted && indexReady) {
         const rows = store.takeDeferred(2000);
         if (!rows.length) break;
+        await prewarm(rows);
         try {
           applyBatch(() => {
             for (const row of rows) processDomains([{ domain: row.domain, zone: row.zone }], { ctLog: row.log, ctSeenAt: row.seen_at, at: Number(row.at) });
@@ -1103,12 +1216,14 @@ function createCtLaunchDetector(options = {}) {
       resumed: Number.isSafeInteger(saved?.position),
       catchingUp: Number.isSafeInteger(saved?.position),
       treeSize: Number.isSafeInteger(saved?.treeSize) ? saved.treeSize : null,
-      entries: 0, parseErrors: 0, requests: 0, errors: 0, consecutiveErrors: 0, skipped: 0,
+      entries: 0, parseErrors: 0, requests: 0, errors: 0, consecutiveErrors: 0, skipped: 0, holes: 0, queuedForReplay: 0, lost: 0,
       // How many entries one read asks this log for: halved when a read times
       // out (a big answer over a slow path never completes), grown back as
       // reads succeed.
       batch: config.batch,
-      paceAt: null, paceLag: 0, served: null,
+      // A log that answers in pages of its own (notePage): the page length and one index a page starts at.
+      page: null, pageOrigin: null,
+      paceAt: null, paceLag: 0,
       lastError: null, lastErrorAt: null, lastHeadAt: null, lastReadAt: null, retired: false, controller: new AbortController(),
     };
   }
@@ -1117,14 +1232,72 @@ function createCtLaunchDetector(options = {}) {
     if (tail.catchingUp && tail.treeSize !== null && tail.position !== null && tail.treeSize - tail.position <= config.batch * 4) tail.catchingUp = false;
   }
 
+  // ── holes: ranges a live log could not read in time, queued for replay ──
+  let holes = readReplayHoles(paths);
+  let holeChain = Promise.resolve();
+  const HOLE_KEEP_MS = 7 * DAY_MS;
+
+  function persistHoles() {
+    // A hole read to its end is kept a week for the record, then forgotten along with its progress.
+    const cutoff = clock() - HOLE_KEEP_MS;
+    holes = holes.filter(hole => {
+      const doneAt = Date.parse(replayProgress[hole.id]?.completedAt || '');
+      if (!(doneAt < cutoff)) return true;
+      delete replayProgress[hole.id];
+      return false;
+    });
+    const body = { schema: REPLAY_SCHEMA, requests: holes.slice() };
+    holeChain = holeChain.then(() => atomicJson(paths.replayHoles, body)).catch(error => recordError('replay holes', error));
+    return holeChain;
+  }
+
   /**
-   * A feed of what is going live now is not served by a log read hours in
-   * the past. After downtime a log can be further behind than this process
-   * will ever make up (one thread shared by every log: a slow log gained 8
-   * entries a second on an 877,000-entry backlog). Each pace window the true
-   * head is fetched and the backlog compared with the window before; one that
-   * would take longer than maxCatchUpMs to clear at the measured pace, or is
-   * not shrinking at all, is skipped to the head and reported like any skip.
+   * Sets [tail.position, tail.treeSize) aside for replay and moves the live
+   * read to the head. A feed of what is going live now is not served by a
+   * log read hours in the past, and the entries in between are not given up
+   * either: they are read by the replay loop once the live logs are at the
+   * head, through the same rule, so nothing is lost and nothing is stored
+   * twice. The range is on disk before the position moves. Only what exceeds
+   * config.maxHoleEntries is dropped, and that is counted and said.
+   */
+  async function queueHole(tail, why) {
+    const from = tail.position;
+    const to = tail.treeSize;
+    const lag = to - from;
+    if (!(lag > 0)) return 0;
+    const start = Math.max(from, to - config.maxHoleEntries);
+    const lost = start - from;
+    const at = new Date(clock()).toISOString();
+    for (let a = start; a < to; a += REPLAY_MAX_RANGE) {
+      holes.push({
+        id: crypto.randomUUID(), logId: tail.id, name: tail.name || tail.id, api: tail.api === 'static' ? 'static' : 'rfc6962', url: tail.url,
+        start: a, end: Math.min(to, a + REPLAY_MAX_RANGE), reason: String(why).slice(0, 300), requestedAt: at, source: 'tail',
+      });
+      tail.holes += 1;
+    }
+    await persistHoles();
+    tail.skipped += lag;
+    tail.queuedForReplay += to - start;
+    tail.lost += lost;
+    tail.lastSkippedAt = at;
+    counters.holes = (counters.holes || 0) + 1;
+    counters.queuedForReplay = (counters.queuedForReplay || 0) + (to - start);
+    if (lost) counters.lost = (counters.lost || 0) + lost;
+    recordError(`log ${tail.name}`, new Error(`${why}; moved to head, entries ${start}-${to} (${to - start}) queued for replay${lost ? `; ${lost} older entries (${from}-${start}) are beyond the replay limit and LOST` : ''}`));
+    tail.position = to;
+    tail.paceLag = 0;
+    persistPositions(true);
+    settleCatchUp(tail);
+    return lag;
+  }
+
+  /**
+   * After downtime, or a long stall of the disk, a log can be further behind
+   * than this process will make up while the log keeps growing. Each pace
+   * window the true head is fetched and the backlog compared with the window
+   * before; one of more than holeMinLag entries that would take longer than
+   * maxCatchUpMs to clear at the measured pace, or is not shrinking at all,
+   * becomes a hole (queueHole) and the live read moves to the head.
    */
   async function skipIfUnreachable(tail) {
     const now = clock();
@@ -1138,51 +1311,68 @@ function createCtLaunchDetector(options = {}) {
     const gainedPerMs = (tail.paceLag - lag) / (now - tail.paceAt);
     tail.paceAt = now;
     tail.paceLag = lag;
-    if (lag <= config.batch * 40) return false;
+    if (lag <= config.holeMinLag) return false;
     const clearMs = gainedPerMs > 0 ? lag / gainedPerMs : Infinity;
     if (clearMs <= config.maxCatchUpMs) return false;
-    tail.skipped += lag;
-    tail.lastSkippedAt = new Date(now).toISOString();
-    recordError(`log ${tail.name}`, new Error(`${lag} entries behind and ${Number.isFinite(clearMs) ? `${Math.round(clearMs / 60000)} min from catching up at the current pace` : 'not gaining'}; skipped to head (no historical replay)`));
-    tail.position = tail.treeSize;
-    tail.paceLag = 0;
-    persistPositions(true);
-    settleCatchUp(tail);
+    await queueHole(tail, `${lag} entries behind and ${Number.isFinite(clearMs) ? `${Math.round(clearMs / 60000)} min from catching up at the current pace` : 'not gaining'}`);
     return true;
   }
 
   /**
-   * Reads from the log's position: one batch when it is near the head, up to
-   * config.readAhead batches at once when it is behind. The reads are sent
+   * Some logs answer in pages of their own, cut at fixed indexes, whatever
+   * is asked: Cloudflare Nimbus at every 256th entry, Google Argon at every
+   * 32nd. A read that starts between two cuts comes back short, ending on
+   * one. Remembering only "this log serves N" (as this code did) made every
+   * later read ask for N from wherever it stood, the answers shrank to the
+   * next cut again and again, and Nimbus was being read 3.6 entries a
+   * request against the 250 a second it adds: 2.9 million entries skipped in
+   * three hours on 2026-12-02. What is remembered now is where a page starts
+   * and how long it is, so reads sent together start on the log's own cuts.
+   */
+  function notePage(reader, start, got, asked) {
+    if (!got || got >= asked || start + got >= reader.treeSize) return; // a full answer, or one the head cut short
+    const onCut = reader.pageOrigin !== null && reader.page && (start - reader.pageOrigin) % reader.page === 0;
+    if (onCut) reader.page = got; // a whole page, read from its first entry
+    else if (!reader.page) reader.page = asked; // not known yet: the next read starts on a cut and will tell
+    reader.pageOrigin = start + got;
+  }
+
+  /**
+   * Reads from the reader's position: one batch when it is near the head, up
+   * to config.readAhead batches at once when it is behind. The reads are sent
    * together and joined in order; the result is always one unbroken run of
    * entries starting at the position. A later read that failed, came back
    * short or does not line up is dropped along with everything after it and
    * is simply asked for again on the next step. A failure of the first read
    * is the step's failure, as before. A log already being asked for less
-   * than a full batch (it timed out) is never read ahead.
+   * than a full batch (it timed out) is never read ahead. `reader` is a live
+   * tail or a replay range: { client, api, position, treeSize, batch }.
    */
-  async function readAhead(tail) {
-    const tiled = tail.api === 'static' || tail.client?.api === 'static';
-    // A log that answers with fewer entries than asked is asked for that many
-    // from then on, so reads sent together still line up.
-    const span = tiled ? ctLog.TILE_WIDTH : Math.min(tail.batch, tail.served || tail.batch);
-    const starts = [tail.position];
-    if (config.readAhead > 1 && tail.batch >= config.batch && tail.consecutiveErrors === 0) {
-      let next = tiled ? (Math.floor(tail.position / span) + 1) * span : tail.position + span;
-      while (starts.length < config.readAhead && next < tail.treeSize) { starts.push(next); next += span; }
+  async function readAhead(reader) {
+    const tiled = reader.api === 'static' || reader.client?.api === 'static';
+    const paged = !tiled && reader.page && reader.pageOrigin !== null;
+    const span = tiled ? ctLog.TILE_WIDTH : paged ? reader.page : reader.batch;
+    const starts = [reader.position];
+    if (config.readAhead > 1 && reader.batch >= config.batch && !reader.consecutiveErrors) {
+      let next;
+      if (tiled) next = (Math.floor(reader.position / span) + 1) * span;
+      else if (paged) next = reader.pageOrigin + (Math.floor((reader.position - reader.pageOrigin) / span) + 1) * span;
+      else next = reader.position + span;
+      // The same number of entries a step whatever the page length, within reason for one host.
+      const most = paged ? Math.min(16, config.readAhead * Math.max(1, Math.round(config.batch / span))) : config.readAhead;
+      while (starts.length < most && next < reader.treeSize) { starts.push(next); next += span; }
     }
-    tail.requests += starts.length;
+    if (reader.requests !== undefined) reader.requests += starts.length;
     pace.reads += starts.length;
-    const asked = tiled ? tail.batch : span;
-    const results = await Promise.allSettled(starts.map(start => tail.client.read(start, tail.treeSize, asked)));
+    const asked = reader.batch;
+    const results = await Promise.allSettled(starts.map(start => reader.client.read(start, reader.treeSize, asked)));
     if (results[0].status === 'rejected') throw results[0].reason;
-    const first = results[0].value || [];
-    if (!tiled && first.length && first.length < span && tail.position + first.length < tail.treeSize) tail.served = first.length;
     const entries = [];
-    let expected = tail.position;
+    let expected = reader.position;
     for (let i = 0; i < results.length; i += 1) {
       const got = results[i].status === 'fulfilled' ? results[i].value : null;
       if (!got || !got.length || starts[i] !== expected || got[0].index !== expected) { pace.readsDiscarded += results.length - i; break; }
+      if (!tiled) notePage(reader, starts[i], got.length, asked);
       for (const entry of got) entries.push(entry);
       expected = got[got.length - 1].index + 1;
     }
@@ -1202,14 +1392,7 @@ function createCtLaunchDetector(options = {}) {
           recordError(`log ${tail.name}`, new Error(`stored position ${tail.position} beyond tree size ${tail.treeSize}; restarting at head`));
           tail.position = tail.treeSize;
         }
-        if (tail.treeSize - tail.position > config.maxLag) {
-          const skip = tail.treeSize - tail.position;
-          tail.skipped += skip;
-          tail.lastSkippedAt = new Date(clock()).toISOString();
-          recordError(`log ${tail.name}`, new Error(`lag ${skip} exceeds ${config.maxLag}; skipped to head (no historical replay)`));
-          tail.position = tail.treeSize;
-          persistPositions(true);
-        }
+        if (tail.treeSize - tail.position > config.maxLag) await queueHole(tail, `lag ${tail.treeSize - tail.position} exceeds ${config.maxLag}`);
         tail.consecutiveErrors = 0;
         settleCatchUp(tail);
         if (tail.position >= tail.treeSize) return config.pollMs;
@@ -1226,17 +1409,7 @@ function createCtLaunchDetector(options = {}) {
       // Slice by slice, each one transaction. The position moves only past
       // slices that committed: a failure leaves it at the start of the slice
       // that failed, with nothing of that slice kept.
-      for (let i = 0; i < entries.length; i += config.applySlice) {
-        if (i) await yieldLoop();
-        const slice = entries.slice(i, i + config.applySlice);
-        const unreadableBefore = tail.parseErrors;
-        processEntries(tail, slice);
-        // Entries this process cannot read are not skipped in silence: the
-        // position stays, the log reports the error and reads them again.
-        const unreadable = tail.parseErrors - unreadableBefore;
-        if (mostlyUnreadable(unreadable, slice.length)) throw new Error(`${unreadable} of ${slice.length} entries from ${slice[0].index} could not be read; position held`);
-        tail.position = slice[slice.length - 1].index + 1;
-      }
+      await applyRead(tail, entries, { held: 'position held', advance: next => { tail.position = next; } });
       tail.lastReadAt = new Date(clock()).toISOString();
       tail.consecutiveErrors = 0;
       settleCatchUp(tail);
@@ -1274,19 +1447,28 @@ function createCtLaunchDetector(options = {}) {
 
   function persistReplay(force = false) {
     const t = clock();
-    if (!force && t - lastReplayWrite < 2000) return replayChain;
+    if (!force && t - lastReplayWrite < 5000) return replayChain;
     lastReplayWrite = t;
+    // Progress of a range that is no longer on either list, finished over a week ago, is forgotten.
+    let listed = null;
+    for (const [id, state] of Object.entries(replayProgress)) {
+      if (!(Date.parse(state?.completedAt || '') < t - HOLE_KEEP_MS)) continue;
+      try { listed = listed || new Set([...holes, ...readReplayRequests(paths)].map(request => request.id)); } catch { break; }
+      if (!listed.has(id)) delete replayProgress[id];
+    }
     const body = { schema: REPLAY_SCHEMA, ranges: JSON.parse(JSON.stringify(replayProgress)) };
     replayChain = replayChain.then(() => atomicJson(paths.replayProgress, body)).catch(error => recordError('replay progress', error));
     return replayChain;
   }
 
   // A live log that is behind comes first: the replay never costs the feed its place at the head.
-  const liveBehind = () => [...tails.values()].some(tail => !tail.retired && tail.position !== null && tail.treeSize !== null && tail.treeSize - tail.position > config.batch * 8);
+  // "Behind" is forty batches (under a minute of the busiest log): a log a few reads short of the head is at the head.
+  const liveBehind = () => [...tails.values()].some(tail => !tail.retired && tail.position !== null && tail.treeSize !== null && tail.treeSize - tail.position > config.batch * 40);
 
   function nextReplay() {
     let requests;
-    try { requests = readReplayRequests(paths); } catch (error) { recordError('replay requests', error); return null; }
+    // The tail's own holes first: they are the newest entries anyone is waiting for.
+    try { requests = [...holes, ...readReplayRequests(paths)]; } catch (error) { recordError('replay requests', error); return null; }
     // In the order asked, except that a range whose last read failed goes behind the others
     // (least recently failed first): one range that cannot be read never holds up the rest.
     const open = requests.filter(request => request && request.id && request.url && !replayProgress[request.id]?.completedAt);
@@ -1309,7 +1491,8 @@ function createCtLaunchDetector(options = {}) {
     }
     if (!indexReady || store.deferredRows() > 0 || liveBehind()) return config.pollMs;
     if (!replayActive || replayActive.id !== request.id) {
-      replayActive = { id: request.id, client: (options.clientFactory || ctLog.createLogClient)({ id: request.logId, name: request.name, api: request.api, url: request.url }, httpOpts), consecutiveErrors: 0 };
+      const client = (options.clientFactory || ctLog.createLogClient)({ id: request.logId, name: request.name, api: request.api, url: request.url }, httpOpts);
+      replayActive = { id: request.id, client, consecutiveErrors: 0, source: { client, api: request.api, batch: config.batch, page: null, pageOrigin: null, position: request.start, treeSize: request.end } };
     }
     // processEntries counts into this as it does into a live tail.
     const reader = { name: request.name, entries: 0, parseErrors: 0 };
@@ -1317,24 +1500,28 @@ function createCtLaunchDetector(options = {}) {
       const stepStart = performance.now();
       // A tiled log is asked for whole tiles (a partial tile of a past width is no longer published).
       const readEnd = request.api === 'static' ? Math.ceil(request.end / ctLog.TILE_WIDTH) * ctLog.TILE_WIDTH : request.end;
-      const read = await replayActive.client.read(state.position, readEnd, config.batch);
+      // Read like a live log that is behind: several reads at once, on the log's own page cuts.
+      const source = replayActive.source;
+      source.position = state.position;
+      source.treeSize = readEnd;
+      source.consecutiveErrors = replayActive.consecutiveErrors;
+      const read = await readAhead(source);
       const entries = (read || []).filter(entry => entry.index >= state.position && entry.index < request.end);
       if (!entries.length || entries[0].index !== state.position) throw new Error(`read returned no entries at ${state.position}`);
-      for (let i = 0; i < entries.length; i += config.applySlice) {
-        if (i) await yieldLoop();
-        if (controller.signal.aborted) return 0;
-        const slice = entries.slice(i, i + config.applySlice);
-        const before = { unreadable: reader.parseErrors, domains: counters.domains };
-        const launches = processEntries(reader, slice);
-        const unreadable = reader.parseErrors - before.unreadable;
-        if (mostlyUnreadable(unreadable, slice.length)) throw new Error(`${unreadable} of ${slice.length} entries from ${slice[0].index} could not be read; replay held`);
-        state.position = slice[slice.length - 1].index + 1;
-        state.entries += slice.length;
-        state.parseErrors += unreadable;
-        state.domains += counters.domains - before.domains;
-        state.launches += launches.length;
-        counters.replayed = (counters.replayed || 0) + slice.length;
-      }
+      let domainsBefore = counters.domains;
+      const finished = await applyRead(reader, entries, {
+        held: 'replay held', aborted: () => controller.signal.aborted,
+        advance: (next, slice, unreadable, launches) => {
+          state.position = next;
+          state.entries += slice.length;
+          state.parseErrors += unreadable;
+          state.domains += counters.domains - domainsBefore;
+          domainsBefore = counters.domains;
+          state.launches += launches.length;
+          counters.replayed = (counters.replayed || 0) + slice.length;
+        },
+      });
+      if (!finished) return 0;
       state.updatedAt = new Date(clock()).toISOString();
       state.failing = false;
       replayActive.consecutiveErrors = 0;
@@ -1365,9 +1552,16 @@ function createCtLaunchDetector(options = {}) {
 
   function replayHealth() {
     let requests = [];
-    try { requests = readReplayRequests(paths); } catch { /* reported by nextReplay */ }
+    try { requests = [...readReplayRequests(paths), ...holes]; } catch { /* reported by nextReplay */ }
     const ranges = requests.map(request => replayView(request, replayProgress[request.id]));
-    return { pending: ranges.filter(r => !r.completedAt).length, remaining: ranges.reduce((sum, r) => sum + r.remaining, 0), ranges };
+    const open = ranges.filter(r => !r.completedAt);
+    // The health record carries every open range and the last few finished ones, not a history.
+    return {
+      pending: open.length, remaining: ranges.reduce((sum, r) => sum + r.remaining, 0),
+      holes: holes.length, holesOpen: open.filter(r => r.source === 'tail').length,
+      entriesPerSec: config.replayEntriesPerSec, waitingOnLive: liveBehind(),
+      ranges: [...open.slice(0, 100), ...ranges.filter(r => r.completedAt).slice(-20)],
+    };
   }
 
   const explicitOnly = () => config.logs.length > 0 && config.logs.every(v => /^(?:rfc6962:|static:)?https?:\/\//i.test(v));
@@ -1466,11 +1660,16 @@ function createCtLaunchDetector(options = {}) {
         id: tail.id, name: tail.name, operator: tail.operator, api: tail.api, url: tail.url,
         position: tail.position, treeSize: tail.treeSize, lag: tail.position !== null && tail.treeSize !== null ? Math.max(0, tail.treeSize - tail.position) : null,
         resumed: tail.resumed, catchingUp: !!tail.catchingUp, batch: tail.batch, entries: tail.entries, parseErrors: tail.parseErrors, requests: tail.requests, errors: tail.errors,
-        consecutiveErrors: tail.consecutiveErrors, skipped: tail.skipped, lastSkippedAt: tail.lastSkippedAt || null, lastError: tail.lastError, lastErrorAt: tail.lastErrorAt,
+        consecutiveErrors: tail.consecutiveErrors, skipped: tail.skipped, holes: tail.holes, queuedForReplay: tail.queuedForReplay, lost: tail.lost, page: tail.page,
+        lastSkippedAt: tail.lastSkippedAt || null, lastError: tail.lastError, lastErrorAt: tail.lastErrorAt,
         lastHeadAt: tail.lastHeadAt, lastReadAt: tail.lastReadAt,
       })),
       counters: { ...counters, reasons: { ...counters.reasons }, rules: { ...ruleCounts }, sources: { ...sourceCounts } },
-      pace: { fetchMs: Math.round(pace.fetchMs), parseMs: Math.round(pace.parseMs), storeMs: Math.round(pace.storeMs), reads: pace.reads, readsDiscarded: pace.readsDiscarded, readAhead: config.readAhead, recentFilter: store.recentFilter?.() || null },
+      pace: {
+        fetchMs: Math.round(pace.fetchMs), parseMs: Math.round(pace.parseMs), prewarmMs: Math.round(pace.prewarmMs), storeMs: Math.round(pace.storeMs), longestApplyMs: Math.round(pace.longestApplyMs),
+        reads: pace.reads, readsDiscarded: pace.readsDiscarded, readAhead: config.readAhead, recentFilter: store.recentFilter?.() || null,
+        storeThreads: storeThreads ? { ...storeThreads.stats(), autoCheckpoint: autoCheckpointOff ? 'checkpointer thread' : 'on commit' } : null,
+      },
       ...obs,
       index, store: storeCounts,
       memory: { rssMb: Math.round(process.memoryUsage().rss / 1048576), heapUsedMb: Math.round(process.memoryUsage().heapUsed / 1048576), memo: memo.size },
@@ -1478,7 +1677,25 @@ function createCtLaunchDetector(options = {}) {
     };
   }
 
+  /**
+   * Commits stop checkpointing for themselves only while the checkpointer
+   * thread is reporting in. If it goes quiet (three intervals, at least a
+   * minute), commits take the job back, so the write-ahead log is never left
+   * to grow with nobody folding it in.
+   */
+  function watchCheckpointer() {
+    if (!storeThreads || !config.checkpointEveryMs || typeof store.setAutoCheckpoint !== 'function') return;
+    const fresh = storeThreads.checkpointAgeMs() <= Math.max(60000, config.checkpointEveryMs * 3);
+    if (fresh && !autoCheckpointOff) autoCheckpointOff = store.setAutoCheckpoint(0);
+    else if (!fresh && autoCheckpointOff) {
+      store.setAutoCheckpoint(2000);
+      autoCheckpointOff = false;
+      recordError('store checkpointer', new Error('no checkpoint reported; commits checkpoint for themselves again'));
+    }
+  }
+
   async function writeHealth() {
+    watchCheckpointer();
     try {
       const body = health();
       await atomicJson(paths.health, body);
@@ -1519,6 +1736,14 @@ function createCtLaunchDetector(options = {}) {
         onError: error => recordError('store counts', error),
       });
     }
+    // options.storeThreads: false keeps a test on one thread; a test's own store has no file to share.
+    if (!options.store && options.storeThreads !== false && options.storeCounts !== false && (config.storeReaders > 0 || config.checkpointEveryMs > 0)) {
+      storeThreads = require('./ct-store-threads').startStoreThreads({
+        file: paths.db, readers: config.storeReaders, checkpointEveryMs: config.checkpointEveryMs,
+        onCheckpoint: () => watchCheckpointer(),
+        onError: error => recordError('store threads', error),
+      });
+    }
     refreshIndex().then(() => drainDeferred()).catch(error => recordError('zone index', error));
     Promise.resolve(store.buildRecentFilter?.()).catch(error => recordError('recent filter', error));
     const synced = syncLogs().catch(error => recordError('log list', error));
@@ -1541,14 +1766,17 @@ function createCtLaunchDetector(options = {}) {
     try { await tableCounter?.stop(); } catch { /* already stopped */ }
     await Promise.all([...tails.values()].map(tail => tail.loop).filter(Boolean));
     await replayLoop;
+    try { await storeThreads?.stop(); } catch { /* already stopped */ }
+    if (autoCheckpointOff) { store.setAutoCheckpoint?.(2000); autoCheckpointOff = false; }
     await persistPositions(true);
+    await holeChain;
     await persistReplay(true);
     await observer.stop();
     await writeHealth();
     if (!options.store) store.close();
   }
 
-  return { start, stop, health, writeHealth, refreshIndex, drainDeferred, processEntries, processDomains, stepTail, stepReplay, nextReplay, newTail, syncLogs, tails, observer, store, config, paths, persistPositions, isIndexReady: () => indexReady };
+  return { start, stop, health, writeHealth, refreshIndex, drainDeferred, processEntries, processDomains, stepTail, stepReplay, nextReplay, newTail, syncLogs, tails, observer, store, config, paths, persistPositions, queueHole, readAhead, isIndexReady: () => indexReady };
 }
 
 // ── Server side: health read, public line, supervisor ──────────────────────
@@ -1587,7 +1815,12 @@ async function readCtHealth({ dataDir, env = process.env, now = Date.now, superv
     // A catch-up skip (e.g. after downtime) is an event, not a lasting condition:
     // it alerts for an hour, then the log is healthy again if it stays near head.
     const skippedAt = Date.parse(entry.lastSkippedAt || '');
-    if (entry.skipped && !(now() - skippedAt > 3600000)) alerts.push(`CT log ${entry.name} skipped ${entry.skipped} entries to stay near-live`);
+    if (entry.lost && !(now() - skippedAt > DAY_MS)) alerts.push(`CT log ${entry.name} lost ${entry.lost} entries (behind by more than the replay limit)`);
+    if (entry.skipped && !(now() - skippedAt > 3600000)) {
+      alerts.push(entry.queuedForReplay === undefined
+        ? `CT log ${entry.name} skipped ${entry.skipped} entries to stay near-live`
+        : `CT log ${entry.name} fell ${entry.skipped} entries behind; ${entry.queuedForReplay} are queued for replay`);
+    }
   }
   if (record.observer?.dropped) alerts.push(`CT launch observer dropped ${record.observer.dropped} launches (queue full)`);
   if (record.index?.error) alerts.push(`CT launch zone index refresh failed: ${record.index.error}`);
@@ -1599,6 +1832,8 @@ async function readCtHealth({ dataDir, env = process.env, now = Date.now, superv
     if (record.firstSeen.max) alerts.push(`CT first-seen store hit its cap (${record.firstSeen.max} rows); history is ${record.firstSeen.coveredDays} of ${record.firstSeen.historyDays} days, so the ct-first-seen rule is off`);
     else catchUpNotes.push(`CT first-seen history is recovering automatically (${record.firstSeen.coveredDays} of ${record.firstSeen.historyDays} days); the ct-first-seen rule remains off until evidence is complete`);
   }
+  // Entries set aside for replay are being worked through: said, not alarmed about.
+  if (record.replay?.pending) catchUpNotes.push(`CT replay: ${record.replay.remaining} entries in ${record.replay.pending} ranges still to read`);
   const status = !(age <= staleMs) ? 'stale' : alerts.length ? 'degraded' : catchingUp ? 'catching-up' : 'ok';
   return { ...record, status, enabled: true, worker, alerts, catchUpNotes };
 }
