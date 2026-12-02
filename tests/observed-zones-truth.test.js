@@ -84,8 +84,12 @@ test('a capture killed part way resumes on the same day: kept answers are not as
     return f.defaultProbe(name);
   };
   const first = f.run('2026-12-01');
-  await new Promise(resolve => setTimeout(resolve, 150));
-  const kept = await oz.readAnswers(oz.answersFile(f.dataDir, 'ai', '2026-12-01'));
+  // Wait for the answers to reach the disk, however slow the machine (a fixed 150 ms failed under a loaded gate run).
+  let kept = new Map();
+  for (let i = 0; i < 200 && kept.size < 500; i += 1) {
+    await new Promise(resolve => setTimeout(resolve, 50));
+    try { kept = await oz.readAnswers(oz.answersFile(f.dataDir, 'ai', '2026-12-01')); } catch (_) { /* not written yet */ }
+  }
   assert.ok(kept.size >= 500 && kept.size <= 700, `answers on disk before the kill: ${kept.size}`);
   assert.equal(f.health().status, 'running');
   assert.equal(f.store.objects.has(latestKey), false, 'nothing published by the killed run');
