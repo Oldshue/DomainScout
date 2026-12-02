@@ -560,7 +560,7 @@ function cleanHosts(values) {
   return [...new Set((values || []).map(v => String(v || '').trim().toLowerCase().replace(/\.+$/, '')).filter(h => HOST.test(h)))].sort();
 }
 
-async function observeNames({ names, probe, config, limiter, sleep = defaultSleep, onProgress = () => {} }) {
+async function observeNames({ names, probe, config, limiter, sleep = defaultSleep, onProgress = () => {}, onResult = null }) {
   const results = new Array(names.length);
   const counts = { queried: names.length, delegated: 0, nxdomain: 0, unknown: 0, retried: 0, reasons: {} };
   let next = 0, done = 0;
@@ -581,6 +581,7 @@ async function observeNames({ names, probe, config, limiter, sleep = defaultSlee
         if (result.status !== 'unknown') break;
       }
       results[index] = result;
+      if (onResult) onResult(index, result);
       if (result.status === 'taken') counts.delegated += 1;
       else if (result.status === 'not_taken') counts.nxdomain += 1;
       else {
@@ -720,6 +721,113 @@ function capacityEstimate(rosterSize, config) {
 const healthDir = dataDir => path.join(dataDir, 'universe', 'observed');
 const healthFile = (dataDir, tld) => path.join(healthDir(dataDir), `${tld}.health.json`);
 
+// A capture stands for its day only when it asked about the roster: a record
+// that says "complete" with no roster size, nothing queried, or far fewer
+// names than the roster holds is not a capture of the zone. Measured
+// 2026-12-01/02: .ai was reported `ok / complete` with rosterSize null and
+// queried 0 (a one-second pass that only re-read the stored manifest), and a
+// 2,321-name capture stood for a day whose roster held 851,145 names.
+// Returns the reason the record falls short, or null when it holds up.
+// `rosterSize` is the roster as it is now, when the caller knows it.
+const MIN_CAPTURE_COVERAGE = 0.9;
+function captureShortfall(stats, rosterSize = null) {
+  const size = Number(stats?.rosterSize) || 0;
+  const queried = Number(stats?.queried) || 0;
+  if (!(size > 0) || !(queried > 0)) return `no names queried (roster ${size || 'unknown'}, queried ${queried})`;
+  if (queried < size * MIN_CAPTURE_COVERAGE) return `only ${queried} of ${size} roster names queried`;
+  if (Number(rosterSize) > 0 && queried < Number(rosterSize) * MIN_CAPTURE_COVERAGE) return `capture covered ${queried} names; the roster holds ${Number(rosterSize)}`;
+  return null;
+}
+
+// What one zone's health record really says about `day`:
+//   complete   a full capture of the day is published
+//   running    a capture of the day is in progress (counts in `detail`)
+//   unverified the record claims the day but its counts do not hold up
+//   failed / missing / stale
+function observedZoneVerdict(record, day) {
+  if (!record) return { state: 'missing', complete: false, detail: 'no capture recorded' };
+  const progress = record.progress && Number(record.progress.total) > 0 ? `, ${record.progress.done} of ${record.progress.total} names` : '';
+  if (record.status === 'ok' && record.lastGoodDay === day) {
+    const shortfall = captureShortfall(record);
+    if (shortfall) return { state: 'unverified', complete: false, detail: `day ${day} is marked complete but ${shortfall}` };
+    return { state: 'complete', complete: true, detail: `${record.queried} of ${record.rosterSize} names queried, ${record.delegated} delegated, ${record.unknown} unknown` };
+  }
+  if (record.status === 'running') return { state: 'running', complete: false, detail: `capture running (${record.phase || 'starting'}${progress}${record.resumed ? `, ${record.resumed} answers kept from an interrupted run` : ''})` };
+  if (record.status === 'failed') return { state: 'failed', complete: false, detail: record.failureReason || 'capture failed' };
+  return { state: 'stale', complete: false, detail: `latest good day ${record.lastGoodDay || 'none'}` };
+}
+
+// The stored manifest's own numbers, in the health record's field names.
+function manifestHealth(manifest) {
+  const stats = manifest?.stats || {};
+  return {
+    runId: manifest?.runId || null, capturedAt: manifest?.observedAt || null,
+    rosterSize: stats.rosterSize ?? null, queried: stats.queried ?? 0, delegated: stats.delegated ?? 0, nxdomain: stats.nxdomain ?? 0,
+    unknown: stats.unknown ?? 0, unknownRatio: stats.unknownRatio ?? null, carriedForward: stats.carriedForward ?? 0, retired: stats.retired ?? 0,
+    baseline: manifest?.baseline ?? null, movement: manifest?.movement ?? null,
+  };
+}
+
+// ── Answers kept across a restart ───────────────────────────────────────────
+// A large zone takes about two hours to observe, and a deploy or a crash in
+// that time used to throw every answer away (2026-12-02: one day's capture was
+// killed at 668,000 of 851,145 names and started again from nothing). Each
+// definitive answer is appended to a file on the data volume as it arrives;
+// a later run for the SAME day reads it back and asks only for the names that
+// have no answer yet. Unknown answers are never kept. The file is removed when
+// the day publishes, and when a gate refuses the day (a wrong batch of answers
+// must not be resumed into the next attempt).
+const answersFile = (dataDir, tld, day) => path.join(healthDir(dataDir), `${tld}.${day}.answers.jsonl`);
+
+async function readAnswers(file) {
+  const answers = new Map();
+  let input;
+  try { await fsp.access(file); input = fs.createReadStream(file); }
+  catch (error) { if (error.code === 'ENOENT') return answers; throw error; }
+  for await (const line of readline.createInterface({ input, crlfDelay: Infinity })) {
+    if (!line) continue;
+    let row;
+    try { row = JSON.parse(line); } catch (_) { continue; } // a line cut off by the kill
+    if (!Array.isArray(row) || typeof row[0] !== 'string') continue;
+    if (row[1] === 1) { const hosts = cleanHosts(row[2]); if (hosts.length) answers.set(row[0], { status: 'taken', nameservers: hosts }); }
+    else if (row[1] === 0) answers.set(row[0], { status: 'not_taken' });
+  }
+  return answers;
+}
+
+function createAnswersWriter(file, { flushEvery = 500 } = {}) {
+  let buffer = '', pending = 0, chain = fsp.mkdir(path.dirname(file), { recursive: true }), failed = null;
+  const flush = () => {
+    if (!buffer) return chain;
+    const text = buffer; buffer = ''; pending = 0;
+    chain = chain.then(() => fsp.appendFile(file, text)).catch(error => { failed = failed || error; });
+    return chain;
+  };
+  return {
+    add(name, result) {
+      if (result?.status === 'taken') buffer += JSON.stringify([name, 1, result.nameservers]) + '\n';
+      else if (result?.status === 'not_taken') buffer += JSON.stringify([name, 0]) + '\n';
+      else return;
+      pending += 1;
+      if (pending >= flushEvery) flush();
+    },
+    flush,
+    async close() { await flush(); return failed; },
+  };
+}
+
+// Other days' answer files for the zone are of no use to today's capture.
+async function removeStaleAnswers(dataDir, tld, day) {
+  let entries = [];
+  try { entries = await fsp.readdir(healthDir(dataDir)); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const keep = path.basename(answersFile(dataDir, tld, day));
+  for (const entry of entries) {
+    if (entry !== keep && entry.startsWith(`${tld}.`) && /^\d{4}-\d{2}-\d{2}\.answers\.jsonl$/.test(entry.slice(tld.length + 1))) {
+      await fsp.rm(path.join(healthDir(dataDir), entry), { force: true }).catch(() => {});
+    }
+  }
+}
+
 async function readJsonFile(file) {
   try { return JSON.parse(await fsp.readFile(file, 'utf8')); }
   catch (error) { if (error.code === 'ENOENT') return null; throw error; }
@@ -739,10 +847,20 @@ async function observedHealth({ dataDir, env = process.env, now = () => new Date
   for (const tld of observedZones(env)) {
     const record = await readJsonFile(healthFile(dataDir, tld)).catch(error => ({ status: 'failed', failureReason: `health unreadable: ${error.message}` }));
     zones[tld] = record || { tld, status: 'missing', lastGoodDay: null };
+    const verdict = observedZoneVerdict(record, day);
+    zones[tld].verdict = verdict;
+    if (verdict.state === 'unverified') {
+      // The record claims the day; its own counts say otherwise. Never pass it on as good.
+      zones[tld].claimedStatus = zones[tld].status;
+      zones[tld].status = 'unverified';
+      zones[tld].stale = true;
+      alerts.push(`Observed zone .${tld}: ${verdict.detail}`);
+      continue;
+    }
     const lastGood = zones[tld].lastGoodDay || null;
     zones[tld].stale = lastGood !== day;
     if (lastGood !== day) {
-      const reason = zones[tld].status === 'failed' && zones[tld].failureReason ? ` (${zones[tld].failureReason})` : zones[tld].status === 'running' ? ' (capture running)' : '';
+      const reason = zones[tld].status === 'failed' && zones[tld].failureReason ? ` (${zones[tld].failureReason})` : zones[tld].status === 'running' ? ` (${verdict.detail})` : '';
       alerts.push(`Observed zone .${tld}: no good observed day for ${day}; latest ${lastGood || 'none'}${reason}`);
     }
   }
@@ -787,16 +905,37 @@ function createObservedZoneRunner(options = {}) {
       if (!store) throw new Error('Evidence object storage is required for observed zones');
       const latestKey = `${prefix}/observed/${tld}/latest.json`;
       const latest = await getJson(store, latestKey);
+      let roster = null;
       if (latest?.complete && latest.day === day && !force) {
-        await publishLocal(tld, latest);
-        await writeHealth({ ...(latest.health || {}), status: 'ok', phase: 'complete', lastGoodDay: day, finishedAt: new Date(now()).toISOString(), failureReason: null });
-        return { tld, day, complete: true, skipped: 'complete' };
+        // The day is already published. It stands only as a capture of the
+        // roster as it is now: a stored capture that queried nothing, or far
+        // fewer names than the roster holds, is captured again.
+        roster = await loadRoster(store, prefix, tld);
+        const shortfall = captureShortfall(latest.stats, roster.names.size);
+        if (!shortfall) {
+          const republished = await publishLocal(tld, latest);
+          // The health record carries the capture's own counts, and the run's
+          // own times when this process (or an earlier one) recorded them.
+          const same = previousHealth?.day === day && previousHealth.runId === latest.runId ? previousHealth : null;
+          const kept = {};
+          for (const key of ['startedAt', 'finishedAt', 'durationMs', 'feeders', 'capacity', 'gate', 'retryPass', 'baselined', 'config', 'unknownReasons', 'rosterAdded', 'resumed', 'ingestError']) {
+            if (same && same[key] !== undefined && same[key] !== null) kept[key] = same[key];
+          }
+          await writeHealth({
+            ...manifestHealth(latest), ...kept, status: 'ok', phase: 'complete', lastGoodDay: day,
+            finishedAt: kept.finishedAt || latest.observedAt || new Date(now()).toISOString(), failureReason: null,
+            verifiedAt: new Date(now()).toISOString(), progress: undefined,
+          });
+          return { tld, day, complete: true, skipped: 'complete', stats: latest.stats, republished };
+        }
+        log.error?.(`[ObservedZones] .${tld} ${day}: the stored capture does not stand (${shortfall}); capturing the day again`);
+        await writeHealth({ replaces: { runId: latest.runId || null, reason: shortfall } });
       }
       if (latest?.day > day) throw new Error(`Observed .${tld} already has a later day ${latest.day}`);
       const previous = latest?.complete ? (latest.day < day ? { receipt: latest.receipt, day: latest.day } : latest.previous || null) : null;
 
       await writeHealth({ phase: 'roster' });
-      const roster = await loadRoster(store, prefix, tld);
+      if (!roster) roster = await loadRoster(store, prefix, tld);
       const before = roster.names.size;
       const feeders = options.feeders || [
         createStoreFeeder({ dataDir }),
@@ -819,6 +958,13 @@ function createObservedZoneRunner(options = {}) {
         config: { ...health.config, qps: zoneConfig.qps, concurrency: zoneConfig.concurrency, perServerQps: zoneConfig.perServerQps, servers: zoneConfig.servers },
       });
       if (!names.length) throw new Error(`Observed .${tld} roster is empty; no names to observe`);
+      // A roster cannot lose half its names in a day (a name retires only after
+      // retireAfterDays of NXDOMAIN). A roster that did is a damaged or partly
+      // read roster, and observing it would publish a small zone as the day.
+      const lastRosterSize = Number(latest?.stats?.rosterSize) || 0;
+      if (latest?.complete && lastRosterSize >= config.minGateSample && names.length < lastRosterSize * 0.5) {
+        throw new Error(`Observed .${tld} roster holds ${names.length} names; the last capture (${latest.day}) had ${lastRosterSize}; capture not started`);
+      }
 
       await fsp.rm(scratch, { recursive: true, force: true });
       await fsp.mkdir(scratch, { recursive: true });
@@ -830,13 +976,26 @@ function createObservedZoneRunner(options = {}) {
         previousMap = await readPreviousDelegations(priorPath, tld);
       }
 
-      await writeHealth({ phase: 'observing' });
+      // Answers an interrupted run of this same day already got are kept; only
+      // the rest of the roster is asked.
+      const kept = answersFile(dataDir, tld, day);
+      await removeStaleAnswers(dataDir, tld, day);
+      const answered = await readAnswers(kept).catch(error => { log.error?.(`[ObservedZones] .${tld} kept answers unreadable: ${error.message}`); return new Map(); });
+      const results = new Array(names.length);
+      const pending = [];
+      names.forEach((name, index) => { const answer = answered.get(name); if (answer) results[index] = answer; else pending.push(index); });
+      const resumed = names.length - pending.length;
+      answered.clear();
+      if (resumed) log.log?.(`[ObservedZones] .${tld} ${day}: resuming with ${resumed} of ${names.length} answers kept from an interrupted run`);
+      const writer = createAnswersWriter(kept);
+      await writeHealth({ phase: 'observing', resumed, progress: { phase: 'observing', done: resumed, total: names.length } });
       const limiter = options.limiter || createRateLimiter(zoneConfig.qps, { sleep });
       const first = await observeNames({
-        names, probe: prober.probe, config: zoneConfig, limiter, sleep,
-        onProgress: progress => { health.progress = progress; writeJsonFile(healthFile(dataDir, tld), health).catch(() => {}); },
+        names: pending.map(index => names[index]), probe: prober.probe, config: zoneConfig, limiter, sleep,
+        onResult: (k, result) => writer.add(names[pending[k]], result),
+        onProgress: progress => { health.progress = { ...progress, done: progress.done + resumed, total: names.length }; writeJsonFile(healthFile(dataDir, tld), health).catch(() => {}); },
       });
-      const results = first.results;
+      pending.forEach((index, k) => { results[index] = first.results[k]; });
       let retried = first.counts.retried;
       let retryPass = null;
       if (config.retryPass && first.counts.unknown) {
@@ -846,12 +1005,14 @@ function createObservedZoneRunner(options = {}) {
         results.forEach((result, index) => { if (result.status === 'unknown') indexes.push(index); });
         await writeHealth({ phase: 'retry-pass' });
         await sleep(config.retryPassDelayMs);
-        const again = await observeNames({ names: indexes.map(i => names[i]), probe: prober.probe, config: zoneConfig, limiter, sleep });
+        const again = await observeNames({ names: indexes.map(i => names[i]), probe: prober.probe, config: zoneConfig, limiter, sleep, onResult: (k, result) => writer.add(names[indexes[k]], result) });
         let recovered = 0;
         indexes.forEach((index, k) => { if (again.results[k].status !== 'unknown') { results[index] = again.results[k]; recovered += 1; } });
         retried += again.counts.queried + again.counts.retried;
         retryPass = { names: indexes.length, recovered };
       }
+      const writeError = await writer.close();
+      if (writeError) log.error?.(`[ObservedZones] .${tld} answers could not be kept: ${writeError.message}`);
       const counts = tallyResults(results, retried);
       const isNew = name => isNewName(roster, name, day, previousMap);
       const gate = gateObservation({ names, results, previous: previousMap, isNew, config });
@@ -862,7 +1023,10 @@ function createObservedZoneRunner(options = {}) {
         unknownReasons: counts.reasons, retried: counts.retried, unknownRatio, carriedForward: snapshot.carriedForward,
         retryPass, gate,
       });
-      if (!gate.ok) throw new Error(gate.error);
+      if (!gate.ok) {
+        await fsp.rm(kept, { force: true }).catch(() => {});
+        throw new Error(gate.error);
+      }
 
       await writeHealth({ phase: 'capturing' });
       const gz = zlib.gzipSync(snapshot.text);
@@ -902,7 +1066,8 @@ function createObservedZoneRunner(options = {}) {
       await putJson(store, latestKey, manifest);
       await writeHealth({ phase: 'publishing', baseline: manifest.baseline, movement: manifest.movement, retired: applied.retired });
       await publishLocal(tld, manifest);
-      await writeHealth({ status: 'ok', phase: 'complete', lastGoodDay: day, finishedAt: new Date(now()).toISOString(), durationMs: Date.now() - started, failureReason: null });
+      await fsp.rm(kept, { force: true }).catch(() => {});
+      await writeHealth({ status: 'ok', phase: 'complete', lastGoodDay: day, runId, capturedAt: manifest.observedAt, finishedAt: new Date(now()).toISOString(), durationMs: Date.now() - started, failureReason: null, progress: undefined });
       manifest.health = { ...health };
       if (options.onPublished) {
         try { await options.onPublished({ day, tld, directory: universeDir }); }
@@ -922,6 +1087,13 @@ function createObservedZoneRunner(options = {}) {
   // Local fragment beside the CZDS tape: <universeDir>/<day>/ns-observed/<tld>/.
   async function publishLocal(tld, manifest) {
     const target = path.join(universeDir, manifest.day, 'ns-observed', tld);
+    // The same run already on disk is left alone. Writing it again changes the
+    // tape's modification time, and Sale Watch reads a changed time as a new
+    // tape: the whole day (the CZDS tape included) was imported again after
+    // every restart.
+    const present = await readJsonFile(path.join(target, 'summary.json')).catch(() => null);
+    if (present && manifest.runId && present.runId === manifest.runId && present.day === manifest.day
+      && ['movement.jsonl', 'adds.tsv', 'drops.tsv'].every(file => fs.existsSync(path.join(target, file)))) return false;
     const staged = `${target}.staging-${manifest.runId}`;
     await fsp.rm(staged, { recursive: true, force: true });
     await fsp.mkdir(staged, { recursive: true });
@@ -938,6 +1110,7 @@ function createObservedZoneRunner(options = {}) {
     });
     await fsp.rm(target, { recursive: true, force: true });
     await fsp.rename(staged, target);
+    return true;
   }
 
   return { runZone, config };
@@ -959,7 +1132,9 @@ function createObservedZoneSupervisor({ dataDir, universeDir, env = process.env,
     const day = expectedDay(new Date(now()));
     if (running(tld)) return { skipped: 'running', tld, day };
     const health = await readJsonFile(healthFile(dataDir, tld)).catch(() => null);
-    if (!force && health?.status === 'ok' && health.lastGoodDay === day) return { skipped: 'complete', tld, day };
+    // A record that claims the day without the counts of a capture is not a
+    // reason to skip: the worker checks it against the stored capture.
+    if (!force && observedZoneVerdict(health, day).complete) return { skipped: 'complete', tld, day };
     let lease;
     try { lease = leases.reserve(lane(tld), { day }); }
     catch (error) { if (error.code === 'EEXIST') return { skipped: 'running', tld, day }; throw error; }
@@ -979,7 +1154,12 @@ function createObservedZoneSupervisor({ dataDir, universeDir, env = process.env,
         clearTimeout(timer);
         if (error) {
           const h = (await readJsonFile(healthFile(dataDir, tld)).catch(() => null)) || { tld };
-          if (h.status !== 'failed') await writeJsonFile(healthFile(dataDir, tld), { ...h, status: 'failed', failureReason: error, finishedAt: new Date(now()).toISOString() }).catch(() => {});
+          // A worker that dies AFTER it published the day (killed by a deploy,
+          // or reaped while it lingered) does not unpublish it. Before, the
+          // good record was overwritten with `failed`, and the next pass
+          // re-read the stored capture and blanked the counts.
+          if (observedZoneVerdict(h, day).complete) await writeJsonFile(healthFile(dataDir, tld), { ...h, workerExit: error }).catch(() => {});
+          else if (h.status !== 'failed') await writeJsonFile(healthFile(dataDir, tld), { ...h, status: 'failed', failureReason: error, finishedAt: new Date(now()).toISOString() }).catch(() => {});
         }
         leases.release(lane(tld), lease.token);
       };
@@ -996,7 +1176,9 @@ function createObservedZoneSupervisor({ dataDir, universeDir, env = process.env,
     const tld = normalizeTld(rawTld);
     if (!tld || !config.zones.includes(tld)) throw Object.assign(new Error(`Not a configured observed zone: ${rawTld || ''}`), { statusCode: 400 });
     const record = await readJsonFile(healthFile(dataDir, tld));
-    return { tld, expectedDay: expectedDay(new Date(now())), running: running(tld), health: record || null };
+    const day = expectedDay(new Date(now()));
+    const verdict = observedZoneVerdict(record, day);
+    return { tld, expectedDay: day, running: running(tld), complete: verdict.complete, state: verdict.state, detail: verdict.detail, health: record || null };
   }
 
   async function runAll() {
@@ -1042,5 +1224,6 @@ module.exports = {
   createStoreFeeder, createCommonCrawlFeeder, commonCrawlGraphCandidates, registrableName, zoneObservationConfig, createRateLimiter, createAuthoritativeProbe,
   observeNames, synthesizeSnapshot, applyObservationToRoster, readPreviousDelegations,
   tallyResults, isNewName, baselinePrevious, gateObservation, capacityEstimate,
+  captureShortfall, observedZoneVerdict, manifestHealth, answersFile, readAnswers, createAnswersWriter,
   observedHealth, healthFile, createObservedZoneRunner, createObservedZoneSupervisor, registerObservedZoneRoutes,
 };
