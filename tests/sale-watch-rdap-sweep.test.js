@@ -200,7 +200,8 @@ test('(f3) a registry resting after a 429 costs no read and no write; the row is
   insertCandidate(db, { domain: 'rest.com', exit_observed_day: '2026-09-10', cohortSize: 1 });
   insertCandidate(db, { domain: 'other.org', exit_observed_day: '2026-09-10', cohortSize: 1 });
   const before = getRow(db, 'rest.com').evidence_json;
-  let restUntil = Date.now() + 40;
+  // The rest ends long after the sweep's clock: the outcome does not depend on how fast the machine is.
+  let restUntil = Date.now() + 60000;
   const asked = [];
   const inspectRdap = async domain => {
     if (domain === 'rest.com' && Date.now() < restUntil) return { error: 'Registry rate limit; retry scheduled', cooling: true, retryAt: new Date(restUntil).toISOString(), checkedAt: new Date().toISOString() };
@@ -208,7 +209,7 @@ test('(f3) a registry resting after a 429 costs no read and no write; the row is
     return { registrar: 'R', registrarId: '1', statuses: [], events: [], pendingTransfer: false, checkedAt: new Date().toISOString() };
   };
   // Out of time before the rest ends: nothing is written for the resting row.
-  const cut = await rdapSweep(db, { now: NOW, inspectRdap, minIntervalMs: 0, maxMs: 10 });
+  const cut = await rdapSweep(db, { now: NOW, inspectRdap, minIntervalMs: 0, maxMs: 3000 });
   assert.equal(cut.checked, 1);
   assert.equal(cut.cooling, 1);
   assert.equal(cut.errors, 0);
