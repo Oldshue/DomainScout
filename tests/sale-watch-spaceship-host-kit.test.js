@@ -255,7 +255,7 @@ function insert(db, domain, day, from, to, discovery = {}, opts = {}) {
 }
 
 test('the rule number moved and VERSION did not; a stored portfolio-kit row is one the rule pass may change', () => {
-  assert.equal(ev.SOLD_RULE, 4);
+  assert.equal(ev.SOLD_RULE, 5);
   assert.equal(ev.VERSION, 'sale-evidence-v22');
   assert.ok(store.CAN_CHANGE.includes('portfolio-kit'));
 });
@@ -353,6 +353,10 @@ test('mrdarcy.com: a busy day on the registrar pair (161 departures against none
   const stock = entry('stockspike.com', HUGEDOMAINS, ['ns51.domaincontrol.com', 'ns52.domaincontrol.com'], { rdap: after('TurnCommerce, Inc. DBA NameBright.com'), homepage: NO_SITE });
   stock.discovery.movement.currentClass = 'registrar';
   assertNotSold(stock, spike);
+  // The seller's stock on a web host's shared pair, record still at the seller's registrar: sold, spike or not.
+  const hosted = entry('breakcart.com', HUGEDOMAINS, ['dns1.namecheaphosting.com', 'dns2.namecheaphosting.com'], { rdap: after('TurnCommerce, Inc. DBA NameBright.com'), homepage: NO_SITE });
+  hosted.discovery.movement.currentClass = 'registrar'; // cataloged under Namecheap, a web host's own pair
+  assertSold(hosted, { departureCohortLookup: () => ({ dailyCount: 42, weekCount: 42 }) });
   // A third-party listing (not the seller's own stock) landing on the spike is still read as one owner's batch.
   const batch = entry('batchspike.com', AFTERNIC, CLOUDFLARE, { rdap: after('GoDaddy.com, LLC'), homepage: NO_SITE });
   assertSold(batch);

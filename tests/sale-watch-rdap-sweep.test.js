@@ -250,3 +250,22 @@ test('(h) limit walks the population in exit-day-desc, domain-asc order across b
   assert.equal(second.scanned, 1);
   assert.equal(seen[seen.length - 1], 'h1.com');
 });
+
+test('a failed registry read is put back in the unread queue once, when the row is in hand; a 404 and a good record are left alone', () => {
+  const { requeueFailedRead } = require('../server/sale-watch-rdap-sweep');
+  const db = buildDb();
+  for (const domain of ['failed.com', 'gone.com', 'good.com']) insertCandidate(db, { domain, exit_observed_day: '2026-09-10', cohortSize: 1 });
+  const setRdap = (domain, rdap) => db.prepare("UPDATE sale_watch_candidates SET evidence_json = json_set(evidence_json, '$.discovery.rdap', json(?)) WHERE domain = ?").run(JSON.stringify(rdap), domain);
+  setRdap('failed.com', { error: 'Registry rate limit; retry scheduled', checkedAt: '2026-09-10T09:00:00Z', registrar: null });
+  setRdap('gone.com', { error: '404 Not Found', checkedAt: '2026-09-10T09:00:00Z' });
+  setRdap('good.com', { registrar: 'R', checkedAt: '2026-09-10T09:00:00Z' });
+  assert.equal(requeueFailedRead(db, 'failed.com', 'Registry rate limit; retry scheduled', '2026-09-11T00:00:00Z'), true);
+  const after = JSON.parse(getRow(db, 'failed.com').evidence_json).discovery;
+  assert.equal(after.rdap, undefined, 'the failed record is gone, so the sweep lists the name as unread');
+  assert.equal(after.rdapRequeuedAt, '2026-09-11T00:00:00Z');
+  assert.equal(after.rdapError, 'Registry rate limit; retry scheduled');
+  assert.equal(requeueFailedRead(db, 'failed.com', 'again'), false, 'once per name');
+  assert.equal(requeueFailedRead(db, 'gone.com', '404 Not Found'), false, 'a 404 is an answer');
+  assert.equal(requeueFailedRead(db, 'good.com', 'x'), false, 'no failure stored');
+  assert.equal(JSON.parse(getRow(db, 'good.com').evidence_json).discovery.rdap.registrar, 'R');
+});

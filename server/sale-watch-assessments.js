@@ -622,7 +622,8 @@ function assessDomains(db, domains, { now = new Date(), onBatch = null } = {}) {
     results.push({ row, record });
   }
   const assessedAt = new Date(now).toISOString();
-  let written = 0, skipped = 0, dropped = 0;
+  let written = 0, skipped = 0, dropped = 0, requeuedReads = 0;
+  const requeueFrom = dayMinus(assessedAt.slice(0, 10), 14);
   db.transaction(() => {
     for (const domain of domains) {
       if (!found.has(domain)) { ledger.deleteLedgerRow(db, s.ledgerId.get(domain)?.id); s.clearViews.run(domain); dropped += s.drop.run(domain).changes; }
@@ -638,6 +639,15 @@ function assessDomains(db, domains, { now = new Date(), onBatch = null } = {}) {
         ? ledger.writeLedgerRow(db, { domain: record.domain, day: record.reportDate || record.orderDate, verdict: record.ledger, classification: record.classification, dest: record.dest || null, previousId: previousLedgerId, now })
         // No verdict group: its own row goes; a row the import wrote for the day is settled, not left waiting.
         : (ledger.deleteLedgerRow(db, previousLedgerId), ledger.settleWaitingRow(db, { domain: record.domain, day: record.reportDate || record.orderDate })));
+      // A seller departure of the last two weeks whose stored registry read is a
+      // failure: put it back in the registry sweep's unread queue now, while
+      // the row is in hand (the verdict above stands until the record is read).
+      if (record.ledger && record.reportDate && record.reportDate >= requeueFrom && /"rdap":\{[^{}]*"error":"/.test(String(row.evidence_json || '')) && !String(row.evidence_json).includes('"rdapRequeuedAt"')) {
+        try {
+          const failure = JSON.parse(row.evidence_json).discovery?.rdap?.error;
+          if (failure && require('./sale-watch-rdap-sweep').requeueFailedRead(db, row.domain, failure, assessedAt)) requeuedReads += 1;
+        } catch (_) { /* the walking repair still reaches it */ }
+      }
       s.upsert.run({
         ledgerId,
         domain: record.domain, version: VERSION, assessedAt, refreshAt: record.refreshAt, eligible: record.eligible,

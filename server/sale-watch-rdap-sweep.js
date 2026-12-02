@@ -170,6 +170,36 @@ function requeueState(db) {
 }
 
 /**
+ * Puts one seller departure's failed registry read back in the unread queue,
+ * once per name (rdapRequeuedAt marks it): the stored failure and its check
+ * stamp go, so the next sweep asks the registry again, first. Called for a row
+ * the assessment worker already has in hand, so no extra read is paid; the
+ * walking repair below reaches about 900 keys a sweep on production's cold
+ * table (2026-12-02: bysimon.com still unread 8 hours after its failed read).
+ * Returns true when the row was put back. Writable handle only.
+ */
+const requeueOneCache = new WeakMap();
+function requeueFailedRead(db, domain, error, at = new Date().toISOString()) {
+  let s = requeueOneCache.get(db);
+  if (!s) {
+    const admissions = require('./sale-watch-freshness').SELLER_ADMISSIONS_TABLE;
+    db.exec(`CREATE TABLE IF NOT EXISTS ${admissions} (domain TEXT PRIMARY KEY, admitted_at TEXT NOT NULL) WITHOUT ROWID`);
+    s = {
+      strip: db.prepare(`UPDATE sale_watch_candidates
+        SET evidence_json = json_set(json_remove(evidence_json, '$.discovery.rdap', '$.discovery.rdapCheckedAt'), '$.discovery.rdapError', @error, '$.discovery.rdapRequeuedAt', @at)
+        WHERE domain = @domain AND json_valid(evidence_json) AND json_extract(evidence_json, '$.discovery.rdapRequeuedAt') IS NULL
+          AND json_extract(evidence_json, '$.discovery.rdap.error') IS NOT NULL`),
+      admit: db.prepare(`INSERT INTO ${admissions}(domain, admitted_at) VALUES(?, ?) ON CONFLICT(domain) DO UPDATE SET admitted_at = excluded.admitted_at`),
+    };
+    requeueOneCache.set(db, s);
+  }
+  if (isNotFound({ error })) return false;
+  const changed = s.strip.run({ domain, error: String(error || '').slice(0, 200), at }).changes > 0;
+  if (changed) s.admit.run(domain, at);
+  return changed;
+}
+
+/**
  * One bounded step of the repair: seller departures on/after `cutoff` whose
  * stored registry record is a failure (not a 404) lose that record and its
  * check stamp, so the keys list them as unread and the next sweep asks the
@@ -542,4 +572,4 @@ function priorRdapOf(row) {
   try { return JSON.parse(row.evidence_json)?.discovery?.rdap || null; } catch (_) { return null; }
 }
 
-module.exports = { rdapSweep, selectUnprobedDepartures, selectSellerDepartures, selectSellerUnread, selectOldUncheckedSellers, requeueFailedRegistryReads, destinationRank, MAX_UNREAD_FAILURES, META_REQUEUE, OLD_UNCHECKED_SHARE, isExpirationStatus, SELLER_RECHECK_HOURS };
+module.exports = { requeueFailedRead, rdapSweep, selectUnprobedDepartures, selectSellerDepartures, selectSellerUnread, selectOldUncheckedSellers, requeueFailedRegistryReads, destinationRank, MAX_UNREAD_FAILURES, META_REQUEUE, OLD_UNCHECKED_SHARE, isExpirationStatus, SELLER_RECHECK_HOURS };
