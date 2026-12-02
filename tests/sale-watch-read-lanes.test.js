@@ -58,7 +58,12 @@ function realPool(file) {
 const SLOW_CENSUS = 'WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 40000000) SELECT COUNT(*) AS n FROM c';
 
 test('server/index.js routes the census and candidate tape to the heavy lane and freshness to its own lane', () => {
-  assert.match(server, /dbReadQuery\(null,query,20000,'sale-watch','sale-watch\.page'\)/);
+  // 2026-12-02: the reconstruction page has its own lane (one worker, one read
+  // at a time): a cold page read no longer times out the daily-page reads
+  // queued behind it on 'sale-watch', nor waits behind them.
+  assert.match(server, /dbReadQuery\(null,query,45000,'sale-watch-page','sale-watch\.page'\)/);
+  assert.doesNotMatch(server, /'sale-watch',\s*'sale-watch\.page'/);
+  assert.match(server, /laneLimits:\s*\{[^}]*'sale-watch-page'/);
   assert.match(server, /dbReadQuery\(null,\{\},20000,'sale-watch-heavy','sale-watch\.coverage'\)/);
   assert.match(server, /dbReadQuery\(null,query,20000,'sale-watch-heavy','sale-watch\.candidates'\)/);
   assert.match(server, /'sale-watch-freshness', 'sale-watch\.freshness'\)/);

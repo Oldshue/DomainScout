@@ -11,6 +11,9 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const ct = require('../server/ct-launches');
+// The disk as these tests see it: the capacity guard reads the host's real disk otherwise, and a
+// build machine under its 10% reserve then pauses first-seen recording in tests that are not about it.
+const roomyDisk = () => ({ bavail: 50_000_000, bsize: 4096, blocks: 100_000_000 });
 const ctLog = require('../server/ct-log');
 
 const NOW = Date.parse('2026-10-27T10:00:00Z');
@@ -54,7 +57,7 @@ function mixedEntries(startIndex = 0) {
 }
 
 function make({ dataDir, universeDir }, extra = {}) {
-  return ct.createCtLaunchDetector({
+  return ct.createCtLaunchDetector({ statfs: roomyDisk,
     dataDir, universeDir, env: {}, clock: () => NOW, log: quiet, siteFetchImpl: siteFetch, storeCounts: false,
     ...extra, config: { recheckMs: 0, warmupDays: 0, memoSize: 50, ...(extra.config || {}) },
   });

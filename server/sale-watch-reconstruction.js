@@ -29,6 +29,7 @@ const { freeDiskMb } = require('./nrd-importer');
 const { ensureZoneNsUniverseSchema } = require('./zone-ns-universe');
 const { SUFFIX_WEIGHTS, signalWeight, SIGNAL_POLICY_NOTE } = require('./domain-signal-policy');
 const { delegationEvidence } = require('./sale-watch-dns');
+const { isHostDefaultTitle } = require('./website-content-quality');
 const { PROBE_CLIENT_VERSION } = require('./sale-watch-discovery');
 const {
   STATIC_PLATFORM_HOSTS,
@@ -2789,8 +2790,8 @@ function readReconstructionEntriesAssessed(db, { limit, q = '', offset = 0, view
  * VERSION, the stored path serves; a later VERSION bump is rebuilt in place and
  * never falls back. Returns { status: 'ready', source, entries, version, ledgerStore }.
  */
-function readReconstructionPage(db, { limit, q = '', offset = 0, view = 'all', after = null, days = null, now } = {}) {
-  const page = readLedgerPageBase(db, { limit, q, offset, view, after, days, now });
+function readReconstructionPage(db, { limit, q = '', offset = 0, view = 'all', after = null, days = null, now, budgetMs = null, searchCacheMs = 0 } = {}) {
+  const page = readLedgerPageBase(db, { limit, q, offset, view, after, days, now, budgetMs, searchCacheMs });
   return mergeTapeLeads(db, page, { limit, q, offset, view, after, days, now });
 }
 
@@ -2872,14 +2873,15 @@ function mergeTapeLeads(db, page, { limit, q = '', offset = 0, view = 'all', aft
   const key = e => ({ date: String(e.reportDate || '').slice(0, 10), rank: evidenceRank(e), domain: e.domain });
   const cmp = (x, y) => y.date.localeCompare(x.date) || ((x.rank || 0) - (y.rank || 0)) || (x.domain.length - y.domain.length) || (x.domain < y.domain ? -1 : x.domain > y.domain ? 1 : 0);
   const cap = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.floor(Number(limit)) : Infinity;
-  const boundary = page.entries.length >= cap ? key(page.entries[page.entries.length - 1]) : null;
+  // A page cut at its read deadline (partial) ends at its last row just as a full one does.
+  const boundary = page.entries.length && (page.entries.length >= cap || page.partial) ? key(page.entries[page.entries.length - 1]) : null;
   const keep = added.filter(e => (!after || !after.domain || cmp(key(e), { date: String(after.date || ''), rank: Number(after.rank) || 0, domain: after.domain }) > 0)
     && (!boundary || cmp(key(e), boundary) <= 0));
   const merged = [...page.entries, ...keep].sort((x, y) => cmp(key(x), key(y))).slice(0, cap);
   return { ...page, entries: merged, tapeMerge: { tape: tapeRows.length, added: keep.length } };
 }
 
-function readLedgerPageBase(db, { limit, q = '', offset = 0, view = 'all', after = null, days = null, now } = {}) {
+function readLedgerPageBase(db, { limit, q = '', offset = 0, view = 'all', after = null, days = null, now, budgetMs = null, searchCacheMs = 0 } = {}) {
   const store = require('./sale-watch-assessments');
   if (!store.storedAssessmentsReady(db) && !store.storedWindowReady(db, { days, now })) {
     const entries = readReconstructionEntriesAssessed(db, { limit, q, offset, view, after, now });
@@ -2887,7 +2889,7 @@ function readLedgerPageBase(db, { limit, q = '', offset = 0, view = 'all', after
   }
   const maxLimit = view === 'alpha' ? 5000 : 1000;
   const cappedLimit = Number.isFinite(limit) && limit > 0 ? Math.min(maxLimit, Math.floor(limit)) : maxLimit;
-  return store.readStoredLedgerEntries(db, { view, q, after, limit: cappedLimit, offset, days, now });
+  return store.readStoredLedgerEntries(db, { view, q, after, limit: cappedLimit, offset, days, now, budgetMs, searchCacheMs });
 }
 
 /**
@@ -2932,6 +2934,11 @@ const KIT_KEY_GENERIC_RESIDUES = new Set([
 function deriveKitKey(domain, evidence) {
   const title = evidence?.buyerTitle || evidence?.discovery?.homepage?.title;
   if (!title) return null;
+  // A web host's or registrar's own page ("TransIP - Reserved domain", one.com's
+  // "Parked") is shown by every customer of that company: unrelated buyers, not
+  // one operator's brand. 2026-12-02: three unrelated names on TransIP formed a
+  // kit and casinoactu.com lost its sale.
+  if (isHostDefaultTitle(title, { domain, nameservers: evidence?.discovery?.movement?.currentNameservers || evidence?.buyerNameservers || [], registrar: evidence?.discovery?.rdap?.registrar || '' })) return null;
   const domainLower = String(domain || '').toLowerCase();
   const label = domainLower.split('.')[0] || '';
   let key = String(title).toLowerCase();
@@ -3679,7 +3686,57 @@ function checkpointWal(db, { mode = 'TRUNCATE' } = {}) {
   }
 }
 
+/**
+ * WAL upkeep for a connection that writes all day (the indexer worker). The
+ * wave truncates the WAL at its stage boundaries, but only while a wave runs,
+ * and only when no reader is in the log at that instant (2026-12-01: `busy 1`
+ * on nine waves in a row while the file went from 2 GB to 20.9 GB). Returns a
+ * function to call between transactions: at most every `everyMs` it looks at
+ * the -wal file and, when it is over `overBytes`, runs a PASSIVE checkpoint
+ * (never takes the write lock) and then, only if that copied the whole log,
+ * a TRUNCATE with a short busy timeout so a reader in the log costs the
+ * writers `truncateWaitMs` at most. Each attempt is returned (and logged when
+ * the file shrank, or when it has been over the bound for `warnAfterMs`).
+ */
+function createWalKeeper(db, {
+  everyMs = 60000, overBytes = SALE_WATCH_JOURNAL_SIZE_LIMIT * 2, truncateWaitMs = 1500, busyTimeoutMs = 15000,
+  warnAfterMs = 15 * 60000, now = Date.now, log = console, label = 'indexer',
+} = {}) {
+  let lastAt = 0;
+  let overSince = null;
+  let warnedAt = 0;
+  const keep = () => {
+    const t = now();
+    if (t - lastAt < everyMs) return null;
+    lastAt = t;
+    if (!db || db.inTransaction) return null;
+    const beforeBytes = walFileBytes(db);
+    if (beforeBytes == null || beforeBytes <= overBytes) { overSince = null; return { beforeBytes, afterBytes: beforeBytes, skipped: true }; }
+    if (overSince == null) overSince = t;
+    const passive = checkpointWal(db, { mode: 'PASSIVE' });
+    let result = passive;
+    if (passive && !passive.error && passive.log === passive.checkpointed) {
+      try { db.pragma(`busy_timeout = ${Math.max(0, Math.floor(truncateWaitMs))}`); } catch (_) { /* keep the timeout */ }
+      try { result = checkpointWal(db, { mode: 'TRUNCATE' }); } finally {
+        try { db.pragma(`busy_timeout = ${Math.max(0, Math.floor(busyTimeoutMs))}`); } catch (_) { /* keep the timeout */ }
+      }
+    }
+    const afterBytes = walFileBytes(db);
+    if (afterBytes != null && afterBytes <= overBytes) {
+      if (log) { try { log.log(`[SaleWatchWal] ${label}: wal ${beforeBytes} B -> ${afterBytes} B (${result.mode})`); } catch (_) { /* advisory */ } }
+      overSince = null;
+    } else if (t - overSince >= warnAfterMs && t - warnedAt >= warnAfterMs) {
+      warnedAt = t;
+      // log > checkpointed: a reader's snapshot is older than the end of the log.
+      if (log) { try { log.warn(`[SaleWatchWal] ${label}: wal ${afterBytes} B for ${Math.round((t - overSince) / 60000)} min; ${passive && passive.log !== passive.checkpointed ? `a reader holds frame ${passive.checkpointed} of ${passive.log}` : `log copied, a reader is still in it (${result.mode} busy ${result.busy})`}`); } catch (_) { /* advisory */ } }
+    }
+    return { ...result, passive, afterBytes };
+  };
+  return keep;
+}
+
 module.exports = {
+  createWalKeeper,
   ensureReconstructionSchema,
   isLockError,
   withLockRetry,

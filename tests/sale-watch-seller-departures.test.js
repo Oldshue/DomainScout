@@ -271,9 +271,9 @@ test('seller departures older than the recheck window that were never checked ge
   assert.equal(seen.filter(d => d.startsWith('old')).length, 5, 'each old departure is checked once');
   assert.ok(!seen.includes('oldparking.com'), 'only seller departures');
   keys.ensureSellerUncheckedIndex(db);
-  const plan = db.prepare(`EXPLAIN QUERY PLAN SELECT k.domain FROM ${keys.TABLE} k INDEXED BY idx_${keys.TABLE}_seller_unchecked
+  const plan = db.prepare(`EXPLAIN QUERY PLAN SELECT k.domain FROM ${keys.TABLE} k INDEXED BY ${keys.SELLER_UNCHECKED_INDEX}
     WHERE ${keys.keySellerUncheckedSql('k')} AND k.rdap_at IS NULL AND k.exit_observed_day < '2026-11-06' ORDER BY k.exit_observed_day DESC, k.domain DESC LIMIT 10`).all().map(r => r.detail);
-  assert.ok(plan.some(d => /SEARCH k USING INDEX idx_sale_watch_candidate_keys_seller_unchecked \(exit_observed_day<\?\)/.test(d)), plan.join(' | '));
+  assert.ok(plan.some(d => /SEARCH k USING INDEX idx_sale_watch_candidate_keys_seller_unchecked2 \(exit_observed_day<\?\)/.test(d)), plan.join(' | '));
   assert.ok(!plan.some(d => /TEMP B-TREE/.test(d)), 'index order, no sort');
   db.close();
 });

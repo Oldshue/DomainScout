@@ -649,6 +649,9 @@ async function refreshListingUniverse(db, options = {}) {
           if (inCapture.has(tld)) continue;
           try {
             const run = await snapshots.getJson(store, `${prefix}/observed/${tld}/latest.json`);
+            // A capture that did not ask about its roster is not the zone (observed-zones.js captureShortfall).
+            const shortfall = run && run.complete && run.stats ? require('./observed-zones').captureShortfall(run.stats) : null;
+            if (shortfall) { observedMissing.push({ zone: tld, error: `observed capture ${run.day}: ${shortfall}` }); continue; }
             const snapshot = run && run.complete && run.receipt && run.receipt.snapshot;
             // A capture more than three days behind is not this day's zone: its names stay as they are.
             if (snapshot && /^\d{4}-\d{2}-\d{2}$/.test(run.day || '') && dayNumber(capture.day) - dayNumber(run.day) <= 3) extra.push({ tld, snapshot, observedDay: run.day, observedRun: String(snapshot.key || snapshot.sha256 || run.runId || run.day) });

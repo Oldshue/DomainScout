@@ -260,22 +260,56 @@ class CtHttpError extends Error {
   }
 }
 
+// How long this thread has been unable to run its timers, in total. A read is
+// given back the time the thread itself was stalled while the read waited:
+// its answer may have arrived long ago and simply not been looked at yet.
+const LOOP_BEAT_MS = 200;
+const loop = { blockedMs: 0, last: 0, timer: null };
+function loopBlockedMs() {
+  const t = performance.now();
+  if (!loop.timer) {
+    loop.last = t;
+    loop.timer = setInterval(loopBlockedMs, LOOP_BEAT_MS);
+    loop.timer.unref?.();
+    return loop.blockedMs;
+  }
+  const late = t - loop.last - LOOP_BEAT_MS;
+  if (late > LOOP_BEAT_MS) loop.blockedMs += late;
+  if (t - loop.last >= LOOP_BEAT_MS) loop.last = t;
+  return loop.blockedMs;
+}
+
 /**
  * One GET with a deadline on the whole exchange, body included. A log that
  * sent its headers and then stopped sending left the old reader waiting on
  * the body for good: no error, no retry, a tail that simply never moved
  * (Cloudflare Nimbus from production, 2026-11-30). Whatever the transport
  * does with the abort, the caller gets an answer or a `timeout` error within
- * `timeoutMs`.
+ * `timeoutMs` of time in which this thread was able to listen. Time the
+ * thread spent stalled (a slow disk under the store) is not counted against
+ * the log, up to twice the deadline: counted, every read in flight during a
+ * stall timed out together and the tail halved its reads for nothing.
  */
-async function httpGet(url, { fetchImpl = globalThis.fetch, timeoutMs = 20000, userAgent = DEFAULT_USER_AGENT, as = 'json' } = {}) {
+async function httpGet(url, { fetchImpl = globalThis.fetch, timeoutMs = 20000, userAgent = DEFAULT_USER_AGENT, as = 'json', blockedMs = loopBlockedMs } = {}) {
   const controller = new AbortController();
   let deadline;
+  const blockedAtStart = blockedMs();
+  let granted = 0;
   const expired = new Promise((_, reject) => {
-    deadline = setTimeout(() => {
-      reject(new CtHttpError(`network: no complete response in ${timeoutMs} ms (timeout)`, { timeout: true }));
-      controller.abort();
-    }, timeoutMs);
+    const arm = ms => {
+      deadline = setTimeout(() => {
+        const stalled = blockedMs() - blockedAtStart - granted;
+        if (stalled >= 250 && granted < timeoutMs * 2) {
+          const extra = Math.min(stalled, timeoutMs * 2 - granted);
+          granted += extra;
+          arm(extra);
+          return;
+        }
+        reject(new CtHttpError(`network: no complete response in ${timeoutMs} ms (timeout)`, { timeout: true }));
+        controller.abort();
+      }, ms);
+    };
+    arm(timeoutMs);
   });
   const exchange = (async () => {
     let res;

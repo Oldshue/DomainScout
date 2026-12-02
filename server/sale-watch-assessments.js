@@ -32,6 +32,7 @@
 // SELECTs and work on readonly connections.
 
 // Called through the module object so tests can count adjudicator calls.
+const path = require('path');
 const evidenceModule = require('./sale-watch-evidence');
 const { matchesSaleView, evidenceRank, VERSION } = evidenceModule;
 // The complete record of seller departures: one row per seller-origin
@@ -118,11 +119,30 @@ const DAY_MS = 86400000;
 const PRIORITY_DAYS = 7;
 const PRIORITY_INTERVAL_MS = 120000;
 const PRIORITY_RUN_MS = 300000;
+/** Up to this many dirty rows the seller-departure queue is listed from the dirty index. */
+const DIRTY_DRIVEN_MAX = 20000;
 const SOLD_RULE_DAYS = 30;
 const SOLD_RULE_RUN_MS = 240000;
 const SOLD_RULE_BATCH = 25;
 const META_SOLD_RULE = 'assessment_sold_rule';
-const CAN_CHANGE = Object.freeze(['unconfirmed-move', 'acquisition-candidate', 'seller-departure', 'likely-sale', 'transfer-in-progress', 'transfer-completed', 'transferred-and-built']);
+// 'portfolio-kit' since rule 3: a kit formed from a web host's own page title is no kit.
+const CAN_CHANGE = Object.freeze(['unconfirmed-move', 'acquisition-candidate', 'seller-departure', 'likely-sale', 'transfer-in-progress', 'transfer-completed', 'transferred-and-built', 'portfolio-kit']);
+// ── Names that left Spaceship's for-sale nameservers ──────────────────────
+// launch1/launch2.spaceship.net are cataloged as parking on the tapes (they
+// also hold every new Spaceship registration: 35,000 movement rows a day), so
+// those departures are not in the seller index the two queues above read.
+// Since rule 3 such a name is a listing when its registry record sits at
+// another registrar. New departures get their verdict from the ordinary dirty
+// queue after their checks. The ones already stored are found once per
+// SOLD_RULE from the movement tapes: every departure from that pair in the
+// last SPACESHIP_PASS_DAYS days whose stored registry record names another
+// registrar is re-judged (a few dozen a day of about 9,000). One tape is read
+// per round, newest day first; the position is saved in META_SPACESHIP_RULE.
+const SPACESHIP_PASS_DAYS = 21;
+const SPACESHIP_PASS_RUN_MS = 60000;
+const META_SPACESHIP_RULE = 'assessment_spaceship_rule';
+const SPACESHIP_TAPE_ORIGIN = /"prev_ns":\["launch\d*\.spaceship\.(?:net|com)"/;
+const SPACESHIP_ORIGIN_HOST = /^launch\d*\.spaceship\.(?:net|com)$/i;
 const LIVE_STATES_SQL = "('detected','transferring','probing','parked-watch','exited')";
 // Candidate columns the adjudicator reads (candidateEntry / candidateSelectSql
 // eligibility): a change to one of their INPUT KEYS (inputKeySql) marks the
@@ -275,6 +295,11 @@ function ensureAssessmentSchema(db) {
     // The candidate-delete trigger below removes the ledger row, so the ledger tables exist first.
     ledger.ensureLedgerSchema(db);
     db.exec(ddl);
+    // stamp: the assessed_at of the write that placed the row in its view
+    // (metadata-only ALTER; rows written before it read NULL = "not rewritten
+    // since"). The daily snapshot reads it from this narrow table to know
+    // which rows changed without touching a stored assessment.
+    if (!db.prepare(`PRAGMA table_info(${VIEWS_TABLE})`).all().some(col => col.name === 'stamp')) db.exec(`ALTER TABLE ${VIEWS_TABLE} ADD COLUMN stamp TEXT`);
   };
   if (db.inTransaction) run();
   else db.transaction(run).immediate();
@@ -535,7 +560,15 @@ const statementCache = new WeakMap();
 function statementsFor(db) {
   let s = statementCache.get(db);
   if (!s) {
+    // Every writer stamps its view rows (see ensureAssessmentSchema). A handle
+    // whose schema predates the column gains it here, so no writer can leave a
+    // rewritten row unstamped; if the column cannot be added the write still
+    // goes through without it.
+    let stamped = viewsHaveStamp(db);
+    if (!stamped) { try { db.exec(`ALTER TABLE ${VIEWS_TABLE} ADD COLUMN stamp TEXT`); stamped = true; } catch (_) { stamped = viewsHaveStamp(db); } }
+    const addViewStamped = stamped;
     s = {
+      addViewStamped,
       selectRows: db.prepare(candidateSelectSql()),
       fingerprint: db.prepare(`SELECT ${INPUT_KEYS_SQL} FROM sale_watch_candidates WHERE domain = ?`),
       upsert: db.prepare(`INSERT INTO ${TABLE} (domain, version, assessed_at, refresh_at, dirty, eligible, tier, classification, report_date, evidence_rank, rationale, assessment_json, transfer_json, views, ledger_id)
@@ -547,7 +580,9 @@ function statementsFor(db) {
       ledgerId: db.prepare(`SELECT ledger_id AS id FROM ${TABLE} WHERE domain = ?`),
       clearLedgerMany: db.prepare(`DELETE FROM ${ledger.TABLE} WHERE id IN (SELECT ledger_id FROM ${TABLE} WHERE domain IN (SELECT value FROM json_each(?)) AND ledger_id IS NOT NULL)`),
       clearViews: db.prepare(`DELETE FROM ${VIEWS_TABLE} WHERE domain = ?`),
-      addView: db.prepare(`INSERT OR REPLACE INTO ${VIEWS_TABLE} (view, report_date, evidence_rank, dlen, domain) VALUES (?, ?, ?, ?, ?)`),
+      addView: db.prepare(stamped
+        ? `INSERT OR REPLACE INTO ${VIEWS_TABLE} (view, report_date, evidence_rank, dlen, domain, stamp) VALUES (?, ?, ?, ?, ?, ?)`
+        : `INSERT OR REPLACE INTO ${VIEWS_TABLE} (view, report_date, evidence_rank, dlen, domain) VALUES (?, ?, ?, ?, ?)`),
       drop: db.prepare(`DELETE FROM ${TABLE} WHERE domain = ?`),
       noEvidenceDomains: db.prepare(`SELECT c.domain AS domain FROM sale_watch_candidates c
         WHERE c.domain IN (SELECT value FROM json_each(@keys)) AND ${populationSql('c')} AND ${noEvidenceSql('c')}`),
@@ -610,7 +645,10 @@ function assessDomains(db, domains, { now = new Date(), onBatch = null } = {}) {
         rationale: record.rationale, assessmentJson: record.assessmentJson, transferJson: record.transferJson, views: record.views.join(','),
       });
       s.clearViews.run(record.domain);
-      for (const view of record.views) s.addView.run(view, record.orderDate, record.orderRank, record.domain.length, record.domain);
+      for (const view of record.views) {
+        if (s.addViewStamped) s.addView.run(view, record.orderDate, record.orderRank, record.domain.length, record.domain, assessedAt);
+        else s.addView.run(view, record.orderDate, record.orderRank, record.domain.length, record.domain);
+      }
       written += 1;
     }
     if (onBatch) onBatch(db);
@@ -815,7 +853,9 @@ async function drainQueue(db, { select, cursorOf, initial, now, batch, limit, on
       try { await onSlice(); } catch (_) { /* between-slice work never ends the drain */ }
       totals.sliceMark = totals.examined;
     }
-    if (keys.length < take) { exhausted = true; break; }
+    // A spanned select (spannedWindowSelect) reads one bounded stretch of the
+    // window per statement: a short page ends that stretch, not the queue.
+    if (keys.length < take && select.exhausted !== false) { exhausted = true; break; }
     // A time-boxed queue stops here and is resumed from its saved position.
     if (until && until()) break;
     // The seller-departure queues, every PRIORITY_INTERVAL_MS of a longer drain.
@@ -839,6 +879,68 @@ async function drainQueue(db, { select, cursorOf, initial, now, batch, limit, on
     try { onProgress({ phase, indexed: stat.written, examined, ms, rowsPerSec: stat.rowsPerSec, done: true }); } catch (_) { /* never fails the pass */ }
   }
   return exhausted;
+}
+
+// Rows of the window one statement may walk (WINDOW_SPAN_ROWS index entries).
+// 2026-12-02 production: with nearly every window row already current, one
+// window statement walked all 2.4 million rows to find its next page:
+// `bulk-window: 0 examined ... 2878657ms`. For those 48 minutes the worker
+// could not run the seller-departure queues (the tick fires between
+// statements) and its read snapshot kept the WAL from being checkpointed while
+// the wave wrote (pid 1 held read mark 13,633 of 440,836 frames; the -wal file
+// stood at 1.7 GB, and at 20.9 GB the day before).
+// Production, cold cache, newest day: one 20,000-row stretch that found
+// nothing took 71 s (3.5 ms a row, the evidence is read to test it); 5,000
+// rows keep a statement under about 20 s.
+const WINDOW_SPAN_ROWS = 5000;
+
+/**
+ * A window walk cut into stretches of `span` rows. `statement` is the window
+ * select with two more binds (@loDay, @loRid: the stretch's lower end,
+ * inclusive); the stretch ends come from the candidate keys' window index
+ * (index-only, no candidate row is read to find them). Each .all() runs one
+ * statement over at most one stretch, so no statement, and no read snapshot,
+ * outlives a stretch however few rows need work. `exhausted` is false until
+ * the last stretch has returned a short page. Without the candidate keys
+ * (first boot) the walk is one stretch, as before.
+ */
+function spannedWindowSelect(db, statement, { from, span = WINDOW_SPAN_ROWS } = {}) {
+  const keys = require('./sale-watch-candidate-keys');
+  let ready = false;
+  try { ready = keys.candidateKeysReady(db); } catch (_) { ready = false; }
+  const bottom = { day: from, rid: -1 };
+  const boundary = ready ? db.prepare(`SELECT k.exit_observed_day AS day, k.rid AS rid
+    FROM ${keys.TABLE} k INDEXED BY idx_${keys.TABLE}_window
+    WHERE k.exit_observed_day >= @from AND (k.exit_observed_day, k.rid) < (@day, @rid)
+    ORDER BY k.exit_observed_day DESC, k.rid DESC LIMIT 1 OFFSET @skip`) : null;
+  const size = Math.max(1, Math.floor(Number(span)) || WINDOW_SPAN_ROWS);
+  let lo = null; // lower end of the current stretch
+  let final = false;
+  let stretchDone = true;
+  const select = {
+    exhausted: false,
+    spans: 0,
+    all(params) {
+      let hi = { day: params.day, rid: params.rid };
+      if (stretchDone) {
+        // The next stretch starts where the last one ended (or at the walk's start).
+        if (lo) hi = lo;
+        const next = boundary ? boundary.get({ from, day: hi.day, rid: hi.rid, skip: size - 1 }) : null;
+        final = !next;
+        lo = next ? { day: next.day, rid: next.rid } : bottom;
+        select.spans += 1;
+        select.hi = hi;
+      } else if (select.hi && (params.day > select.hi.day || (params.day === select.hi.day && params.rid > select.hi.rid))) {
+        // The caller's position is still above this stretch (nothing was returned from the ones before).
+        hi = select.hi;
+      }
+      const rows = statement.all({ ...params, day: hi.day, rid: hi.rid, loDay: lo.day, loRid: lo.rid });
+      stretchDone = rows.length < params.take;
+      select.exhausted = stretchDone && final;
+      return rows;
+    },
+  };
+  return select;
 }
 
 /** The window marker { version, windowDays, from, completeAt }, or null. Read-only. */
@@ -947,12 +1049,37 @@ function windowWalked(db) {
   }
 }
 
-// The steady-state window list (binds @from, @cap), unordered: the caller sorts.
+// One page of the steady-state window list (binds @from and the dirty-index range @after < domain <= @upTo), unordered: the caller sorts.
 function steadyWindowListSql() {
   return `SELECT a.domain AS domain, c.exit_observed_day AS day, c.rowid AS rid,
       CASE WHEN ${noEvidenceSql('c')} THEN 1 ELSE 0 END AS noev
     FROM ${TABLE} a INDEXED BY idx_${TABLE}_dirty CROSS JOIN sale_watch_candidates c ON c.domain = a.domain
-    WHERE a.dirty = 1 AND ${windowSql('c')} LIMIT @cap`;
+    WHERE a.dirty = 1 AND a.domain > @after AND a.domain <= @upTo AND ${windowSql('c')}`;
+}
+// Dirty rows one steady-list statement reads (each is a candidate looked up by
+// primary key, about 10 ms on a cold cache: 2,000 keep a statement near 20 s).
+const STEADY_LIST_PAGE = 2000;
+
+/**
+ * The steady-state window list, read in pages of the dirty index so no
+ * statement (and no read snapshot) spans the whole backlog: up to `cap` rows
+ * { domain, day, rid, noev }, unordered. `complete` is false when the cap cut it.
+ */
+async function steadyWindowList(db, { from, cap = STEADY_WINDOW_LIST, page = STEADY_LIST_PAGE } = {}) {
+  const ends = db.prepare(`SELECT domain FROM ${TABLE} INDEXED BY idx_${TABLE}_dirty WHERE dirty = 1 AND domain > @after ORDER BY domain LIMIT 1 OFFSET @skip`);
+  const last = db.prepare(`SELECT MAX(domain) AS domain FROM ${TABLE} INDEXED BY idx_${TABLE}_dirty WHERE dirty = 1 AND domain > @after`);
+  const read = db.prepare(steadyWindowListSql());
+  const size = Math.max(1, Math.floor(Number(page)) || STEADY_LIST_PAGE);
+  const listed = [];
+  let after = '';
+  for (;;) {
+    const end = ends.get({ after, skip: size - 1 }) || last.get({ after });
+    if (!end || end.domain == null) return { listed, complete: true };
+    for (const row of read.all({ from, after, upTo: end.domain })) listed.push(row);
+    after = end.domain;
+    if (listed.length >= cap) return { listed, complete: false };
+    await require('./sale-watch-yield').yieldBetweenTransactions();
+  }
 }
 
 /** The sold-rule pass's saved state { rule, day, domain, done, at, examined, startedAt }, or null. Read-only. */
@@ -996,10 +1123,26 @@ async function runSellerPriority(db, common, { soldRuleMs = SOLD_RULE_RUN_MS, pr
     const from = dayMinus(today, PRIORITY_DAYS);
     const stop = Date.now() + priorityMs;
     const before = common.totals.examined;
+    // With a small dirty backlog the queue is listed from the dirty rows (each
+    // looked up in the narrow keys), not by walking a week of seller keys to
+    // ask each whether it is dirty: production 2026-12-02, `assess-departures:
+    // 1 examined ... 81106ms`, every two minutes, for one row.
+    let select = null;
+    try {
+      const dirty = db.prepare(`SELECT COUNT(*) AS n FROM (SELECT 1 FROM ${TABLE} INDEXED BY idx_${TABLE}_dirty WHERE dirty = 1 LIMIT ${DIRTY_DRIVEN_MAX + 1})`).get().n;
+      if (dirty <= DIRTY_DRIVEN_MAX) {
+        const listed = db.prepare(`SELECT a.domain AS domain, k.exit_observed_day AS day, 0 AS noev
+          FROM ${TABLE} a INDEXED BY idx_${TABLE}_dirty CROSS JOIN ${keys.TABLE} k ON k.domain = a.domain
+          WHERE a.dirty = 1 AND ${keys.keySellerSql('k')} AND k.exit_observed_day >= @from`).all({ from });
+        listed.sort((x, y) => (x.day === y.day ? (x.domain < y.domain ? 1 : -1) : (x.day < y.day ? 1 : -1)));
+        let position = 0;
+        select = { all: ({ take }) => { const page = listed.slice(position, position + take); position += page.length; return page; } };
+      }
+    } catch (_) { select = null; }
     await drainQueue(db, {
       ...quiet, phase: 'assess-departures', until: () => Date.now() >= stop,
       initial: { ...top, from }, cursorOf: k => ({ day: k.day, domain: k.domain, from }),
-      select: sellerQueueSelect(db, `EXISTS (SELECT 1 FROM ${TABLE} a INDEXED BY idx_${TABLE}_dirty WHERE a.dirty = 1 AND a.domain = k.domain)`),
+      select: select || sellerQueueSelect(db, `EXISTS (SELECT 1 FROM ${TABLE} a INDEXED BY idx_${TABLE}_dirty WHERE a.dirty = 1 AND a.domain = k.domain)`),
     });
     out.departures = common.totals.examined - before;
   }
@@ -1030,7 +1173,107 @@ async function runSellerPriority(db, common, { soldRuleMs = SOLD_RULE_RUN_MS, pr
     }
     out.soldRule = { examined: common.totals.examined - before, done: drained };
   }
+  // 3. Once per sale rule: stored departures from Spaceship's for-sale nameservers.
+  try { out.spaceship = await runSpaceshipPass(db, common); } catch (error) { out.spaceship = { ran: false, error: String(error && error.message || error) }; }
   return out;
+}
+
+/** The Spaceship pass's saved state { rule, from, day, offset, done, examined, written, at }, or null. Read-only. */
+function spaceshipRuleState(db) {
+  const raw = metaValue(db, META_SPACESHIP_RULE);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && Number.isFinite(Number(parsed.rule)) ? parsed : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/** The names that left Spaceship's for-sale nameservers for other nameservers on `day`, from the day's zone tape. */
+async function spaceshipDepartures(directory, day) {
+  const fs = require('fs');
+  const readline = require('readline');
+  const names = [];
+  const seen = new Set();
+  let tapes = [];
+  try { tapes = require('./universe-lane').dayMovementTapes(directory, day).filter(t => t.source === 'czds'); } catch (_) { tapes = []; }
+  for (const tape of tapes) {
+    const lines = readline.createInterface({ input: fs.createReadStream(tape.tape), crlfDelay: Infinity });
+    for await (const line of lines) {
+      if (!SPACESHIP_TAPE_ORIGIN.test(line)) continue;
+      let row = null;
+      try { row = JSON.parse(line); } catch (_) { continue; }
+      if (!row || row.selection !== 'departures' || !Array.isArray(row.prev_ns) || !Array.isArray(row.today_ns) || !row.today_ns.length) continue;
+      if (!row.prev_ns.every(ns => SPACESHIP_ORIGIN_HOST.test(String(ns)))) continue;
+      const domain = String(row.domain || '').toLowerCase();
+      if (!domain || seen.has(domain)) continue;
+      seen.add(domain);
+      names.push(domain);
+    }
+  }
+  return names;
+}
+
+// One day's list stays in memory between rounds (a round is a minute; a tape read is seconds).
+let spaceshipDayCache = null;
+/**
+ * One round of the Spaceship pass (see SPACESHIP_PASS_DAYS). Returns
+ * { ran, done, examined, written }. Writable handle only.
+ */
+async function runSpaceshipPass(db, common, { directory = process.env.DOMAINSCOUT_UNIVERSE_DIR || (db.name && db.name !== ':memory:' && !db.memory ? path.join(path.dirname(db.name), 'universe') : null), runMs = SPACESHIP_PASS_RUN_MS, departures = spaceshipDepartures } = {}) {
+  const rule = Number(evidenceModule.SOLD_RULE) || 0;
+  const state = spaceshipRuleState(db);
+  if (!(rule > 0) || (state && Number(state.rule) === rule && state.done)) return { ran: false, done: true };
+  const today = common.now.toISOString().slice(0, 10);
+  const resume = state && Number(state.rule) === rule && typeof state.day === 'string';
+  const from = resume && typeof state.from === 'string' ? state.from : dayMinus(today, SPACESHIP_PASS_DAYS);
+  let day = resume ? state.day : today;
+  let offset = resume ? Math.max(0, Number(state.offset) || 0) : 0;
+  let examined = resume ? Number(state.examined) || 0 : 0;
+  let written = resume ? Number(state.written) || 0 : 0;
+  const save = done => retryBusy(() => setMeta(db, META_SPACESHIP_RULE, JSON.stringify({ rule, from, day, offset, done, examined, written, at: new Date().toISOString() })), common.totals);
+  if (!directory) { await save(true); return { ran: false, done: true }; }
+  // Registry record of one candidate, by primary key.
+  const registrar = db.prepare(`SELECT CASE WHEN json_valid(evidence_json) THEN json_extract(evidence_json, '$.discovery.rdap.registrar') END AS registrar,
+    CASE WHEN json_valid(evidence_json) THEN json_extract(evidence_json, '$.discovery.rdap.error') END AS error FROM sale_watch_candidates WHERE domain = ?`);
+  const stop = Date.now() + runMs;
+  const startExamined = examined;
+  const startWritten = written;
+  while (day >= from) {
+    if (!spaceshipDayCache || spaceshipDayCache.day !== day || spaceshipDayCache.directory !== directory) {
+      spaceshipDayCache = { day, directory, names: await departures(directory, day) };
+    }
+    const names = spaceshipDayCache.names;
+    while (offset < names.length) {
+      const slice = names.slice(offset, offset + 200);
+      const keys = [];
+      for (const domain of slice) {
+        const row = registrar.get(domain);
+        if (row && row.registrar && !row.error && !/spaceship/i.test(String(row.registrar))) keys.push({ domain, day, noev: 0 });
+      }
+      for (let i = 0; i < keys.length; i += SOLD_RULE_BATCH) {
+        const result = await writeBatchWithRetry(db, keys.slice(i, i + SOLD_RULE_BATCH), { now: common.now, onBatch: common.onBatch, totals: common.totals });
+        written += result.written;
+        common.totals.written += result.written;
+        common.totals.failed += result.failed;
+        await require('./sale-watch-yield').yieldBetweenTransactions();
+      }
+      examined += slice.length;
+      offset += slice.length;
+      await save(false);
+      await yieldToEventLoop();
+      if (Date.now() >= stop) return { ran: true, done: false, examined: examined - startExamined, written: written - startWritten };
+    }
+    day = dayMinus(day, 1);
+    offset = 0;
+    spaceshipDayCache = null;
+    await save(false);
+    if (Date.now() >= stop) return { ran: true, done: false, examined: examined - startExamined, written: written - startWritten };
+  }
+  await save(true);
+  if (common.log) { try { common.log.log(`[SaleWatchAssessments] assess-spaceship-origin: ${examined} departures read, ${written} re-judged, done`); } catch (_) { /* advisory */ } }
+  return { ran: true, done: true, examined: examined - startExamined, written: written - startWritten };
 }
 
 /**
@@ -1056,6 +1299,7 @@ async function runSellerPriority(db, common, { soldRuleMs = SOLD_RULE_RUN_MS, pr
 async function ensureStoredAssessments(db, {
   now = new Date(), batch = DEFAULT_BATCH, limit = Infinity, onBatch = null, onProgress = null,
   windowDays = DEFAULT_WINDOW_DAYS, windowOnly = false, log = undefined, onSlice = null, sliceRows = DEFAULT_SLICE_ROWS,
+  windowSpanRows = WINDOW_SPAN_ROWS,
 } = {}) {
   await yieldToEventLoop();
   const nowDate = new Date(now || Date.now());
@@ -1115,13 +1359,13 @@ async function ensureStoredAssessments(db, {
     // CROSS JOIN pins the dirty index as the outer loop and the sort happens
     // here: with ORDER BY on the candidate columns the planner walked the
     // candidates window by departure day instead (the very scan this avoids).
-    const listed = db.prepare(steadyWindowListSql()).all({ from, cap: STEADY_WINDOW_LIST });
+    const { listed, complete: listComplete } = await steadyWindowList(db, { from });
     listed.sort((x, y) => (x.day === y.day ? y.rid - x.rid : (x.day < y.day ? 1 : -1)));
     let position = 0;
     windowDone = await drainQueue(db, {
       ...common, phase: 'assess-window-dirty', initial: {}, cursorOf: () => ({}),
       select: { all: ({ take }) => { const page = listed.slice(position, position + take); position += page.length; return page; } },
-    }) && listed.length < STEADY_WINDOW_LIST;
+    }) && listComplete;
     // Steady by the walk mark alone: the marker that lets windowed reads use
     // the stored rows is still owed. Its count is tried once the backlog is
     // small enough for it to pass.
@@ -1137,8 +1381,11 @@ async function ensureStoredAssessments(db, {
     const windowSelect = (extra = '') => db.prepare(`SELECT c.rowid AS rid, c.exit_observed_day AS day, c.domain AS domain,
         CASE WHEN ${noEvidenceSql('c')} THEN 1 ELSE 0 END AS noev
         FROM sale_watch_candidates c LEFT JOIN ${TABLE} a ON a.domain = c.domain
-        WHERE ${windowSql('c')} AND (c.exit_observed_day, c.rowid) < (@day, @rid) AND ${needsAssessmentSql('a')} ${extra}
+        WHERE ${windowSql('c')} AND (c.exit_observed_day, c.rowid) < (@day, @rid) AND (c.exit_observed_day, c.rowid) >= (@loDay, @loRid)
+          AND ${needsAssessmentSql('a')} ${extra}
         ORDER BY c.exit_observed_day DESC, c.rowid DESC LIMIT @take`);
+    // One bounded stretch of the window per statement (see WINDOW_SPAN_ROWS).
+    const spanned = statement => spannedWindowSelect(db, statement, { from, span: windowSpanRows });
     // 1. high-signal window rows first (see highSignalSql), newest departure
     // first. Once the narrow candidate keys are backfilled this walks the
     // partial signal index (no candidates scan, no evidence JSON parsing);
@@ -1151,7 +1398,7 @@ async function ensureStoredAssessments(db, {
           WHERE ${keys.keySignalSql('k')} AND k.exit_observed_day >= @from AND (k.exit_observed_day, k.rid) < (@day, @rid)
             AND ${needsAssessmentSql('a')}
           ORDER BY k.exit_observed_day DESC, k.rid DESC LIMIT @take`)
-      : windowSelect(`AND ${highSignalSql('c', 'a')}`);
+      : spanned(windowSelect(`AND ${highSignalSql('c', 'a')}`));
     const saved = signalCursor(db);
     const resumed = saved ? { day: saved.day, rid: saved.rid, from, version: VERSION } : null;
     totals.signalResumedFrom = resumed ? { day: resumed.day, rid: resumed.rid } : null;
@@ -1176,14 +1423,14 @@ async function ensureStoredAssessments(db, {
       ...common, batch: Math.max(size, BULK_BATCH), phase: 'bulk-window',
       initial: { day: '￿', rid: Number.MAX_SAFE_INTEGER, from, version: VERSION },
       cursorOf: k => ({ day: k.day, rid: k.rid, from, version: VERSION }),
-      select: windowSelect(`AND ${noEvidenceSql('c')}`),
+      select: spanned(windowSelect(`AND ${noEvidenceSql('c')}`)),
     });
     // 1b. every remaining window row through the adjudicator.
     windowDone = await drainQueue(db, {
       ...common, phase: 'assess-window',
       initial: { day: '￿', rid: Number.MAX_SAFE_INTEGER, from, version: VERSION },
       cursorOf: k => ({ day: k.day, rid: k.rid, from, version: VERSION }),
-      select: windowSelect(),
+      select: spanned(windowSelect()),
     });
     // Rows a concurrent writer re-dirtied stay dirty and keep serving their
     // previous assessment; the marker tolerates up to 0.5% of the window.
@@ -1326,6 +1573,87 @@ function viewSearchMatches(db, { view, cutoff = null, needle }) {
   return matched;
 }
 
+// Names per hydration statement: small enough that one statement is a few
+// seconds of cold reads at worst (so a deadline is honoured between chunks and
+// no read snapshot is held long), large enough to keep statement overhead low.
+const HYDRATE_CHUNK = 25;
+
+// Match lists of recent searches, per database handle (see searchCacheMs).
+const SEARCH_CACHE_MAX = 8;
+const searchMatchCaches = new WeakMap();
+function cachedSearchMatches(db, key, maxAgeMs) {
+  const cache = searchMatchCaches.get(db);
+  const hit = cache && cache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > maxAgeMs) { cache.delete(key); return null; }
+  return hit.value;
+}
+function rememberSearchMatches(db, key, value) {
+  let cache = searchMatchCaches.get(db);
+  if (!cache) { cache = new Map(); searchMatchCaches.set(db, cache); }
+  cache.delete(key);
+  cache.set(key, { at: Date.now(), value });
+  while (cache.size > SEARCH_CACHE_MAX) cache.delete(cache.keys().next().value);
+}
+
+/**
+ * The full stored ledger entry of each given domain (candidate evidence, the
+ * stored assessment, the last 8 observations): Map domain -> entry. Primary-
+ * key reads only; a domain without a stored assessment or candidate is absent.
+ */
+function hydrateStoredEntries(db, domains) {
+  const out = new Map();
+  if (!domains.length) return out;
+  const rows = db.prepare(`
+    SELECT a.domain AS domain, c.state, c.next_probe_at, c.first_seen_day, c.updated_at, c.probe_count, c.outcome_tier, c.exit_observed_day, c.evidence_json,
+      a.version AS a_version, a.tier AS a_tier, a.classification AS a_classification, a.report_date AS a_report_date, a.rationale AS a_rationale,
+      a.assessment_json AS a_assessment, a.transfer_json AS a_transfer
+    FROM json_each(@domains) j
+    JOIN ${TABLE} a ON a.domain = j.value
+    JOIN sale_watch_candidates c ON c.domain = a.domain
+    WHERE ${populationSql('c')}`).all({ domains: JSON.stringify(domains) });
+  const observations = db.prepare('SELECT observed_at, kind, evidence_json FROM sale_watch_observations WHERE domain = ? ORDER BY observed_at DESC LIMIT 8');
+  for (const row of rows) {
+    const evidence = parseJson(row.evidence_json, {}) || {};
+    const base = candidateEntry(row, evidence);
+    const transfer = parseJson(row.a_transfer, null);
+    out.set(row.domain, {
+      ...base,
+      tier: row.a_tier,
+      classification: row.a_classification,
+      rationale: row.a_rationale || '',
+      reportDate: row.a_report_date || null,
+      assessment: parseJson(row.a_assessment, null),
+      discovery: base.discovery ? (transfer ? { ...base.discovery, transferEvidence: transfer } : base.discovery) : null,
+      reconstruction: {
+        state: row.state,
+        nextProbeAt: row.next_probe_at,
+        observations: observations.all(row.domain).reverse().map(o => ({ at: o.observed_at, kind: o.kind, ...parseJson(o.evidence_json, {}) })),
+      },
+      storedAssessment: row.a_version || VERSION,
+    });
+  }
+  return out;
+}
+
+/** True when the views table carries the stamp column (see ensureAssessmentSchema). */
+function viewsHaveStamp(db) {
+  try { return db.prepare(`PRAGMA table_info(${VIEWS_TABLE})`).all().some(col => col.name === 'stamp'); } catch (_) { return false; }
+}
+
+/**
+ * The narrow keys of one view between two report dates (inclusive), in display
+ * order: [{ domain, reportDate, stamp }]. One range of the views primary key;
+ * never touches a stored assessment. stamp is null on a store without the
+ * column or for a row not rewritten since the column was added.
+ */
+function readViewKeys(db, { view, from, to, limit = 200000 } = {}) {
+  const stamp = viewsHaveStamp(db) ? 'v.stamp' : 'NULL';
+  return db.prepare(`SELECT v.domain AS domain, v.report_date AS reportDate, ${stamp} AS stamp FROM ${VIEWS_TABLE} v
+    WHERE v.view = @view AND v.report_date >= @from AND v.report_date <= @to
+    ORDER BY v.report_date DESC, v.evidence_rank ASC, v.dlen ASC, v.domain ASC LIMIT @limit`).all({ view, from, to, limit });
+}
+
 /**
  * Reads one ledger page straight from the stored assessment, in display order
  * (reportDate DESC, evidenceRank, domain length, domain), via the
@@ -1334,9 +1662,10 @@ function viewSearchMatches(db, { view, cutoff = null, needle }) {
  * assesses. Returns { status: 'pending' } only when no stored assessment
  * exists yet (first boot), else { status: 'ready', entries, version }.
  */
-function readStoredLedgerEntries(db, { view = 'all', q = '', after = null, limit = 1000, offset = 0, days = null, now, searchDriving = null } = {}) {
+function readStoredLedgerEntries(db, { view = 'all', q = '', after = null, limit = 1000, offset = 0, days = null, now, searchDriving = null, budgetMs = null, searchCacheMs = 0 } = {}) {
   // A windowed read (days) is served once the window-first stage has stored
   // every departure in that window, before the whole-table pass completes.
+  const started = Date.now();
   if (!storedAssessmentsReady(db) && !storedWindowReady(db, { days, now })) return { status: 'pending', entries: [] };
   const v = SALE_VIEWS.includes(view) ? view : 'all';
   const params = { view: v, limit: Math.max(1, Math.floor(Number(limit) || 1)), offset: Math.max(0, Math.floor(Number(offset) || 0)) };
@@ -1363,11 +1692,22 @@ function readStoredLedgerEntries(db, { view = 'all', q = '', after = null, limit
     // searchDriving ('view' | 'index') pins the driving side (tests and
     // equivalence checks); the default follows the bounded count.
     if (searchDriving === 'view' || searchDriving === 'index') searchStrategy = { ...searchStrategy, driving: searchDriving, pinned: true };
+    // searchCacheMs: the match list of one (view, window, q) is kept in this
+    // process that long, so the pages after the first skip the match pass.
+    // 2026-12-02, production, q=agent (13,428 matches): 15.8 s for the search
+    // index pass on a cold file, on every page of the same search.
+    const cacheKey = JSON.stringify([v, params.cutoff || null, needle, searchStrategy.driving]);
+    const cacheMs = Number(searchCacheMs) > 0 ? Number(searchCacheMs) : 0;
+    const cached = cacheMs ? cachedSearchMatches(db, cacheKey, cacheMs) : null;
     if (searchStrategy.driving === 'view') {
-      params.matched = JSON.stringify(viewSearchMatches(db, { view: v, cutoff: params.cutoff || null, needle }));
+      const matched = cached ? cached.matched : viewSearchMatches(db, { view: v, cutoff: params.cutoff || null, needle });
+      if (cacheMs && !cached) rememberSearchMatches(db, cacheKey, { matched });
+      params.matched = JSON.stringify(matched);
       where.push('v.domain IN (SELECT value FROM json_each(@matched))');
     } else {
-      const found = indexSearchMatches(db, { view: v, needle });
+      const found = cached || indexSearchMatches(db, { view: v, needle });
+      if (cacheMs && !cached) rememberSearchMatches(db, cacheKey, found);
+      if (cached) searchStrategy = { ...searchStrategy, matchesCached: true };
       params.matched = JSON.stringify(found.matched);
       const clauses = ['v.domain IN (SELECT value FROM json_each(@matched))'];
       if (found.lookup) viewIndex = ` INDEXED BY idx_${VIEWS_TABLE}_domain`;
@@ -1376,51 +1716,40 @@ function readStoredLedgerEntries(db, { view = 'all', q = '', after = null, limit
       searchStrategy = { ...searchStrategy, matches: found.matched.length, read: found.lookup ? 'domain-index' : 'view-walk' };
     }
   }
-  // A search read through the domain index picks its page from the narrow
-  // view rows first (order and cursor are all there), so only the page's rows
-  // are joined to the stored assessments and candidates. Joining every match
-  // before the LIMIT cost two cold primary-key reads per match.
-  let pageOnly = false;
-  if (viewIndex) {
-    const page = db.prepare(`SELECT v.domain AS domain FROM ${VIEWS_TABLE} v${viewIndex}
-      WHERE ${where.filter(clause => clause !== populationSql('c')).join(' AND ')}
-      ORDER BY v.report_date DESC, v.evidence_rank ASC, v.dlen ASC, v.domain ASC
-      LIMIT @limit OFFSET @offset`).all(params).map(row => row.domain);
-    params.page = JSON.stringify(page);
-    where.push('v.domain IN (SELECT value FROM json_each(@page))');
-    pageOnly = true;
-  }
-  const rows = db.prepare(`
-    SELECT v.domain AS domain, c.state, c.next_probe_at, c.first_seen_day, c.updated_at, c.probe_count, c.outcome_tier, c.exit_observed_day, c.evidence_json,
-      a.version AS a_version, a.tier AS a_tier, a.classification AS a_classification, a.report_date AS a_report_date, a.rationale AS a_rationale,
-      a.assessment_json AS a_assessment, a.transfer_json AS a_transfer
-    FROM ${VIEWS_TABLE} v${viewIndex}
-    JOIN ${TABLE} a ON a.domain = v.domain
-    JOIN sale_watch_candidates c ON c.domain = v.domain
-    WHERE ${where.join(' AND ')}
+  // The page is picked from the narrow view rows first (order and cursor are
+  // all there), then only the page's rows are read from the stored
+  // assessments, candidates and observations, HYDRATE_CHUNK names at a time.
+  // 2026-12-02, production: each of those rows is 20-65 ms of cold reads on
+  // the 52 GB file (two primary-key lookups with overflow pages, plus the
+  // observation lookups), so a 1,000-row page took 24-83 s against a 20 s
+  // lane deadline and more than half of the requests failed. With budgetMs the
+  // read stops hydrating at the deadline and answers the rows it has, in
+  // display order, with partial: true; the caller continues from the last row
+  // by cursor. At least one chunk is always read. The deadline counts from the
+  // start of the read, so a slow match pass leaves less for the rows.
+  const keyRows = db.prepare(`SELECT v.domain AS domain, v.report_date AS date, v.evidence_rank AS rank FROM ${VIEWS_TABLE} v${viewIndex}
+    WHERE ${where.filter(clause => clause !== populationSql('c')).join(' AND ')}
     ORDER BY v.report_date DESC, v.evidence_rank ASC, v.dlen ASC, v.domain ASC
-    LIMIT @limit OFFSET ${pageOnly ? '0' : '@offset'}`).all(params);
-  const observations = db.prepare('SELECT observed_at, kind, evidence_json FROM sale_watch_observations WHERE domain = ? ORDER BY observed_at DESC LIMIT 8');
-  const entries = rows.map(row => {
-    const evidence = parseJson(row.evidence_json, {}) || {};
-    const base = candidateEntry(row, evidence);
-    const transfer = parseJson(row.a_transfer, null);
-    return {
-      ...base,
-      tier: row.a_tier,
-      classification: row.a_classification,
-      rationale: row.a_rationale || '',
-      reportDate: row.a_report_date || null,
-      assessment: parseJson(row.a_assessment, null),
-      discovery: base.discovery ? (transfer ? { ...base.discovery, transferEvidence: transfer } : base.discovery) : null,
-      reconstruction: {
-        state: row.state,
-        nextProbeAt: row.next_probe_at,
-        observations: observations.all(row.domain).reverse().map(o => ({ at: o.observed_at, kind: o.kind, ...parseJson(o.evidence_json, {}) })),
-      },
-      storedAssessment: row.a_version || VERSION,
-    };
-  });
+    LIMIT @limit OFFSET @offset`).all(params);
+  const keys = keyRows.map(row => row.domain);
+  const budget = Number(budgetMs);
+  const deadline = Number.isFinite(budget) && budget > 0 ? started + budget : null;
+  const entries = [];
+  let partial = false;
+  let read = 0;
+  for (let i = 0; i < keys.length; i += HYDRATE_CHUNK) {
+    if (i > 0 && deadline !== null && Date.now() >= deadline) { partial = true; break; }
+    const chunk = keys.slice(i, i + HYDRATE_CHUNK);
+    const byDomain = hydrateStoredEntries(db, chunk);
+    for (const domain of chunk) { const entry = byDomain.get(domain); if (entry) entries.push(entry); }
+    read += chunk.length;
+  }
+  // order: the store's own position of every key read, [domain, date, rank],
+  // in read order. A cursor made from the last of them resumes exactly after
+  // it (the stored date and rank are not always the ones an entry displays).
+  // more: keys remain after the last one read (deadline cut or a full page).
+  const order = keyRows.slice(0, read).map(row => [row.domain, row.date, row.rank]);
+  const more = partial || keys.length >= params.limit;
   // An empty windowed search says whether the longer windows have matches
   // ("No matches in the past week · 41 in the past 30 days").
   let widerMatches = null;
@@ -1428,7 +1757,8 @@ function readStoredLedgerEntries(db, { view = 'all', q = '', after = null, limit
     try { widerMatches = widerWindowMatchCounts(db, { view: v, needle, days: dayCount, now }); } catch (_) { widerMatches = null; }
   }
   return { status: 'ready', source: 'stored', entries, version: storedAssessmentVersion(db), ledgerStore: ledgerStoreStatus(db, { counts: false }),
-    ...(searchStrategy ? { search: searchStrategy } : {}), ...(widerMatches ? { widerMatches } : {}) };
+    ...(searchStrategy ? { search: searchStrategy } : {}), ...(widerMatches ? { widerMatches } : {}),
+    order, more, ...(partial ? { partial: true, pageKeys: keys.length } : {}) };
 }
 
 /** Departure windows the Probably sold page offers (days). */
@@ -1493,14 +1823,15 @@ function storeAssessmentsSync(db, { now = new Date(), batch = 500 } = {}) {
 
 module.exports = {
   TABLE,
-  VIEWS_TABLE,
+  VIEWS_TABLE, HYDRATE_CHUNK, hydrateStoredEntries, viewsHaveStamp, readViewKeys,
   SALE_VIEWS,
   META_READY,
   META_WINDOW,
   META_SIGNAL_CURSOR,
   META_PROGRESS,
-  META_SOLD_RULE, CAN_CHANGE, PRIORITY_DAYS, SOLD_RULE_DAYS,
+  META_SOLD_RULE, CAN_CHANGE, PRIORITY_DAYS, SOLD_RULE_DAYS, WINDOW_SPAN_ROWS, spannedWindowSelect,
   soldRuleState, runSellerPriority, departureCohortLookup,
+  META_SPACESHIP_RULE, SPACESHIP_PASS_DAYS, spaceshipRuleState, spaceshipDepartures, runSpaceshipPass,
   rebuildProgress,
   signalCursor,
   DEFAULT_WINDOW_DAYS,
@@ -1512,6 +1843,7 @@ module.exports = {
   writeNoEvidence,
   windowCoverage,
   steadyWindowListSql,
+  steadyWindowList,
   recordWindowMarker,
   windowMarker, windowWalked,
   storedWindowReady,

@@ -48,4 +48,11 @@ runner
     console.error("[ObservedZones] " + error.message);
     process.exitCode = 1;
   })
-  .finally(() => stop());
+  .finally(() => {
+    stop();
+    // The run is over; nothing may keep this process alive. A worker that
+    // lingered after publishing (open sockets) stopped its heartbeat, was
+    // reaped by the next lease check, and its SIGTERM exit was recorded as a
+    // failed day (2026-11-29..12-02: every day was re-read at the next :50).
+    setTimeout(() => process.exit(process.exitCode || 0), 2000).unref();
+  });

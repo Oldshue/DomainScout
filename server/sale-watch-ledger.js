@@ -1198,6 +1198,111 @@ async function readmitSharedDnsDepartures(db, { directory = null, now = null, ma
   return out;
 }
 
+// Per-day state of admitNewSellerOrigins: 'done' | 'no-tape', keyed by the catalog's rule number.
+const META_NEW_ORIGIN_PREFIX = 'ledger_new_origin_day:';
+const NEW_ORIGIN_DAYS = 21;
+const NEW_ORIGIN_PASS_MS = 90000;
+/**
+ * Admits departures from seller nameservers that were added to the catalog
+ * after their tapes were written (nameserver-classes NEW_SELLER_ORIGINS).
+ *
+ * Those tape rows carry prev_class 'other' and selection 'changed' or
+ * 'went-live', so the import never saw them as departures and no candidate
+ * exists. For every imported day of the last NEW_ORIGIN_DAYS whose tape is on
+ * disk, newest first, each name whose previous nameservers were all on such a
+ * domain and which now has other nameservers is made a candidate exactly as
+ * the import would have (prev_class 'seller', the catalog's provider, the
+ * same upsert: a candidate of a later departure is left alone) with an
+ * 'unknown' ledger row; the normal checks and assessment then decide it.
+ * Platform and expiry destinations are skipped as the import skips them.
+ * Only lines naming one of those domains are parsed. One day per state row,
+ * at most maxMs per pass; a day is redone from its start if a pass stops
+ * inside it (every write is idempotent). Tapes written after the catalog
+ * change select these rows as departures themselves.
+ */
+async function admitNewSellerOrigins(db, { directory = null, now = null, maxDays = NEW_ORIGIN_DAYS, maxMs = NEW_ORIGIN_PASS_MS, batch = BACKFILL_BATCH, origins = undefined, log = null } = {}) {
+  const out = { days: 0, admitted: 0, examined: 0, missingTapes: 0, complete: true, busyRetries: 0 };
+  const classes = require('./nameserver-classes');
+  const spec = origins || classes.NEW_SELLER_ORIGINS;
+  if (!directory || !spec || !Array.isArray(spec.hosts) || !spec.hosts.length) return out;
+  let dayDirs;
+  try { dayDirs = new Set(fs.readdirSync(directory).filter(d => DAY_RE.test(d))); } catch (_) { return out; }
+  const today = isoDay(now);
+  const floor = dayOf(Math.max(1, dayNumber(today) - maxDays));
+  let imported = [];
+  try { imported = db.prepare('SELECT day FROM sale_watch_movement_imports WHERE day >= ? ORDER BY day DESC').all(floor).map(r => r.day); } catch (_) { return out; }
+  if (!imported.length) return out;
+  const recon = require('./sale-watch-reconstruction');
+  const started = Date.now();
+  const metaKey = day => `${META_NEW_ORIGIN_PREFIX}${Number(spec.rule) || 0}:${day}`;
+  const providerOf = host => { const h = classes.normalizeHost(host); const hit = spec.hosts.find(o => h === o.suffix || h.endsWith(`.${o.suffix}`)); return hit ? hit.provider : null; };
+  const lineTest = new RegExp(spec.hosts.map(o => String(o.suffix).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'));
+  const platformMatcher = classes.buildPlatformMatcher();
+  const nowMs = now == null ? Date.now() : new Date(now).getTime();
+  const admittedAt = new Date(nowMs).toISOString();
+  const sellerWindowFrom = isoDay(nowMs - require('./sale-watch-freshness').SELLER_BACKLOG_WINDOW_DAYS * DAY_MS);
+  let upsert = null;
+  let exitDay = null;
+  let admissions = null;
+  for (const day of imported) {
+    const state = getMeta(db, metaKey(day));
+    if (state === 'done' || state === 'no-tape') continue;
+    if (Date.now() - started >= maxMs) { out.complete = false; break; }
+    const tapes = dayDirs.has(day) ? require('./universe-lane').dayMovementTapes(directory, day) : [];
+    if (!tapes.length) { await retryBusy(() => setMeta(db, metaKey(day), 'no-tape'), out); out.missingTapes += 1; continue; }
+    if (!upsert) {
+      upsert = db.prepare(recon.movementUpsertSql('zone-seller-departure'));
+      exitDay = db.prepare('SELECT exit_observed_day AS day FROM sale_watch_candidates WHERE domain = ?');
+      admissions = recon.sellerAdmissionStatements(db);
+    }
+    const seen = new Set();
+    let dayAdmitted = 0;
+    const write = db.transaction(items => {
+      let n = 0;
+      for (const { row, prevDay } of items) {
+        const movement = recon.movementRecord(row, day, prevDay);
+        const evidence = recon.initialMovementEvidence(row, movement, day, { readmitted: true });
+        upsert.run({ domain: row.domain, before: movement.prevDay, day, evidence: JSON.stringify(evidence), observed: new Date().toISOString(),
+          probePriority: recon.movementProbePriority(evidence, 'exited', { probeCount: 0, domain: row.domain }) });
+        const settled = (exitDay.get(row.domain)?.day || day) !== day;
+        recordAdmittedDeparture(db, { domain: row.domain, day, dest: classes.destinationLabel(row.today_ns || []), settled, now });
+        if (!settled) {
+          n += 1;
+          if (day >= sellerWindowFrom && admissions) { try { admissions.admit.run(row.domain, admittedAt); } catch (_) { /* advisory */ } }
+        }
+      }
+      return n;
+    });
+    const flush = async items => { if (!items.length) return; const n = await retryBusy(() => write.immediate(items), out); out.admitted += n; dayAdmitted += n; await pause(); };
+    for (const tape of tapes) {
+      let prevDay = null;
+      try { prevDay = JSON.parse(fs.readFileSync(tape.summaryPath, 'utf8')).prevDay || null; } catch (_) { prevDay = null; }
+      let items = [];
+      for await (const line of readline.createInterface({ input: fs.createReadStream(tape.tape), crlfDelay: Infinity })) {
+        if (!lineTest.test(line)) continue;
+        let row; try { row = JSON.parse(line); } catch (_) { continue; }
+        if (!row || !row.domain || !Array.isArray(row.prev_ns) || !row.prev_ns.length || !Array.isArray(row.today_ns) || !row.today_ns.length) continue;
+        // A tape written after the catalog change already selected the row as a departure.
+        if (['seller', 'parking'].includes(row.prev_class)) continue;
+        const providers = row.prev_ns.map(providerOf);
+        if (providers.some(p => !p) || row.today_ns.some(providerOf)) continue;
+        if (seen.has(row.domain)) continue;
+        seen.add(row.domain);
+        out.examined += 1;
+        if (platformMatcher(row.today_ns).isPlatform || classes.isExpiryDestination(row.today_ns).isExpiry || !recon.eligibleSignal(row.domain)) continue;
+        const klass = classes.sharedDnsClass(row.today_ns);
+        items.push({ prevDay, row: { ...row, kind: 'changed', selection: 'departures', prev_class: 'seller', prev_provider: providers[0], today_class: row.today_class || klass || 'other' } });
+        if (items.length >= batch) { await flush(items); items = []; }
+      }
+      await flush(items);
+    }
+    await retryBusy(() => setMeta(db, metaKey(day), 'done'), out);
+    out.days += 1;
+    if (log && dayAdmitted) { try { log.log(`[SaleWatchLedger] admitted ${dayAdmitted} departures of ${day} from newly cataloged seller nameservers`); } catch (_) { /* advisory */ } }
+  }
+  return out;
+}
+
 /**
  * Records the platform / expiry departures of already-imported days whose
  * tapes are still on disk and that predate the ledger (no import-day mark):
@@ -1280,10 +1385,11 @@ async function maintainLedger(db, { now = null, directory = undefined, log = und
   };
   const backfill = await part('import backfill', () => backfillImportDepartures(db, { directory: dir, now, log: logger }), { days: 0, rows: 0, missingTapes: 0 });
   const readmitted = await part('shared-DNS re-admission', () => readmitSharedDnsDepartures(db, { directory: dir, now, log: logger, ...(readmit || {}) }), { days: 0, readmitted: 0, examined: 0, missingTapes: 0, complete: false });
+  const newOrigins = await part('new seller origins', () => admitNewSellerOrigins(db, { directory: dir, now, log: logger }), { days: 0, admitted: 0, examined: 0, missingTapes: 0, complete: false });
   const pruned = await part('retention', () => pruneLedger(db, { now, retries }), { deleted: 0, trimmedDays: 0, bulkFloor: null });
   const rising = await part('rising words', () => retryBusy(() => storeRising(db, { now }), retries), { words: 0 });
   const busyRetries = retries.busyRetries + (backfill.busyRetries || 0) + (readmitted.busyRetries || 0);
-  return { examined: backfill.rows + readmitted.readmitted + pruned.deleted, backfill, readmitted, pruned, rising, busyRetries };
+  return { examined: backfill.rows + readmitted.readmitted + (newOrigins.admitted || 0) + pruned.deleted, backfill, readmitted, newOrigins, pruned, rising, busyRetries: busyRetries + (newOrigins.busyRetries || 0) };
 }
 
 /** Registers the ledger read operations' HTTP routes (trend + rising). The daily route is in sale-watch-insights. */
@@ -1315,7 +1421,7 @@ module.exports = {
   SQL, LedgerQueryError,
   dayNumber, dayOf, bucketLo, idDay, idVerdict, BUCKET_SPAN, DAY_SPAN, ledgerWords,
   ensureLedgerSchema, ledgerAvailable, writeLedgerRow, deleteLedgerRow, findLedgerRow, recordImportDeparture, recordAdmittedDeparture, settleWaitingRow, markImportDay, importDayMarked, importDepartureVerdict,
-  readmitSharedDnsDepartures, markReadmitDay, retryBusy, isBusyError, META_READMIT_PREFIX,
+  readmitSharedDnsDepartures, admitNewSellerOrigins, META_NEW_ORIGIN_PREFIX, markReadmitDay, retryBusy, isBusyError, META_READMIT_PREFIX,
   parseVerdicts, queryWords, normalizeLedgerQuery, normalizeTrendQuery, normalizeRisingQuery,
   readLedgerDaily, readLedgerTrend, readLedgerRising, computeRising, completenessFor,
   pruneLedger, storeRising, backfillImportDepartures, maintainLedger, registerLedgerRoutes,

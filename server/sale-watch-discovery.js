@@ -469,22 +469,78 @@ async function registryRdapUrl(domain, fetchImpl) {
   const base=bases.find(value=>typeof value==='string'&&value.startsWith('https://')) || (Object.hasOwn(RDAP_BUILTIN_BASES, tld) ? RDAP_BUILTIN_BASES[tld] : null);
   return base ? new URL('domain/'+encodeURIComponent(domain),base.endsWith('/')?base:base+'/').href : `https://rdap.org/domain/${encodeURIComponent(domain)}`;
 }
+// What a registry's 429 costs, per registry origin and per process.
+//
+// 2026-12-02 production: one 429 put its origin out of use for an hour. The
+// sweep reads about 15 names a second, rdap.verisign.com answered 429 a few
+// minutes in, and for the rest of that hour every .com read, in the sweep and
+// in the probes after it, came back at once as "Registry rate limit; retry
+// scheduled" without being asked: 1,802 and 3,251 of the 8,000 reads in two
+// waves that day, each one stamped as a check made.
+//
+// Now a 429 does two things. The origin rests for the registry's own
+// Retry-After, or without one for 2, 5, 15, then 60 minutes on consecutive
+// 429s (one success resets the steps). And reads of that origin are spaced
+// from then on: 250 ms apart after the first 429, doubling to 2 s, so the
+// next stretch runs under the rate that drew the 429. A read that would wait
+// in that queue for more than RDAP_GATE_MAX_WAIT_MS is answered as cooling
+// (`cooling: true`, retryAt) instead of holding its caller.
+const RDAP_COOLDOWN_STEPS_MS = Object.freeze([120000, 300000, 900000, 3600000]);
+const RDAP_COOLDOWN_MIN_MS = 30000;
+const RDAP_GATE_FIRST_INTERVAL_MS = 250;
+const RDAP_GATE_MAX_INTERVAL_MS = 2000;
+const RDAP_GATE_MAX_WAIT_MS = 20000;
+const rdapOriginGates = new Map();
+function rdapOriginGate(origin) {
+  let gate = rdapOriginGates.get(origin);
+  if (!gate) { gate = { intervalMs: 0, nextAt: 0, strikes: 0 }; rdapOriginGates.set(origin, gate); }
+  return gate;
+}
+function rdapCooling(checkedAt, sourceUrl, retryAtMs) {
+  return { checkedAt, sourceUrl, lastChangedAt: null, statuses: [], registrar: null, error: 'Registry rate limit; retry scheduled', cooling: true, retryAt: new Date(retryAtMs).toISOString() };
+}
+/** Forgets every registry cooldown and spacing (tests). */
+function resetRdapRegistryState() { rdapCooldowns.clear(); rdapOriginGates.clear(); }
 async function inspectRdap(domain, fetchImpl = fetch, { pacer = defaultRdapPacer, env = process.env } = {}) {
   const checkedAt=new Date().toISOString();let sourceUrl;
   try {
     sourceUrl=await registryRdapUrl(domain,fetchImpl);
     const endpoint=new URL(sourceUrl).origin;
     const retryAt=rdapCooldowns.get(endpoint);
-    if(retryAt>Date.now())return {checkedAt,sourceUrl,lastChangedAt:null,statuses:[],registrar:null,error:'Registry rate limit; retry scheduled',retryAt:new Date(retryAt).toISOString()};
+    if(retryAt>Date.now())return rdapCooling(checkedAt,sourceUrl,retryAt);
     const policy=rdapPaceFor(domain,env);
     await pacer(endpoint,policy);
+    const gate=rdapOriginGates.get(endpoint);
+    if(gate && gate.intervalMs>0){
+      const slot=Math.max(Date.now(),gate.nextAt);
+      if(slot-Date.now()>RDAP_GATE_MAX_WAIT_MS)return rdapCooling(checkedAt,sourceUrl,slot);
+      gate.nextAt=slot+gate.intervalMs;
+      if(slot>Date.now())await new Promise(resolve=>setTimeout(resolve,slot-Date.now()));
+      // The origin may have answered 429 to a read ahead of this one in the queue.
+      const since=rdapCooldowns.get(endpoint);
+      if(since>Date.now())return rdapCooling(checkedAt,sourceUrl,since);
+    }
     // A paced registry gets a single attempt: a connection retry is another read.
     const { text } = await fetchText(sourceUrl, { fetchImpl, timeoutMs: 15_000, attempts:policy?1:3, headers: { accept: 'application/rdap+json,application/json' } });
-    return rdapEvidence(JSON.parse(text), {checkedAt:new Date().toISOString(),sourceUrl});
+    const parsed=rdapEvidence(JSON.parse(text), {checkedAt:new Date().toISOString(),sourceUrl});
+    if(gate)gate.strikes=0;
+    return parsed;
   } catch (error) {
     let retryAt;
-    if(error.status===429 && sourceUrl){retryAt=Date.now()+Math.max(3600000,(error.retryAfter||0)*1000);rdapCooldowns.set(new URL(sourceUrl).origin,retryAt);}
-    return { checkedAt,sourceUrl,lastChangedAt: null, statuses: [], registrar: null, error: error.message,...(retryAt?{retryAt:new Date(retryAt).toISOString()}:{}) };
+    if(error.status===429 && sourceUrl){
+      const origin=new URL(sourceUrl).origin;
+      const gate=rdapOriginGate(origin);
+      const asked=(error.retryAfter||0)*1000;
+      retryAt=Date.now()+(asked>0?Math.max(RDAP_COOLDOWN_MIN_MS,asked):RDAP_COOLDOWN_STEPS_MS[Math.min(gate.strikes,RDAP_COOLDOWN_STEPS_MS.length-1)]);
+      // Several reads in flight answer 429 together: they are one strike.
+      if(!(rdapCooldowns.get(origin)>Date.now())){
+        gate.strikes+=1;
+        gate.intervalMs=Math.min(RDAP_GATE_MAX_INTERVAL_MS,Math.max(RDAP_GATE_FIRST_INTERVAL_MS,gate.intervalMs*2));
+        gate.nextAt=retryAt;
+        rdapCooldowns.set(origin,retryAt);
+      } else retryAt=rdapCooldowns.get(origin);
+    }
+    return { checkedAt,sourceUrl,lastChangedAt: null, statuses: [], registrar: null, error: error.message,...(retryAt?{retryAt:new Date(retryAt).toISOString(),rateLimited:true}:{}) };
   }
 }
 
@@ -725,6 +781,8 @@ module.exports = {
   mapLimitPaced,
   createRdapHostPacer,
   rdapPaceFor,
+  resetRdapRegistryState,
+  RDAP_COOLDOWN_STEPS_MS,
   rdapPacePolicies,
   SELLER_NAMESERVERS,
   extractEmbeddedData,

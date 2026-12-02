@@ -3453,7 +3453,7 @@ const saleWatchDailySnapshot = saleWatchDailySnapshotLib.createDailySnapshotSet(
 registerSaleWatchRoutes(app, {
   discoveryPath: SALE_WATCH_INTERACTIVE_DISCOVERY_PATH,
   reconstructionLoader: (query) => (RECON_ENABLED
-    ? (saleWatchMigration.isMigrationReady() ? dbReadQuery(null,query,20000,'sale-watch','sale-watch.page') : { status: 'pending', migration: saleWatchMigration.migrationState() })
+    ? (saleWatchMigration.isMigrationReady() ? dbReadQuery(null,query,45000,'sale-watch-page','sale-watch.page') : { status: 'pending', migration: saleWatchMigration.migrationState() })
     : (query.view === 'probable' ? dbReadQuery(null,query,5000,'sale-watch-probable','sale-watch.probable') : [])),
   reconstructionCoverage: () => (RECON_ENABLED ? dbReadQuery(null,{},20000,'sale-watch-heavy','sale-watch.coverage') : null),
   // Raw reconstruction history remains available where that operator lane is
@@ -4248,7 +4248,12 @@ const FTS_DENSE_CONTAINS_THRESHOLD = 5000;
 // separate read-only connection so the loop stays free; byte-identical results (same SQL),
 // so no correctness risk. Falls back to the synchronous query on any worker problem.
 const DB_READ_WORKER_ENABLED = process.env.DOMAINSCOUT_DB_READ_WORKER !== '0';
-const SALE_WATCH_READ_LANES = Object.freeze(['sale-watch', 'sale-watch-freshness', 'sale-watch-heavy', 'sale-watch-maintenance', 'sale-watch-probable']);
+// 'sale-watch-page' (2026-12-02): the reconstruction page (GET /api/sale-watch)
+// has its own worker. Each lane is one worker that runs one read at a time, and
+// a request's deadline counts from when it is queued: on the shared
+// 'sale-watch' lane one cold reconstruction read (20+ s) timed out itself and
+// every daily-page, ledger and evidence read queued behind it.
+const SALE_WATCH_READ_LANES = Object.freeze(['sale-watch', 'sale-watch-page', 'sale-watch-freshness', 'sale-watch-heavy', 'sale-watch-maintenance', 'sale-watch-probable']);
 function dbReadLaneForSql(sql, laneHint = null) {
   // Sale Watch lanes: 'sale-watch' serves interactive ledger pages only,
   // 'sale-watch-freshness' the freshness contract only, and 'sale-watch-heavy'
@@ -4273,7 +4278,7 @@ const _dbReadPool = createDbReadPool({
   busyLimit: 8,
   // Bounded queues per Sale Watch lane: interactive lanes stay short so a
   // burst answers busy quickly instead of piling up behind itself.
-  laneLimits: { 'sale-watch': 8, 'sale-watch-freshness': 4, 'sale-watch-heavy': 6, 'sale-watch-maintenance': 8 },
+  laneLimits: { 'sale-watch': 8, 'sale-watch-page': 4, 'sale-watch-freshness': 4, 'sale-watch-heavy': 6, 'sale-watch-maintenance': 8 },
   createWorker: (lane) => {
     const workerData = {
       dbPath: lane === 'sale-watch-probable' ? SALE_WATCH_PROBABLE_DB_PATH : path.join(DATA_BASE_PATH, lane.startsWith('sale-watch') ? 'sale_watch.db' : 'domains.db'),
@@ -9620,7 +9625,7 @@ const ctLiveStatus = async () => {
   ctLiveCache = { at: Date.now(), value };
   return value;
 };
-ctLaunches.registerCtReplayRoutes(app, { dataDir: DATA_BASE_PATH, jsonBody: express.json({ limit: '64kb' }) });
+ctLaunches.registerCtReplayRoutes(app, { dataDir: DATA_BASE_PATH, jsonBody: express.json({ limit: '256kb' }) });
 if (ctLaunchSupervisor.enabled) {
   setTimeout(() => { if (ctLaunchSupervisor.start()) console.log('[CtLaunches] near-live CT launch detector started'); }, 20_000).unref();
 } else {

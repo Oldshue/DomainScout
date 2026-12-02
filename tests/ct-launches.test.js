@@ -13,6 +13,9 @@ const os = require('node:os');
 const path = require('node:path');
 const ctLog = require('../server/ct-log');
 const ct = require('../server/ct-launches');
+// The disk as these tests see it: the capacity guard reads the host's real disk otherwise, and a
+// build machine under its 10% reserve then pauses first-seen recording in tests that are not about it.
+const roomyDisk = () => ({ bavail: 50_000_000, bsize: 4096, blocks: 100_000_000 });
 const ls = require('../server/live-sites');
 const { createLiveSitesFeed } = require('../server/live-sites-feed');
 
@@ -151,7 +154,7 @@ test('launch rule: recent add and went-live launch, old renewal does not, zone-l
 test('dedupe: a domain seen in many entries and logs is emitted once, even across restarts', async t => {
   const { dataDir, universeDir } = await tmp(t);
   await writeTapes(universeDir);
-  const make = () => ct.createCtLaunchDetector({ dataDir, universeDir, env: {}, clock: () => NOW, log: quiet, siteFetchImpl: siteFetch, config: { recheckMs: 0, warmupDays: 0 } });
+  const make = () => ct.createCtLaunchDetector({ statfs: roomyDisk, dataDir, universeDir, env: {}, clock: () => NOW, log: quiet, siteFetchImpl: siteFetch, config: { recheckMs: 0, warmupDays: 0 } });
   const a = make();
   await a.refreshIndex();
   const body = JSON.parse(fss.readFileSync(path.join(FIX, 'rfc6962-get-entries.json'), 'utf8'));
@@ -192,7 +195,7 @@ test('starts at the tree head, persists the position and resumes from it after a
     },
   });
   const log = { id: 'argon', name: 'Argon', operator: 'Google', api: 'rfc6962', url: 'https://ct.example/' };
-  const make = () => ct.createCtLaunchDetector({ dataDir, universeDir, env: {}, clock: () => NOW, log: quiet, clientFactory, siteFetchImpl: siteFetch, config: { recheckMs: 0 } });
+  const make = () => ct.createCtLaunchDetector({ statfs: roomyDisk, dataDir, universeDir, env: {}, clock: () => NOW, log: quiet, clientFactory, siteFetchImpl: siteFetch, config: { recheckMs: 0 } });
   const a = make();
   const tailA = a.newTail(log);
   a.tails.set(log.id, tailA);
@@ -222,7 +225,7 @@ test('starts at the tree head, persists the position and resumes from it after a
 test('a failing log backs off exponentially and the error is visible in health', async t => {
   const { dataDir, universeDir } = await tmp(t);
   const clientFactory = () => ({ api: 'rfc6962', async head() { throw new ctLog.CtHttpError('HTTP 429', { status: 429 }); }, async read() { return []; } });
-  const d = ct.createCtLaunchDetector({ dataDir, universeDir, env: {}, clock: () => NOW, log: quiet, clientFactory, config: { backoffMs: 1000, backoffMaxMs: 8000 } });
+  const d = ct.createCtLaunchDetector({ statfs: roomyDisk, dataDir, universeDir, env: {}, clock: () => NOW, log: quiet, clientFactory, config: { backoffMs: 1000, backoffMaxMs: 8000 } });
   const tail = d.newTail({ id: 'x', name: 'X', api: 'rfc6962', url: 'https://x/' });
   d.tails.set('x', tail);
   const delays = [];
@@ -273,7 +276,7 @@ test('CT launches and the daily stage write the same day without interfering; th
   await fs.mkdir(ns, { recursive: true });
   await fs.writeFile(path.join(ns, 'movement.jsonl'), ['daily-shop.com', 'fresh-bakery.com'].map(domain => JSON.stringify({ domain, selection: 'went-live', today_ns: [] })).join('\n') + '\n');
   await fs.writeFile(path.join(ns, 'summary.json'), '{}');
-  const d = ct.createCtLaunchDetector({ dataDir, universeDir, env: {}, clock: () => NOW, log: quiet, siteFetchImpl: siteFetch, config: { recheckMs: 0 } });
+  const d = ct.createCtLaunchDetector({ statfs: roomyDisk, dataDir, universeDir, env: {}, clock: () => NOW, log: quiet, siteFetchImpl: siteFetch, config: { recheckMs: 0 } });
   await d.refreshIndex();
   const feed = createLiveSitesFeed({ universeDir, liveStatus: async () => ({ status: 'live', lastLaunchAt: null, launchesLastHour: 0, warmingUp: false }) });
   // CT emits while the daily day runs.
@@ -322,7 +325,7 @@ test('boot: tails resume from persisted positions before the index loads, status
   const slowIndex = async args => { await gate; return ct.refreshRecentIndex(args); };
   const hangingLogList = () => new Promise(() => {});
   const config = { recheckMs: 0, warmupDays: 0, pollMs: 20, requestIntervalMs: 0 };
-  const a = ct.createCtLaunchDetector({ dataDir, universeDir, env: {}, clock: () => NOW, log: quiet, clientFactory, fetchImpl: hangingLogList, siteFetchImpl: siteFetch, indexLoader: slowIndex, config });
+  const a = ct.createCtLaunchDetector({ statfs: roomyDisk, dataDir, universeDir, env: {}, clock: () => NOW, log: quiet, clientFactory, fetchImpl: hangingLogList, siteFetchImpl: siteFetch, indexLoader: slowIndex, config });
   const t0 = Date.now();
   await a.start();
   for (let i = 0; i < 300 && !(a.store.deferredRows() > 0); i += 1) await new Promise(r => setTimeout(r, 10));
@@ -339,7 +342,7 @@ test('boot: tails resume from persisted positions before the index loads, status
   // Restart before the index ever loaded: positions advanced, parked domains are durable.
   await a.stop();
   assert.equal(JSON.parse(fss.readFileSync(paths.positions, 'utf8')).logs.argon.position, treeSize);
-  const b = ct.createCtLaunchDetector({ dataDir, universeDir, env: {}, clock: () => NOW, log: quiet, clientFactory, siteFetchImpl: siteFetch, config });
+  const b = ct.createCtLaunchDetector({ statfs: roomyDisk, dataDir, universeDir, env: {}, clock: () => NOW, log: quiet, clientFactory, siteFetchImpl: siteFetch, config });
   assert.ok(b.store.deferredRows() > 0, 'parked domains survived the restart');
   await b.refreshIndex();
   await b.drainDeferred();
@@ -371,7 +374,7 @@ test('a log that never tailed and keeps failing is degraded even during boot cat
   } finally { await fs.rm(dir, { recursive: true, force: true }); }
 });
 
-test('a log that cannot be caught up is skipped to the head; one that can is replayed', async t => {
+test('a log that cannot be caught up moves to the head with the gap queued for replay; one that can is read on', async t => {
   const { dataDir, universeDir } = await tmp(t);
   let now = NOW;
   let headSize = 1_000_000;
@@ -383,8 +386,8 @@ test('a log that cannot be caught up is skipped to the head; one that can is rep
     async head() { return { treeSize: headSize }; },
     async read(start) { reads.push(start); return Array.from({ length: gain }, (_, i) => ({ index: start + i, domains: [] })); },
   });
-  const d = ct.createCtLaunchDetector({ dataDir, universeDir, env: {}, clock: () => now, log: quiet, clientFactory, storeCounts: false,
-    // One read per step: this test is about the skip decision, and its numbers count single batches.
+  const d = ct.createCtLaunchDetector({ statfs: roomyDisk, dataDir, universeDir, env: {}, clock: () => now, log: quiet, clientFactory, storeCounts: false,
+    // One read per step: this test is about the decision, and its numbers count single batches.
     config: { paceWindowMs: 60_000, maxCatchUpMs: 30 * 60_000, batch: 256, readAhead: 1 } });
 
   // 400,000 behind, gaining 256 a minute while the log adds 1,000: never.
@@ -395,10 +398,14 @@ test('a log that cannot be caught up is skipped to the head; one that can is rep
   assert.equal(slow.position, 600_256, 'the first window only measures');
   now += 61_000; headSize += 1_000;
   await d.stepTail(slow);
-  assert.equal(slow.position, 1_001_000, 'skipped to the true head');
+  assert.equal(slow.position, 1_001_000, 'the live read is at the true head');
   assert.equal(slow.skipped, 400_744);
+  assert.equal(slow.queuedForReplay, 400_744, 'every entry it moved past is queued');
+  assert.equal(slow.lost, 0);
   assert.ok(slow.lastSkippedAt);
-  assert.ok(d.health().errors.some(e => /Slow/.test(e.where) && /not gaining; skipped to head/.test(e.message)));
+  assert.ok(d.health().errors.some(e => /Slow/.test(e.where) && /not gaining; moved to head, entries 600256-1001000 \(400744\) queued for replay/.test(e.message)));
+  const queued = ct.readCtReplay({ dataDir }).ranges;
+  assert.deepEqual(queued.map(r => [r.logId, r.start, r.end, r.source]), [['slow', 600_256, 1_001_000, 'tail']]);
 
   // 20,000 behind and gaining 5,000 a minute: four minutes away, so it is read on.
   const fast = d.newTail({ id: 'fast', name: 'Fast', api: 'rfc6962', url: 'https://fast/' });

@@ -89,6 +89,20 @@ const REGISTRAR_DEFAULT_NAMESERVERS = Object.freeze([
   { provider: 'OVH default', nameserver: 'anycast.me' },
   { provider: 'Rakko Domain default', nameserver: 'rakko.zone' },
   { provider: 'Fabulous default', nameserver: 'fabulous.com' },
+  // Registrar defaults found in the 2026-11-19..12-02 destination audit.
+  { provider: 'Atom Registrar default', nameserver: 'atomregistrar.com' },
+  { provider: 'EuroDNS default', nameserver: 'eurodns.com' },
+  { provider: 'Openprovider default', nameserver: 'openprovider.nl' },
+  { provider: 'Openprovider default', nameserver: 'openprovider.be' },
+  { provider: 'Openprovider default', nameserver: 'openprovider.eu' },
+  { provider: 'United Domains default', nameserver: 'udag.de' },
+  { provider: 'United Domains default', nameserver: 'udag.net' },
+  { provider: 'United Domains default', nameserver: 'udag.org' },
+  { provider: 'Register.it default', nameserver: 'register.it' },
+  { provider: 'Key-Systems default', nameserver: 'rrpproxy.net' },
+  { provider: 'WebNIC default', nameserver: 'webnic.cc' },
+  { provider: 'mijndomein default', nameserver: 'mijndomein.nl' },
+  { provider: 'BigRock default', nameserver: 'bigrock.com' },
 ]);
 
 const HOSTING_NAMESERVERS = Object.freeze([
@@ -165,6 +179,50 @@ const HOSTING_NAMESERVERS = Object.freeze([
   { provider: 'Webglobe', nameserver: 'webglobe.cz' },
   { provider: 'TheHost', nameserver: 'thehost.ua' },
   { provider: 'Turbify', nameserver: 'turbify.com' },
+  // Web hosts and managed DNS found by auditing where marketplace departures
+  // went on production's tapes, 2026-11-19..12-02 (150,213 departures; 34,294
+  // to nameservers outside the catalog). Each is a company whose customers
+  // share its nameservers, so several unrelated buyers landing there in a
+  // week are not one owner. Parking, expiry, for-sale and bulk platforms seen
+  // in the same audit (julydns.com, share-dns.com, 4.cn, deqo.net, sudos.*,
+  // onclouddns.com, redmonddc.com, 363.hk ...) are deliberately not here.
+  { provider: 'All-Inkl', nameserver: 'kasserver.com' },
+  { provider: 'Hawk Host', nameserver: 'hawkhost.com' },
+  { provider: 'CSC', nameserver: 'cscdns.net' },
+  { provider: 'MarkMonitor', nameserver: 'markmonitor.com' },
+  { provider: 'MarkMonitor', nameserver: 'markmonitor.zone' },
+  { provider: 'Piensa Solutions', nameserver: 'piensasolutions.com' },
+  { provider: 'cdmon', nameserver: 'cdmon.net' },
+  { provider: 'cdmon', nameserver: 'cdmondns-01.com' },
+  { provider: 'cdmon', nameserver: 'cdmondns-01.org' },
+  { provider: 'seohost.pl', nameserver: 'seohost.pl' },
+  { provider: 'ResellerClub hosting', nameserver: 'webhostbox.net' },
+  { provider: '20i', nameserver: 'stackdns.com' },
+  { provider: 'Natro', nameserver: 'natrohost.com' },
+  { provider: 'METANET', nameserver: 'metanet.ch' },
+  { provider: 'HostArmada', nameserver: 'hostarmada.net' },
+  { provider: 'NearlyFreeSpeech', nameserver: 'nearlyfreespeech.net' },
+  { provider: 'Hivelocity', nameserver: 'hivelocity.net' },
+  { provider: 'HostIQ', nameserver: 'hostiq.ua' },
+  { provider: 'Fasthosts', nameserver: 'livedns.co.uk' },
+  { provider: 'GMO DNS', nameserver: 'dnsv.jp' },
+  { provider: 'cloudpit', nameserver: 'cloudpit.com' },
+  { provider: 'cloudpit', nameserver: 'cloudpit.de' },
+  { provider: 'cloudpit', nameserver: 'cloudpit.io' },
+  { provider: 'Loopia', nameserver: 'loopia.se' },
+  { provider: 'WEDOS', nameserver: 'wedos.com' },
+  { provider: 'WEDOS', nameserver: 'wedos.cz' },
+  { provider: 'WEDOS', nameserver: 'wedos.eu' },
+  { provider: 'WEDOS', nameserver: 'wedos.net' },
+  { provider: 'Hetzner', nameserver: 'your-server.de' },
+  { provider: 'Hetzner', nameserver: 'second-ns.com' },
+  { provider: 'Hetzner', nameserver: 'second-ns.de' },
+  { provider: 'ClouDNS', nameserver: 'cloudns.io' },
+  { provider: 'InterServer', nameserver: 'trouble-free.net' },
+  { provider: 'Web Hosting Canada', nameserver: 'whc.ca' },
+  { provider: 'P.A. Vietnam', nameserver: 'dotvndns.com' },
+  { provider: 'Veridyen', nameserver: 'veridyen.com' },
+  { provider: 'Guzel Hosting', nameserver: 'guzelhosting.com' },
   // Shared nameservers whose operator is not cataloged: names known to have
   // sold sat behind them (gpuarch.com, inferenceflow.com). Hosting class, so a
   // bulk cohort on one exact set is still read as one operator.
@@ -201,6 +259,11 @@ const SELLER_NAMESERVERS = Object.freeze([
   { provider: 'Efty', nameserver: 'ns2.eftydns.com' },
   { provider: 'HugeDomains / NameBright', nameserver: 'nsg1.namebrightdns.com' },
   { provider: 'HugeDomains / NameBright', nameserver: 'nsg2.namebrightdns.com' },
+  // HugeDomains' other for-sale pair (domain-for-sale.hugedomainsdns.com /
+  // forsale.hugedomainsdns.com). Missing until 2026-12-02: its departures were
+  // on the tapes as class 'other' and never reached the departure lane (9 of
+  // the 13 names maya.one listed for 11-29..12-01 that had no row here).
+  { provider: 'HugeDomains', nameserver: 'hugedomainsdns.com' },
   { provider: 'HugeDomains / NameBright internal', nameserver: 'ns1.namebrightdns.com' },
   { provider: 'HugeDomains / NameBright internal', nameserver: 'ns2.namebrightdns.com' },
   { provider: 'BuyDomains', nameserver: 'ns.buydomains.com' },
@@ -220,6 +283,13 @@ const SELLER_NAMESERVERS = Object.freeze([
   { provider: 'DNX', nameserver: 'dnx.com' },
   // A marketplace's own nameservers, seen as a destination of Sedo departures (2026-11-29).
   { provider: 'EliteDomains', nameserver: 'elitedomains.com' },
+  // Marketplaces found on the ORIGIN side of the 2026-11-19..12-02 tapes
+  // (names leaving nameservers outside the catalog for hosting or registrar DNS).
+  { provider: 'Sedo', nameserver: 'sedopark.net' },
+  { provider: '4.cn', nameserver: '4.cn' },
+  { provider: '4.cn', nameserver: 'goldenname.com' },
+  { provider: 'Daaz', nameserver: 'daaz.org' },
+  { provider: 'AfterMarket.pl', nameserver: 'aftermarket.pl' },
 ]);
 
 const PARKING_NAMESERVERS = Object.freeze([
@@ -255,6 +325,8 @@ const PARKING_NAMESERVERS = Object.freeze([
   { provider: 'Parktons', nameserver: 'parktons.com' },
   { provider: 'Spaceship Parking', nameserver: 'launch1.spaceship.net' },
   { provider: 'Spaceship Parking', nameserver: 'launch2.spaceship.net' },
+  { provider: 'Spaceship Parking', nameserver: 'launch1.spaceship.com' },
+  { provider: 'Spaceship Parking', nameserver: 'launch2.spaceship.com' },
   { provider: 'Your Domain Provider', nameserver: 'yourdomainprovider.net' },
   { provider: 'GoDaddy CashParking', nameserver: 'cashparking.com' },
   { provider: 'Park My Domain', nameserver: 'park-my-domain.net' },
@@ -280,6 +352,10 @@ const EXPIRY_NAMESERVERS = Object.freeze([
   { provider: 'Web.com expiry', nameserver: 'renewyourname.net' },
   { provider: 'Onamae expired', nameserver: 'onamae-expired.com' },
   { provider: 'DNS Expired', nameserver: 'dns-expired.com' },
+  // Network Solutions / Register.com hold a lapsed name on *.ztomy.com until it
+  // is renewed or deleted (manishadhalani.com, 2026-12-01: back on
+  // dns*.register.com with its owner's site, registrar unchanged, counted sold).
+  { provider: 'Network Solutions expired', nameserver: 'ztomy.com' },
 ]);
 
 const EXPIRY_WILDCARD_HOSTS = Object.freeze([
@@ -497,7 +573,15 @@ const REGISTRAR_DNS_FAMILIES = Object.freeze([
   { suffixes: ['reg.ru'], registrar: /reg\.ru|registrar of domain names reg/i },
   { suffixes: ['technorail.com'], registrar: /aruba/i },
   { suffixes: ['joker.com'], registrar: /joker|csl computer/i },
-  { suffixes: ['ns14.net'], registrar: /united.?domains/i },
+  { suffixes: ['ns14.net', 'udag.de', 'udag.net', 'udag.org'], registrar: /united.?domains/i },
+  { suffixes: ['atomregistrar.com'], registrar: /atom|squadhelp/i },
+  { suffixes: ['eurodns.com'], registrar: /eurodns/i },
+  { suffixes: ['openprovider.nl', 'openprovider.be', 'openprovider.eu'], registrar: /openprovider|hosting concepts/i },
+  { suffixes: ['register.it'], registrar: /register\.it|register s\.?p\.?a/i },
+  { suffixes: ['rrpproxy.net'], registrar: /key-?systems|rrpproxy|centralnic/i },
+  { suffixes: ['webnic.cc'], registrar: /web commerce communications|webnic/i },
+  { suffixes: ['mijndomein.nl'], registrar: /mijndomein|metaregistrar/i },
+  { suffixes: ['bigrock.com'], registrar: /bigrock|public ?domain ?registry|pdr ltd/i },
 ]);
 
 /**
@@ -525,7 +609,9 @@ function registrarRunsNameservers(hosts, registrarName) {
 // held at another company is hosted there by its owner; on a pure registrar
 // default (domaincontrol.com, registrar-servers.com) the registry record of
 // the registrar is too often a reseller or sister brand to read that way.
-const HOSTING_COMPANY_DNS = Object.freeze(['namecheaphosting.com', 'siteground.net', 'dreamhost.com', 'bluehost.com', 'hostgator.com', 'ipage.com', '1and1.com', 'dns-parking.com']);
+// TransIP (2026-12-02): a Dutch web host whose nameservers its customers use
+// for names held anywhere (casinoactu.com: registry record at Register SPA).
+const HOSTING_COMPANY_DNS = Object.freeze(['namecheaphosting.com', 'siteground.net', 'dreamhost.com', 'bluehost.com', 'hostgator.com', 'ipage.com', '1and1.com', 'dns-parking.com', 'transip.net', 'transip.nl', 'transip.eu']);
 function hostingCompanyDns(hosts) {
   const list = (hosts || []).map(normalizeHost).filter(Boolean);
   return list.length > 0 && list.every(host => HOSTING_COMPANY_DNS.some(suffix => host === suffix || host.endsWith(`.${suffix}`)));
@@ -569,6 +655,19 @@ function learnedPlatformDecision(hosts, { dailyCount = 0, trailingCount = 0 } = 
   return { ...isLearnedPlatformCohort({ dailyCount, trailingCount }), shared: null };
 }
 
+// Seller nameserver domains added to the catalog after tapes were already
+// written with their rows classed 'other' (and so never selected as
+// departures). The ledger stage re-reads the stored tapes once for these alone
+// (server/sale-watch-ledger.js admitNewSellerOrigins). Bump `rule` when adding.
+const NEW_SELLER_ORIGINS = Object.freeze({ rule: 1, hosts: Object.freeze([
+  Object.freeze({ suffix: 'hugedomainsdns.com', provider: 'HugeDomains' }),
+  Object.freeze({ suffix: 'sedopark.net', provider: 'Sedo' }),
+  Object.freeze({ suffix: '4.cn', provider: '4.cn' }),
+  Object.freeze({ suffix: 'goldenname.com', provider: '4.cn' }),
+  Object.freeze({ suffix: 'daaz.org', provider: 'Daaz' }),
+  Object.freeze({ suffix: 'aftermarket.pl', provider: 'AfterMarket.pl' }),
+]) });
+
 module.exports = {
   CLASS_SELLER, CLASS_PARKING, CLASS_REGISTRAR, CLASS_HOSTING, CLASS_OTHER, CLASS_NONE,
   CLASS_PRIORITY,
@@ -582,4 +681,5 @@ module.exports = {
   isLearnedPlatformCohort,
   SHARED_HOSTING_BULK_THRESHOLD, sharedDnsClass, learnedPlatformDecision, destinationLabel,
   REGISTRAR_DNS_FAMILIES, registrarRunsNameservers, accountScopedDns, hostingCompanyDns,
+  NEW_SELLER_ORIGINS,
 };

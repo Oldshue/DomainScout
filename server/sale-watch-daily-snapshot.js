@@ -19,6 +19,13 @@ const REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 const BOOT_DELAY_MS = 15 * 1000;
 const STALE_MS = 30 * 60 * 1000;
 const BACKOFF_MS = Object.freeze([10000, 30000, 60000, 120000, 300000]);
+// A build pass that reached its deadline with rows still to read answers
+// { status: 'building', progress } (sale-watch-insights readDailyRowsIncremental).
+// That is progress, not a failure: the next pass starts after this pause and
+// continues where the last one stopped. Passes that read nothing this many
+// times in a row are a failure and go to the backoff.
+const CONTINUE_MS = 2000;
+const STALLED_PASSES = 3;
 
 function validSnapshot(s) {
   return !!(s && typeof s === 'object' && s.schema === ins.SNAPSHOT_SCHEMA && s.status === 'ready' && Array.isArray(s.rows)
@@ -59,9 +66,11 @@ async function writeSnapshotFile(file, snapshot) {
  * options.enrich(s)  optional -> Promise<snapshot> (e.g. verified extension counts)
  */
 function createDailySnapshotStore({ file, build, enrich = null, now = Date.now, setTimer = setTimeout, clearTimer = clearTimeout,
-  intervalMs = REFRESH_INTERVAL_MS, bootDelayMs = BOOT_DELAY_MS, backoffMs = BACKOFF_MS, log = console, onSuccess = null, checkName = 'daily-snapshot' } = {}) {
+  intervalMs = REFRESH_INTERVAL_MS, bootDelayMs = BOOT_DELAY_MS, backoffMs = BACKOFF_MS, continueMs = CONTINUE_MS, log = console, onSuccess = null, checkName = 'daily-snapshot', gate = null } = {}) {
   if (typeof build !== 'function') throw new Error('createDailySnapshotStore requires build()');
-  const state = { snapshot: null, loadedFrom: null, running: null, failures: 0, lastError: null, lastAttemptAt: null, lastSuccessAt: null, timer: null, interval: null };
+  const state = { snapshot: null, loadedFrom: null, running: null, failures: 0, lastError: null, lastAttemptAt: null, lastSuccessAt: null, timer: null, interval: null, building: null, stalledPasses: 0 };
+  // gate(fn): one build pass at a time across the windows of a set.
+  const runBuild = () => (typeof gate === 'function' ? gate(build) : build());
 
   function loadFromFile() {
     const s = file ? readSnapshotFile(file) : null;
@@ -85,11 +94,20 @@ function createDailySnapshotStore({ file, build, enrich = null, now = Date.now, 
     state.running = (async () => {
       await null;
       try {
-        let s = await build();
+        let s = await runBuild();
+        if (s && s.status === 'building') {
+          const p = s.progress || {};
+          state.stalledPasses = Number(p.read) > 0 ? 0 : state.stalledPasses + 1;
+          if (state.stalledPasses >= STALLED_PASSES) { state.stalledPasses = 0; throw new Error(`snapshot build is not advancing (${p.remaining} of ${p.rows} rows still to read)`); }
+          state.building = { rows: Number(p.rows) || 0, cached: Number(p.cached) || 0, remaining: Number(p.remaining) || 0, at: new Date(now()).toISOString() };
+          schedule(continueMs);
+          return { ok: false, reason, building: state.building };
+        }
         if (!s || s.status !== 'ready') throw new Error(s && s.status === 'pending' ? 'ledger pending' : 'snapshot build returned nothing');
         if (enrich) { try { s = (await enrich(s)) || s; } catch (error) { log.warn?.(`[SaleWatchSnapshot] enrich failed: ${error.message}`); } }
         if (!validSnapshot(s)) throw new Error('snapshot build returned an invalid snapshot');
         state.snapshot = s; state.loadedFrom = 'producer'; state.failures = 0; state.lastError = null; state.lastSuccessAt = new Date(now()).toISOString();
+        state.building = null; state.stalledPasses = 0;
         if (file) { try { await writeSnapshotFile(file, s); } catch (error) { log.warn?.(`[SaleWatchSnapshot] write failed: ${error.message}`); } }
         if (onSuccess) { try { onSuccess(reason); } catch (_) { /* a follower never fails this build */ } }
         return { ok: true, reason };
@@ -117,10 +135,16 @@ function createDailySnapshotStore({ file, build, enrich = null, now = Date.now, 
   function freshnessCheck() {
     const s = state.snapshot;
     const name = checkName;
-    if (!s) return { name, status: state.failures ? 'stale' : 'pending', detail: state.failures ? `no snapshot; ${state.failures} failed builds (${state.lastError})` : 'first snapshot building' };
+    // What a build in passes has read so far (cleared when it completes).
+    const b = state.building;
+    const progress = b ? `building: ${b.cached} of ${b.rows} rows read` : '';
+    if (!s) {
+      if (state.failures) return { name, status: 'stale', detail: `no snapshot; ${state.failures} failed builds (${state.lastError})${progress ? `; ${progress}` : ''}` };
+      return { name, status: 'pending', detail: progress ? `first snapshot ${progress}` : 'first snapshot building' };
+    }
     const ageMs = now() - Date.parse(s.generatedAt);
     const age = `${Math.round(ageMs / 60000)} min old`;
-    if (ageMs > STALE_MS) return { name, status: 'stale', detail: `snapshot ${age}${state.lastError ? `; last build failed: ${state.lastError}` : ''}` };
+    if (ageMs > STALE_MS) return { name, status: 'stale', detail: `snapshot ${age}${state.lastError ? `; last build failed: ${state.lastError}` : ''}${progress ? `; ${progress}` : ''}` };
     if (state.failures) return { name, status: 'degraded', detail: `snapshot ${age}; ${state.failures} failed builds (${state.lastError})` };
     return { name, status: 'ok', detail: `snapshot ${age}` };
   }
@@ -169,6 +193,15 @@ function createDailySnapshotSet({ dir = null, build, enrich = null, windows = in
   const primaryDays = windows[0];
   const stores = new Map();
   let chain = null;
+  // The longer windows build one pass at a time (they share the row cache, so
+  // two passes at once would read the same rows twice from the cold database).
+  // The primary window never waits: a slow or stuck longer build cannot delay it.
+  let busy = false;
+  const waiting = [];
+  const secondaryGate = (fn) => new Promise((resolve, reject) => {
+    const run = () => { busy = true; Promise.resolve().then(fn).then(resolve, reject).finally(() => { busy = false; const next = waiting.shift(); if (next) next(); }); };
+    if (!busy) run(); else waiting.push(run);
+  });
   function refreshSecondaries(reason) {
     if (chain) return chain;
     chain = (async () => {
@@ -190,6 +223,7 @@ function createDailySnapshotSet({ dir = null, build, enrich = null, windows = in
       file: dir ? path.join(dir, snapshotFileFor(days, primaryDays)) : null,
       build: () => build(days), enrich,
       onSuccess: days === primaryDays ? (reason) => { void refreshSecondaries(reason); } : null,
+      gate: days === primaryDays ? null : secondaryGate,
       checkName: days === primaryDays ? 'daily-snapshot' : `daily-snapshot-${days}d`,
     }));
   }
