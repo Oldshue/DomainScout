@@ -393,6 +393,77 @@ test('the same sale seen again by the departure lane is listed once; departure c
   assert.equal(out.window.completeness.daysMismatched, 0);
 });
 
+test('an edit of the registry record made while the listing was still up is not a sale; a later change, or a transfer, still is', async () => {
+  // 2026-12-02: five names of one owner got the same verification nameserver at 12:52 (a plain "last changed"),
+  // were seen listed that evening, unlisted after midnight, and were counted as five sales.
+  const names = ['aimcouncil.com', 'ajaxpay.com', 'realsale.com'];
+  const db = buildDb(names);
+  const w = world(db, { listings: Object.fromEntries(names.map(n => [n, OFFER])) });
+  const edited = at => ({ events: [{ action: 'registration', date: '2020-12-31T13:58:23Z' }, { action: 'last changed', date: iso(at) }, { action: 'expiration', date: '2027-04-21T19:46:02Z' }], statuses: [], registrar: 'GoDaddy.com, LLC', checkedAt: iso(at) });
+  await w.run(); // seen listed at T0
+  w.now = T0 + 2 * HOUR;
+  for (const n of names) w.listings[n] = GONE;
+  w.registry['aimcouncil.com'] = edited(T0 - 10 * HOUR);  // edited ten hours before it was seen listed
+  w.registry['ajaxpay.com'] = edited(T0 - 10 * HOUR);
+  w.registry['realsale.com'] = edited(T0 + HOUR);          // changed after it was last seen listed
+  await w.run();
+  w.now = T0 + 7 * HOUR;
+  const r = await w.run();
+  assert.deepEqual(sales(db).map(s => s.domain), ['realsale.com']);
+  assert.equal(r.flips.sold, 1);
+  assert.equal(flip(db, 'aimcouncil.com').status, 'pending-registry');
+  assert.equal(flip(db, 'aimcouncil.com').note, 'registry change is from before the name was last seen listed');
+  assert.equal(soldRows(db).length, 1);
+  // The registry is still read for 14 days: a change after the listing was seen is a sale then, dated the first unlisted sighting.
+  w.now = T0 + 2 * DAY;
+  w.registry['aimcouncil.com'] = edited(T0 + DAY);
+  await w.run();
+  assert.deepEqual(sales(db).map(s => s.domain), ['aimcouncil.com', 'realsale.com']);
+  assert.equal(sales(db)[0].day, dayOf(T0 + 2 * HOUR));
+  assert.equal(flip(db, 'ajaxpay.com').status, 'pending-registry');
+
+  // The pure rule.
+  const U = Date.parse('2026-12-02T00:34:35Z');
+  const L = Date.parse('2026-12-01T22:38:14Z');
+  const reg = { action: 'registration', date: '2025-04-21T19:46:02Z' };
+  const early = sweep.registryChange({ events: [reg, { action: 'last changed', date: '2026-12-01T12:52:09Z' }] }, U, { listedAtMs: L });
+  assert.deepEqual([early.changed, early.reason, early.date], [false, 'registry change is from before the name was last seen listed', '2026-12-01T12:52:09Z']);
+  assert.equal(sweep.registryChange({ events: [reg, { action: 'last changed', date: '2026-12-01T12:52:09Z' }] }, U).changed, true, 'with no listed time given the window alone decides, as before');
+  assert.equal(sweep.registryChange({ events: [reg, { action: 'last changed', date: '2026-12-01T23:00:00Z' }] }, U, { listedAtMs: L }).changed, true);
+  assert.equal(sweep.registryChange({ events: [reg, { action: 'transfer', date: '2026-11-29T10:00:00Z' }, { action: 'last changed', date: '2026-11-29T10:00:00Z' }] }, U, { listedAtMs: L }).event, 'transfer', 'a transfer counts anywhere in the window');
+});
+
+test('a sale already recorded on an edit made before the name was seen listed is withdrawn from the ledger and goes back to the registry watch', async () => {
+  const names = ['aimcouncil.com', 'realsale.com', 'transferred.com'];
+  const db = buildDb(names);
+  const listedAt = T0;
+  const firstUnlisted = T0 + 2 * HOUR;
+  const put = db.prepare(`INSERT INTO ${sweep.FLIPS_TABLE}(domain, status, listed_state, listed_at, first_unlisted_at, confirmed_at, lander_checked_at, registry_checked_at, registry_json, updated_at) VALUES (?, 'sold', 2, ?, ?, ?, ?, ?, ?, ?)`);
+  const saleRow = db.prepare(`INSERT INTO ${sweep.SALES_TABLE}(domain, day, ledger_id, found_at, evidence_json) VALUES (?, ?, ?, ?, '{}')`);
+  const record = (domain, registry) => {
+    const day = dayOf(firstUnlisted);
+    const id = ledger.writeLedgerRow(db, { domain, day, verdict: 'sold', classification: sweep.CLASSIFICATION, src: ledger.SRC_ASSESSMENT, now: firstUnlisted + 3 * HOUR });
+    saleRow.run(domain, day, id, firstUnlisted + 3 * HOUR);
+    put.run(domain, listedAt, firstUnlisted, firstUnlisted + 3 * HOUR, firstUnlisted + 3 * HOUR, firstUnlisted + 3 * HOUR, JSON.stringify(registry), firstUnlisted + 3 * HOUR);
+    db.prepare(`UPDATE ${sweep.TABLE} SET state = ${sweep.S_UNLISTED}, checked_at = ?, listed_at = ?, listed_state = 2 WHERE domain = ?`).run(firstUnlisted, listedAt, domain);
+  };
+  record('aimcouncil.com', { event: 'last changed', date: iso(listedAt - 10 * HOUR) });
+  record('realsale.com', { event: 'last changed', date: iso(listedAt + HOUR) });
+  record('transferred.com', { event: 'transfer', date: iso(listedAt - 2 * DAY) });
+  assert.equal(soldRows(db).length, 3);
+
+  const w = world(db, { listings: Object.fromEntries(names.map(n => [n, GONE])) });
+  w.now = firstUnlisted + 4 * HOUR;
+  const r = await w.run();
+  assert.equal(r.flips.retracted, 1);
+  assert.deepEqual(sales(db).map(s => s.domain), ['realsale.com', 'transferred.com']);
+  assert.deepEqual(soldRows(db).map(x => x.domain).sort(), ['realsale.com', 'transferred.com'], 'the ledger no longer lists it as sold');
+  assert.equal(sweep.listingSale(db, 'aimcouncil.com'), null);
+  assert.equal(flip(db, 'aimcouncil.com').status, 'pending-registry');
+  assert.equal(flip(db, 'realsale.com').status, 'sold');
+  assert.equal((await w.run()).flips.retracted, 0, 'once');
+});
+
 test('registryChange: window, transfer, renewal anniversary, new registration', () => {
   const at = Date.parse('2026-11-25T15:00:00Z');
   const ev = (action, date) => ({ action, date });

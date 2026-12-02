@@ -25,7 +25,13 @@
 //   3. it is still on Afternic nameservers (a name that left belongs to the
 //      departure lane);
 //   4. its registry record changed around the flip (a last-changed or transfer
-//      event from 10 days before to 3 days after the first unlisted sighting).
+//      event from 10 days before to 3 days after the first unlisted sighting),
+//      and, for a plain last-changed, not before this lane last saw the name
+//      listed: an edit made while the listing was still up did not close it. A
+//      transfer event counts anywhere in the window. (2026-12-02: five names of one
+//      owner, who had added the same verification nameserver to all of them at
+//      12:52, were seen listed at 22:38-23:32, unlisted after midnight, and
+//      counted as five sales on that 12:52 change.)
 // A name first seen unlisted is never a sale. A flip with no registry change is
 // not a sale (an owner can simply unlist); the registry is re-read for 14 days.
 // A name listed again cancels the flip. A blocked, failed or unreadable check
@@ -345,13 +351,22 @@ function registryChange(rdap, firstUnlistedAtMs, options = {}) {
   const lo = firstUnlistedAtMs - o.registryBeforeDays * DAY;
   const hi = firstUnlistedAtMs + o.registryAfterDays * DAY;
   const inWindow = date => { const t = Date.parse(date); return Number.isFinite(t) && t >= lo && t <= hi; };
+  // A plain "last changed" is any edit of the record (a nameserver added, a contact updated). The listing
+  // was seen up at listedAtMs: only an edit after that can be what closed it. A transfer event keeps the
+  // whole window.
+  const listedAt = Number.isFinite(Number(o.listedAtMs)) && Number(o.listedAtMs) > 0 ? Number(o.listedAtMs) : null;
+  const afterListed = date => listedAt == null || Date.parse(date) >= listedAt;
   const dated = kind => events.filter(e => eventKind(e.action) === kind && Number.isFinite(Date.parse(e.date))).map(e => e.date).sort();
   // A name registered inside the window is a new registration, not a sale.
   if (dated('registration').some(inWindow)) return { changed: false, event: 'registration', date: dated('registration').at(-1), reason: 'registered inside the window' };
   const transfer = dated('transfer').filter(inWindow).at(-1);
   if (transfer) return { changed: true, event: 'transfer', date: transfer, reason: null };
-  const changed = dated('lastchanged').filter(inWindow).at(-1);
-  if (!changed) return { changed: false, event: null, date: dated('lastchanged').at(-1) || null, reason: 'no registry change in the window' };
+  const changed = dated('lastchanged').filter(inWindow).filter(afterListed).at(-1);
+  if (!changed) {
+    const earlier = dated('lastchanged').filter(inWindow).at(-1);
+    if (earlier) return { changed: false, event: 'last changed', date: earlier, reason: 'registry change is from before the name was last seen listed' };
+    return { changed: false, event: null, date: dated('lastchanged').at(-1) || null, reason: 'no registry change in the window' };
+  }
   // The registry also stamps a record when it renews: a change on the
   // registration anniversary, with no transfer, says nothing about a sale.
   const changedMs = Date.parse(changed);
@@ -403,7 +418,7 @@ function saleDecision({ flip, lander, nameservers = null, rdap = null, nowMs }, 
   if (nameservers == null) return watchOver ? { status: 'closed', confirmed: true, note: 'no registry change in 14 days' } : { status: 'pending-registry', confirmed: true, note: 'nameservers unreadable' };
   if (!onProviderNameservers(nameservers)) return { status: 'left', confirmed: true, note: 'left Afternic nameservers' };
   if (!rdap) return watchOver ? { status: 'closed', confirmed: true, note: 'no registry change in 14 days' } : { status: 'pending-registry', confirmed: true };
-  const registry = registryChange(rdap, flip.first_unlisted_at, o);
+  const registry = registryChange(rdap, flip.first_unlisted_at, { ...o, listedAtMs: flip.listed_at });
   const summary = { event: registry.event, date: registry.date, reason: registry.reason, registrar: rdap.registrar || null, sourceUrl: rdap.sourceUrl || null, checkedAt: rdap.checkedAt || new Date(nowMs).toISOString(), error: rdap.error || null };
   if (!registry.changed) {
     if (rdap.error) return { status: watchOver ? 'closed' : 'pending-registry', confirmed: true, registry: summary, registryFailed: true, note: watchOver ? 'no registry change in 14 days' : 'registry unreadable' };
@@ -695,6 +710,39 @@ async function refreshListingUniverse(db, options = {}) {
 // ── flips ─────────────────────────────────────────────────────────────────
 
 /**
+ * Withdraws sales this lane recorded on a plain last-changed dated before the name was last seen listed
+ * (the rule until 2026-12-02 counted any change in the ten days before the unlisting). The ledger row
+ * and the lane's sale row are removed from sale_watch.db, and the flip goes back to waiting for a
+ * registry change: if the name was sold after all, a later change still makes it a sale within the 14
+ * days. Returns how many were withdrawn. Sold flips are few; the read is one index range.
+ */
+function retractEarlySales(db, ledgerDb, nowMs, options = {}) {
+  let sold;
+  try { sold = db.prepare(`SELECT domain, listed_at, registry_json FROM ${FLIPS_TABLE} WHERE status = 'sold' ORDER BY first_unlisted_at DESC LIMIT 2000`).all(); } catch (_) { return 0; }
+  const early = sold.filter(flip => {
+    const registry = parseJson(flip.registry_json, {}) || {};
+    const at = Date.parse(registry.date || '');
+    return registry.event === 'last changed' && Number.isFinite(at) && flip.listed_at && at < flip.listed_at;
+  });
+  if (!early.length) return 0;
+  const ledger = require('./sale-watch-ledger');
+  if (ledgerDb !== db) ensureListingSchema(ledgerDb);
+  const saleGet = ledgerDb.prepare(`SELECT ledger_id FROM ${SALES_TABLE} WHERE domain = ?`);
+  const saleDrop = ledgerDb.prepare(`DELETE FROM ${SALES_TABLE} WHERE domain = ?`);
+  const back = db.prepare(`UPDATE ${FLIPS_TABLE} SET status = 'pending-registry', note = ?, registry_checked_at = ?, updated_at = ? WHERE domain = ? AND status = 'sold'`);
+  let withdrawn = 0;
+  for (const flip of early) {
+    lockRetrySync(() => ledgerDb.transaction(() => {
+      const sale = saleGet.get(flip.domain);
+      if (sale && sale.ledger_id != null) { ledger.ensureLedgerSchema(ledgerDb); ledger.deleteLedgerRow(ledgerDb, sale.ledger_id); }
+      saleDrop.run(flip.domain);
+    }).immediate());
+    lockRetrySync(() => db.transaction(() => { withdrawn += Number(back.run('registry change is from before the name was last seen listed', nowMs, nowMs, flip.domain).changes) || 0; }).immediate());
+  }
+  return withdrawn;
+}
+
+/**
  * Follows the open flips: the second listing check, the nameserver check and
  * the registry read, then the sale decision. A sale is written to the Sale
  * Watch ledger (verdict 'sold', classification 'listing-closed') and to
@@ -709,8 +757,9 @@ async function processFlips(db, deps, options = {}) {
   const clock = typeof o.clock === 'function' ? o.clock : Date.now;
   const ledger = require('./sale-watch-ledger');
   const ledgerDb = o.ledgerDb || db;
-  const counts = { flips: 0, checked: 0, cancelled: 0, left: 0, closed: 0, sold: 0, registryReads: 0, registryFailed: 0 };
+  const counts = { flips: 0, checked: 0, cancelled: 0, left: 0, closed: 0, sold: 0, retracted: 0, registryReads: 0, registryFailed: 0 };
   const now0 = clock();
+  counts.retracted = retractEarlySales(db, ledgerDb, now0, o);
   const due = [];
   for (const status of ACTIVE_FLIPS) {
     const rows = db.prepare(`SELECT * FROM ${FLIPS_TABLE} WHERE status = ? ORDER BY first_unlisted_at LIMIT ?`).all(status, o.maxFlipsPerRun);
