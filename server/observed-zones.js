@@ -25,6 +25,7 @@ const { spawn } = require('node:child_process');
 const { PREFIX, getJson, putJson, restoreFile, captureZone } = require('./universe-snapshots');
 const { delegations } = require('./zone-ns-movement');
 const { TokenBucket } = require('./authoritative-dns');
+const { scanStores, openReadonlyDatabase, DEFAULT_BATCH_ROWS } = require('./observed-store-scan-thread');
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -261,64 +262,84 @@ const STORE_QUERIES = [
   ['zone_index.db', 'research_prefix_hits', "SELECT DISTINCT base_name || '.' || @tld AS name FROM research_prefix_hits WHERE tld IN (@tld, @dotTld)"],
 ];
 
-const isAbsentTable = error => /no such table/i.test(String(error?.message || ''));
-
-function openReadonlyDatabase(file) {
-  const Database = require('better-sqlite3');
-  const db = new Database(file, { readonly: true, fileMustExist: true });
-  db.pragma('busy_timeout = 10000');
-  return db;
-}
-
-// The scans are synchronous sqlite reads that take minutes on the production
-// volume. The worker's lease heartbeat runs on the same thread, and a lease
-// without a heartbeat for five minutes is reaped (SIGTERM), so the feeder
-// hands the thread back between rows at least every yieldMs (through a timer,
-// so due timers such as the heartbeat run before the scan continues).
-function createStoreFeeder({ dataDir, queries = STORE_QUERIES, openDatabase = openReadonlyDatabase, exists = fs.existsSync, yieldMs = 250, clock = Date.now } = {}) {
+// The scans are synchronous sqlite reads, and a single statement can run for
+// minutes on the production volume before it returns its first row (few
+// matches in a large cold table, or a DISTINCT that sorts first). Nothing can
+// yield inside such a statement. The capture process keeps its lease alive
+// with a heartbeat timer on the main thread, and a lease without a heartbeat
+// for five minutes is reaped (SIGTERM). Measured 2026-12-02: the worker was
+// killed after 5.5 minutes in the roster phase with no name queried. So by
+// default the scans run on a worker thread
+// (server/observed-store-scan-thread.js) and the main thread only receives
+// row batches. A thread that fails or exits before it finishes is a feeder
+// error; the names it already sent are kept.
+//
+// With `thread: false`, or when a caller injects `openDatabase` or `exists`
+// (functions cannot cross to a thread), the same scan runs on the calling
+// thread and hands it back between rows at least every yieldMs (through a
+// timer, so due timers run before the scan continues). That path cannot yield
+// inside a statement.
+function createStoreFeeder({ dataDir, queries = STORE_QUERIES, openDatabase, exists, thread = !openDatabase && !exists, batchRows = DEFAULT_BATCH_ROWS, createWorker = defaultStoreScanWorker, yieldMs = 250, clock = Date.now } = {}) {
   return {
     name: 'stores',
     async collect({ tld }) {
       const names = new Set();
       const freshAt = new Map();
-      const detail = {};
-      const absent = [];
-      const errors = [];
-      let yieldedAt = clock();
-      const byFile = new Map();
-      for (const [file, label, sql] of queries) {
-        if (!byFile.has(file)) byFile.set(file, []);
-        byFile.get(file).push([label, sql]);
+      const onRows = (label, rows) => {
+        for (const [name, at] of rows) {
+          names.add(name);
+          if (at !== undefined && at !== null) freshAt.set(name, Number(at));
+        }
+      };
+      let scan;
+      try {
+        if (thread) scan = await scanStoresOnThread({ dataDir, queries, tld, batchRows, createWorker, onRows });
+        else {
+          let yieldedAt = clock();
+          const afterRow = () => {
+            if (clock() - yieldedAt < yieldMs) return null;
+            return new Promise(resolve => setTimeout(resolve, 0)).then(() => { yieldedAt = clock(); });
+          };
+          scan = await scanStores({ dataDir, queries, tld, openDatabase: openDatabase || openReadonlyDatabase, exists: exists || fs.existsSync, onRows, batchRows, afterRow });
+        }
+      } catch (error) {
+        return { names, freshAt, detail: {}, absent: [], status: 'error', error: `${thread ? 'store scan thread' : 'store scan'}: ${error.message}` };
       }
-      for (const [file, list] of byFile) {
-        const full = path.join(dataDir, file);
-        if (!exists(full)) { for (const [label] of list) { detail[label] = 'absent'; absent.push(label); } continue; }
-        let db;
-        try {
-          db = openDatabase(full);
-          for (const [label, sql] of list) {
-            try {
-              let count = 0;
-              for (const row of db.prepare(sql).iterate({ like: `%.${tld}`, tld, dotTld: '.' + tld })) {
-                names.add(row.name);
-                if (row.at !== undefined && row.at !== null) freshAt.set(row.name, Number(row.at));
-                count += 1;
-                if (clock() - yieldedAt >= yieldMs) { await new Promise(resolve => setTimeout(resolve, 0)); yieldedAt = clock(); }
-              }
-              detail[label] = count;
-            } catch (error) {
-              if (isAbsentTable(error)) { detail[label] = 'absent'; absent.push(label); }
-              else { detail[label] = `error: ${error.message}`; errors.push(`${label}: ${error.message}`); }
-            }
-          }
-        } catch (error) {
-          for (const [label] of list) detail[label] = `error: ${error.message}`;
-          errors.push(`${file}: ${error.message}`);
-        } finally { try { db?.close(); } catch (_) {} }
-      }
+      const { detail, absent, errors } = scan;
       return { names, freshAt, detail, absent, status: errors.length ? 'error' : 'ok', error: errors.length ? errors.join('; ') : null };
     },
   };
+}
+
+function defaultStoreScanWorker(file, options) {
+  const { Worker } = require('node:worker_threads');
+  return new Worker(file, options);
+}
+
+// Runs the scan on a worker thread and settles exactly once: resolved by the
+// thread's `done` message, rejected by its `error` event, by an exit before
+// `done`, or by a failure to start it.
+function scanStoresOnThread({ dataDir, queries, tld, batchRows, createWorker, onRows }) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let worker = null;
+    const settle = (fn, value) => { if (settled) return; settled = true; fn(value); };
+    const fail = error => { settle(reject, error instanceof Error ? error : new Error(String(error))); };
+    try {
+      worker = createWorker(path.join(__dirname, 'observed-store-scan-thread.js'), { workerData: { dataDir, queries, tld, batchRows } });
+      worker.on('message', message => {
+        if (settled) return;
+        if (message?.type === 'rows') {
+          try { onRows(message.label, message.rows || []); }
+          catch (error) { fail(error); try { worker.terminate?.(); } catch (_) {} }
+        } else if (message?.type === 'done') {
+          settle(resolve, { detail: message.detail || {}, absent: message.absent || [], errors: message.errors || [] });
+        }
+      });
+      worker.on('error', fail);
+      worker.on('exit', code => fail(new Error(`exited with code ${code} before finishing`)));
+    } catch (error) { fail(error); }
+  });
 }
 
 // URL (or bare host) -> the registrable name directly under `tld`, or null.

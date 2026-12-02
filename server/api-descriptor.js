@@ -175,6 +175,14 @@ const ENDPOINTS = [
     response: 'JSON { tld, expectedDay, running, health } where health is null before the first capture. 400 for a TLD that is not configured, 401 without a valid token.',
   },
   {
+    path: '/api/universe/ct/replay',
+    summary: 'Token-gated operator route for the Certificate Transparency log tail (server/ct-launches.js). The tail keeps only its current position in each log, so entries it moved past without recording are gone unless that index range is read again. POST queues ranges to read again: JSON body { ranges: [{ log, start, end }], reason } where `log` is the name or id of a log the tail follows and the range is [start, end) in that log\'s entry index. The tail reads queued ranges beside the live logs, at its own modest rate and only while no live log is behind; names already recorded are duplicates, so nothing is stored twice. GET reports every range and how far it has been read. The same report appears under liveSites.ctLaunches.replay in GET /api/universe/health.',
+    params: [
+      { name: 'token', type: 'string', required: false, description: 'Import token (also accepted via the x-domainscout-token header); must match DOMAINSCOUT_UNIVERSE_IMPORT_TOKEN or DOMAINSCOUT_AGENT_TOKEN.' },
+    ],
+    response: 'GET: JSON { ranges: [{ id, name, start, end, position, remaining, entries, parseErrors, domains, launches, errors, lastError, startedAt, updatedAt, completedAt }], pending, remaining }. POST: 202 JSON { queued, duplicates, replay }; 400 for an unknown log or an invalid range; 401 without a valid token.',
+  },
+  {
     path: '/api/universe/themes',
     summary: 'Serves the vendored theme-convergence engine (independence-breadth scoring with single-actor-kit collapse) precomputed from the cloud registration-universe tapes, or (source=sales) from the Sale Watch likely-sale ledger.',
     params: [
@@ -525,6 +533,7 @@ const ASKS = {
   "/api/universe/ns-movement/import": "Operator write. Not for reading.",
   "/api/universe/observed/run": "Operator trigger. Not for reading.",
   "/api/universe/observed/status": "Operator status of one observed extension.",
+  "/api/universe/ct/replay": "Operator route: read a past stretch of a certificate log again. Not for reading.",
   "/api/universe/themes": "Themes many independent people are registering or building names around, rising against the span before.",
   "/api/domainlab/daily": "Words counted in each day's new registrations.",
   "/api/domainlab/trending": "Words trending in newly registered names right now.",

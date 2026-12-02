@@ -860,3 +860,38 @@ test('an off-market likely sale with no transfer record and no detected site is 
   assert.ok(found.entries.some(e => e.domain === 'matrixinference.com'), 'and found by a search for the word in its name');
   db.close();
 });
+
+test('while the window still needs its walks, the full pass writes the waiting dirty rows first, longest waiting first', async () => {
+  const db = buildDb();
+  // Departures outside the 30-day window, named so that domain order is the reverse of how long each has waited.
+  const names = ['aaa-newest.com', 'mmm-middle.com', 'zzz-oldest.com'];
+  for (const name of names) insert(db, name, '2026-08-15');
+  insert(db, 'window.com', '2026-10-26');
+  store.ensureAssessmentSchema(db);
+  const since = { 'zzz-oldest.com': '2026-10-01T00:00:00.000Z', 'mmm-middle.com': '2026-10-10T00:00:00.000Z', 'aaa-newest.com': '2026-10-20T00:00:00.000Z', 'window.com': '2026-10-27T00:00:00.000Z' };
+  for (const [domain, at] of Object.entries(since)) db.prepare('UPDATE sale_watch_assessments SET dirty = 1, dirty_since = ? WHERE domain = ?').run(at, domain);
+  const plan = db.prepare(`EXPLAIN QUERY PLAN SELECT a.domain FROM sale_watch_assessments a INDEXED BY idx_sale_watch_assessments_dirty_since
+    WHERE a.dirty = 1 AND a.dirty_since IS NOT NULL AND (a.dirty_since, a.domain) > ('', '') ORDER BY a.dirty_since, a.domain LIMIT 5`).all().map(r => r.detail).join(' | ');
+  assert.ok(!/TEMP B-TREE/i.test(plan), `the oldest-first list is read in index order, no sort: ${plan}`);
+
+  // A pass that can write only two rows writes the two that waited longest, whatever their names.
+  const partial = await store.ensureStoredAssessments(db, { now: NOW, batch: 1, limit: 2 });
+  assert.equal(partial.phases[0].phase, 'assess-dirty-oldest');
+  const dirty = () => db.prepare('SELECT domain FROM sale_watch_assessments WHERE dirty = 1 ORDER BY domain').all().map(r => r.domain);
+  assert.deepEqual(dirty(), ['aaa-newest.com', 'window.com']);
+
+  // The window-only stage keeps to the window; the next full pass finishes the rest.
+  const windowOnly = await store.ensureStoredAssessments(db, { now: NOW, windowOnly: true });
+  assert.ok(!windowOnly.phases.some(p => p.phase === 'assess-dirty-oldest'));
+  assert.deepEqual(dirty(), ['aaa-newest.com']);
+  const full = await store.ensureStoredAssessments(db, { now: NOW });
+  assert.deepEqual(dirty(), []);
+  assert.equal(full.complete, true);
+
+  // Once the window is steady the pass is the dirty list alone, as before.
+  db.prepare("UPDATE sale_watch_assessments SET dirty = 1, dirty_since = '2026-10-28T00:00:00.000Z' WHERE domain = 'zzz-oldest.com'").run();
+  const steady = await store.ensureStoredAssessments(db, { now: NOW });
+  assert.ok(!steady.phases.some(p => ['assess-dirty-oldest', 'assess-window'].includes(p.phase)), `steady pass: ${steady.phases.map(p => p.phase)}`);
+  assert.deepEqual(dirty(), []);
+  db.close();
+});

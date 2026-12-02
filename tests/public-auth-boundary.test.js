@@ -226,6 +226,7 @@ test('shared token path list contains every token-admitted universe POST', () =>
   assert.deepEqual([...UNIVERSE_TOKEN_POST_PATHS].sort(), [
     '/api/universe/import',
     '/api/universe/observed/run',
+    '/api/universe/ct/replay',
     '/api/universe/ns-movement/import',
     '/api/universe/pull',
     '/api/universe/summary/import',
@@ -233,6 +234,10 @@ test('shared token path list contains every token-admitted universe POST', () =>
 });
 
 for (const [label, token] of [['import token', AUTH_ENV.DOMAINSCOUT_UNIVERSE_IMPORT_TOKEN], ['agent token', AUTH_ENV.DOMAINSCOUT_AGENT_TOKEN]]) {
+  test(`POST /api/universe/ct/replay is admitted by requireAuth with the ${label}`, () => {
+    const out = runRequireAuth(AUTH_ENV, { path: '/api/universe/ct/replay', token });
+    assert.equal(out.next, true);
+  });
   test(`POST /api/universe/observed/run?tld=si is admitted by requireAuth with the ${label}`, () => {
     const out = runRequireAuth(AUTH_ENV, { path: '/api/universe/observed/run', query: { tld: 'si' }, token });
     assert.equal(out.next, true);

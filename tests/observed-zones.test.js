@@ -329,6 +329,130 @@ test('store feeder hands the thread back during a long scan, so the worker lease
 });
 
 // ── Common Crawl web graph ──────────────────────────────────────────────────
+test('store feeder scans on a worker thread by default, so the capture process main thread stays free', async t => {
+  const Database = require('better-sqlite3');
+  const { Worker } = require('node:worker_threads');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'observed-store-thread-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const d = new Database(path.join(dir, 'domains.db'));
+  d.exec('CREATE TABLE domains (domain TEXT)');
+  const insert = d.prepare('INSERT INTO domains VALUES (?)');
+  d.transaction(() => { for (let i = 0; i < 2500; i += 1) { insert.run(`n${i}.ai`); insert.run(`n${i}.com`); } insert.run('n0.ai'); })();
+  d.close();
+
+  // Default options: nothing injected, so the scan must go through a Worker.
+  const plain = await oz.createStoreFeeder({ dataDir: dir }).collect({ tld: 'ai' });
+  assert.equal(plain.names.size, 2500);
+  assert.equal(plain.detail.domains, 2501, 'detail counts rows, the name set dedupes');
+  assert.equal(plain.error, null);
+
+  // Same scan with the worker observed: thread id, message sizes, and a
+  // main-thread timer that must tick while collect is pending.
+  const workers = [];
+  const batches = [];
+  let ticks = 0;
+  let pending = true;
+  const ticker = setInterval(() => { if (pending) ticks += 1; }, 1);
+  t.after(() => clearInterval(ticker));
+  const feeder = oz.createStoreFeeder({
+    dataDir: dir, batchRows: 1000,
+    createWorker: (file, options) => {
+      const worker = new Worker(file, options);
+      workers.push({ file, threadId: worker.threadId, data: options.workerData });
+      worker.on('message', message => { if (message.type === 'rows') batches.push(message.rows.length); });
+      return worker;
+    },
+  });
+  const result = await feeder.collect({ tld: 'ai' });
+  pending = false;
+  assert.equal(workers.length, 1, 'one worker thread ran the scan');
+  assert.equal(path.basename(workers[0].file), 'observed-store-scan-thread.js');
+  assert.ok(workers[0].threadId > 0, 'a real thread, not the main one');
+  assert.deepEqual(Object.keys(workers[0].data).sort(), ['batchRows', 'dataDir', 'queries', 'tld']);
+  assert.deepEqual(batches, [1000, 1000, 501], 'rows cross in bounded batches');
+  assert.equal(result.names.size, 2500);
+  assert.equal(result.names.has('n2499.ai'), true);
+  assert.equal(result.names.has('n0.com'), false);
+  assert.equal(result.freshAt.size, 0);
+  assert.equal(result.detail.domains, 2501);
+  assert.equal(result.detail.sibling_tld_status, 'absent', 'a missing table is absent');
+  assert.equal(result.detail.cctld_taken_idx, 'absent');
+  assert.equal(result.detail.sale_watch_candidates, 'absent', 'a missing database is absent');
+  assert.equal(result.detail.ct_first_seen, 'absent');
+  assert.equal(result.detail.research_prefix_hits, 'absent');
+  assert.deepEqual([...result.absent].sort(), oz.STORE_QUERIES.map(q => q[1]).filter(label => label !== 'domains').sort());
+  assert.equal(result.status, 'ok');
+  assert.equal(result.error, null);
+  assert.ok(ticks >= 1, `a main-thread timer ran ${ticks} times while the thread scanned`);
+});
+
+test('store feeder: a real read failure on the worker thread is the feeder error, and first-seen times cross the thread', async t => {
+  const Database = require('better-sqlite3');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'observed-store-thread-err-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, 'universe', 'ct'), { recursive: true });
+  const db = new Database(path.join(dir, 'universe', 'ct', 'launches.db'));
+  db.exec("CREATE TABLE first_seen (domain TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID; INSERT INTO first_seen VALUES ('alpha.ai', 1796083200000), ('beta.io', 2);");
+  db.close();
+  fs.writeFileSync(path.join(dir, 'domains.db'), 'this is not a sqlite database, only some text long enough to be read as a header'.repeat(4));
+  const result = await oz.createStoreFeeder({ dataDir: dir }).collect({ tld: 'ai' });
+  assert.deepEqual([...result.names], ['alpha.ai']);
+  assert.equal(result.freshAt.get('alpha.ai'), 1796083200000);
+  assert.equal(result.detail.ct_first_seen, 1);
+  assert.equal(result.status, 'error');
+  assert.match(result.error, /not a database/);
+  assert.match(String(result.detail.domains), /^error: /);
+});
+
+test('store feeder: a worker thread that fails or exits before it finishes is a feeder error that keeps the names already received', async () => {
+  const { EventEmitter } = require('node:events');
+  const fake = script => () => { const worker = new EventEmitter(); setImmediate(() => script(worker)); return worker; };
+  const rows = { type: 'rows', label: 'domains', rows: [['kept.ai', null], ['seen.ai', 5]] };
+
+  const crashed = await oz.createStoreFeeder({ dataDir: '/data', createWorker: fake(worker => {
+    worker.emit('message', rows);
+    worker.emit('error', new Error('out of memory'));
+    worker.emit('exit', 1);
+    worker.emit('message', { type: 'done', detail: { domains: 2 }, absent: [], errors: [] });
+  }) }).collect({ tld: 'ai' });
+  assert.deepEqual([...crashed.names].sort(), ['kept.ai', 'seen.ai']);
+  assert.equal(crashed.freshAt.get('seen.ai'), 5);
+  assert.equal(crashed.status, 'error');
+  assert.equal(crashed.error, 'store scan thread: out of memory');
+  assert.deepEqual(crashed.detail, {});
+  assert.deepEqual(crashed.absent, []);
+
+  for (const code of [1, 0]) {
+    const exited = await oz.createStoreFeeder({ dataDir: '/data', createWorker: fake(worker => worker.emit('exit', code)) }).collect({ tld: 'ai' });
+    assert.equal(exited.status, 'error');
+    assert.equal(exited.error, `store scan thread: exited with code ${code} before finishing`);
+  }
+
+  const unstartable = await oz.createStoreFeeder({ dataDir: '/data', createWorker: () => { throw new Error('no threads here'); } }).collect({ tld: 'ai' });
+  assert.equal(unstartable.error, 'store scan thread: no threads here');
+
+  // An exit after `done` is the normal end and changes nothing.
+  const finished = await oz.createStoreFeeder({ dataDir: '/data', createWorker: fake(worker => {
+    worker.emit('message', rows);
+    worker.emit('message', { type: 'done', detail: { domains: 2 }, absent: ['site_evidence'], errors: [] });
+    worker.emit('exit', 0);
+  }) }).collect({ tld: 'ai' });
+  assert.equal(finished.status, 'ok');
+  assert.equal(finished.error, null);
+  assert.deepEqual(finished.detail, { domains: 2 });
+  assert.deepEqual(finished.absent, ['site_evidence']);
+
+  // Recorded on the roster like any feeder failure; the capture goes on.
+  const roster = oz.emptyRoster('ai');
+  const logged = [];
+  const report = await oz.runFeeders(roster, [oz.createStoreFeeder({ dataDir: '/data', createWorker: fake(worker => { worker.emit('message', rows); worker.emit('error', new Error('boom')); }) })], { day: '2026-12-02', now: () => new Date('2026-12-02T00:00:00Z'), log: { error: line => logged.push(line) } });
+  assert.equal(report.stores.status, 'error');
+  assert.equal(report.stores.error, 'store scan thread: boom');
+  assert.equal(report.stores.added, 2);
+  assert.equal(roster.names.has('kept.ai'), true);
+  assert.equal(logged.length, 1);
+});
+
 const ccConfig = extra => ({ ccDataBase: 'https://cc.test', ccGraphs: 2, ccLookbackMonths: 12, ccRetries: 2, ccBackoffMs: 10, ccBackoffMaxMs: 120000, ccTimeoutMs: 5000, ...extra });
 const ccQuiet = { error() {} };
 const vertices = keys => zlib.gzipSync(keys.map((key, i) => `${i}\t${key}\t1`).join('\n') + '\n');

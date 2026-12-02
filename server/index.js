@@ -9615,6 +9615,7 @@ const ctLiveStatus = async () => {
   ctLiveCache = { at: Date.now(), value };
   return value;
 };
+ctLaunches.registerCtReplayRoutes(app, { dataDir: DATA_BASE_PATH, jsonBody: express.json({ limit: '64kb' }) });
 if (ctLaunchSupervisor.enabled) {
   setTimeout(() => { if (ctLaunchSupervisor.start()) console.log('[CtLaunches] near-live CT launch detector started'); }, 20_000).unref();
 } else {

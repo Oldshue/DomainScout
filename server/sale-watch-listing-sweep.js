@@ -601,12 +601,18 @@ async function refreshListingUniverse(db, options = {}) {
   const write = db.transaction((rows, uday) => { for (const name of rows) upsert.run(name, uday); });
   const flush = (rows, uday) => lockRetry('universe', () => write.immediate(rows, uday));
   const put = async (name, uday) => { buffer.push(name); names += 1; if (buffer.length >= 2000) { const rows = buffer; buffer = []; await flush(rows, uday); await pause(); } };
+  // Which observed capture (snapshot object) each observed zone of the loaded day was read from.
+  let observedRuns = {};
+  let reread = false;
   const finish = async (day, source, zones, failed) => {
     if (buffer.length) { const rows = buffer; buffer = []; await flush(rows, dayNumber(day)); }
+    // A zone read a second time offered names the day already held: the day's names are counted, not added up.
+    if (reread) names = db.prepare(`SELECT COUNT(*) AS n FROM ${TABLE} WHERE uday = ?`).get(dayNumber(day)).n;
     metaSet('universe_day', day);
     metaSet('universe_names', names);
     metaSet('universe_source', source);
     metaSet('universe_zones', JSON.stringify(zones));
+    metaSet('universe_observed_runs', JSON.stringify(observedRuns));
     metaSet('universe_failed_zones', JSON.stringify(failed));
     metaSet('universe_refreshed_at', new Date(clock()).toISOString());
     return { refreshed: true, day, names, source, zones: zones.length, failed };
@@ -645,7 +651,7 @@ async function refreshListingUniverse(db, options = {}) {
             const run = await snapshots.getJson(store, `${prefix}/observed/${tld}/latest.json`);
             const snapshot = run && run.complete && run.receipt && run.receipt.snapshot;
             // A capture more than three days behind is not this day's zone: its names stay as they are.
-            if (snapshot && /^\d{4}-\d{2}-\d{2}$/.test(run.day || '') && dayNumber(capture.day) - dayNumber(run.day) <= 3) extra.push({ tld, snapshot, observedDay: run.day });
+            if (snapshot && /^\d{4}-\d{2}-\d{2}$/.test(run.day || '') && dayNumber(capture.day) - dayNumber(run.day) <= 3) extra.push({ tld, snapshot, observedDay: run.day, observedRun: String(snapshot.key || snapshot.sha256 || run.runId || run.day) });
             else observedMissing.push({ zone: tld, error: snapshot ? `latest observed day ${run.day}` : 'no complete observed capture' });
           } catch (error) { observedMissing.push({ zone: tld, error: String(error && error.message || error).slice(0, 200) }); }
         }
@@ -662,6 +668,14 @@ async function refreshListingUniverse(db, options = {}) {
   // joins the same day: only the zones still missing are read.
   const loaded = new Set(have && have >= newest ? parseJson(metaGet('universe_zones'), []) : []);
   if (have && have >= newest) {
+    // An observed zone captured again since it was loaded (2026-12-01: .ai was loaded from a capture of a
+    // 36,000-name roster, then captured over 847,000) is read again: the names it adds join the same day.
+    observedRuns = parseJson(metaGet('universe_observed_runs'), {}) || {};
+    if (capture && capture.day === have) {
+      for (const zone of capture.zones) {
+        if (zone && zone.observedRun && loaded.has(zone.tld) && observedRuns[zone.tld] !== zone.observedRun) { loaded.delete(zone.tld); reread = true; }
+      }
+    }
     const late = capture && capture.day === have ? capture.zones.filter(zone => zone && zone.tld && zone.snapshot && (!wanted || wanted.has(zone.tld)) && !loaded.has(zone.tld)) : [];
     if (!late.length) { if (capture) metaSet('universe_error', null); return { refreshed: false, reason: 'current', day: have }; }
     names = Number(metaGet('universe_names')) || 0;
@@ -686,6 +700,7 @@ async function refreshListingUniverse(db, options = {}) {
           if (entry.ns.some(host => own.has(host))) await put(entry.name, uday);
         }
         zones.push(zone.tld);
+        if (zone.observedRun) observedRuns[zone.tld] = zone.observedRun;
       } catch (error) { added -= 1; failed.push({ zone: zone.tld, error: String(error && error.message || error).slice(0, 200) }); }
     }
     // A capture whose zones could not be read is not a universe day.

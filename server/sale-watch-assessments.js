@@ -690,6 +690,22 @@ function storedQueueSelect(db, where, order, columns = '') {
     WHERE ${where} ORDER BY ${order} LIMIT @take`);
 }
 
+// The dirty rows that carry a dirty_since, longest waiting first, from the
+// partial dirty_since index (binds @since, @domain, @take). 2026-12-02: the
+// only dirty walks were in domain order from the start of the alphabet and
+// came after the window walks, which take hours while a VERSION rebuild is
+// under way; a pass that ended early (a deploy, a busy database) never
+// reached the later names, so rows dirtied on 11-28 were still waiting four
+// days later while the count grew to 245,000.
+function oldestDirtySelect(db) {
+  return db.prepare(`SELECT a.domain AS domain, a.dirty_since AS since,
+      CASE WHEN c.domain IS NOT NULL AND ${noEvidenceSql('c')} THEN 1 ELSE 0 END AS noev
+    FROM ${TABLE} a INDEXED BY idx_${TABLE}_dirty_since LEFT JOIN sale_watch_candidates c ON c.domain = a.domain
+    WHERE a.dirty = 1 AND a.dirty_since IS NOT NULL AND (a.dirty_since, a.domain) > (@since, @domain)
+    ORDER BY a.dirty_since, a.domain LIMIT @take`);
+}
+const oldestDirtyQueue = db => ({ initial: { since: '', domain: '' }, cursorOf: k => ({ since: k.since, domain: k.domain }), select: oldestDirtySelect(db) });
+
 // Walks one keyset-ordered queue in `batch`-row transactions, yielding between them.
 async function drainQueue(db, { select, cursorOf, initial, now, batch, limit, onBatch, onProgress, onCursor = null, phase, totals, log = null, onSlice = null, sliceRows = DEFAULT_SLICE_ROWS }) {
   let cursor = initial;
@@ -839,7 +855,10 @@ function steadyWindowListSql() {
 
 /**
  * The stored-assessment pass, run by the indexer worker after the search pass.
- *   1. the current window FIRST: every candidate departing within
+ *   0. full pass only, unless the window is steady (below): the dirty rows
+ *      already waiting, longest waiting first (assess-dirty-oldest), so no
+ *      row waits behind the full pass's own window walks;
+ *   1. the current window: every candidate departing within
  *      `windowDays` (default 30) with no clean VERSION assessment (missing,
  *      dirty or older VERSION), newest exit_observed_day first, then records
  *      the window marker. Needs no seeding (LEFT JOIN). Once the marker is on
@@ -873,8 +892,7 @@ async function ensureStoredAssessments(db, {
     totals.slices = (totals.slices || 0) + 1;
     await drainQueue(db, {
       ...common, onSlice: null, limit: Math.min(max, totals.examined + Math.min(SLICE_DIRTY_ROWS, slice)),
-      phase: 'assess-dirty-slice', initial: { domain: '' }, cursorOf: k => ({ domain: k.domain }),
-      select: storedQueueSelect(db, 'a.dirty = 1 AND a.domain > @domain', 'a.domain'),
+      phase: 'assess-dirty-slice', ...oldestDirtyQueue(db),
     });
     if (onSlice) await onSlice();
   };
@@ -884,6 +902,17 @@ async function ensureStoredAssessments(db, {
   if (Number.isFinite(wDays) && wDays >= 1) {
     const from = dayMinus(nowDate.toISOString().slice(0, 10), wDays);
     steady = windowSteady(db, from);
+  }
+  if (!steady && !windowOnly) {
+    // 0. While the window still needs its walks (a VERSION rebuild, or a dirty
+    // share above the marker's bound), the full pass writes the rows already
+    // waiting before it walks anything, longest waiting first. They are
+    // listed from the dirty index, so this reads no candidate it does not
+    // write; the walks that follow then find those rows current. The
+    // window-only stage ahead of it is left as it is: the current window
+    // first, newest departure first. Between slices only the caller's work
+    // runs (the walk itself is the dirty drain).
+    await drainQueue(db, { ...common, onSlice, phase: 'assess-dirty-oldest', ...oldestDirtyQueue(db) });
   }
   if (steady) {
     // Steady state: the window work is exactly the dirty rows departing inside

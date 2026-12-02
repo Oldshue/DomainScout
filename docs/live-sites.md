@@ -89,12 +89,16 @@ The daily stage only sees a name once the next CZDS zone diff lands. The CT laun
 
 `DOMAINSCOUT_CT_LOGS` overrides the set. It takes a comma-separated list of `rfc6962:<url>`, `static:<url>` or a description substring.
 
-**Tailing.** The tailer starts at the current tree head (no historical replay). Each log's next index is persisted in `<dataDir>/universe/ct/positions.json` (at most every 2 s, and on stop), so a restart resumes where it left off. If a log falls more than `DOMAINSCOUT_CT_MAX_LAG` entries behind (default 1,000,000), the tailer skips to the head and raises an alert. Limits on request rate:
+**Tailing.** The tailer starts at the current tree head and does not go back by itself (a past range is read again only on request, see Replay below). Each log's next index is persisted in `<dataDir>/universe/ct/positions.json` (at most every 2 s, and on stop), so a restart resumes where it left off. If a log falls more than `DOMAINSCOUT_CT_MAX_LAG` entries behind (default 1,000,000), the tailer skips to the head and raises an alert. Limits on request rate:
 
 - Requests per log are paced by `DOMAINSCOUT_CT_REQUEST_INTERVAL_MS` (default 100; RFC 6962 logs return small batches, so this pacing is what bounds catch-up) and `DOMAINSCOUT_CT_MAX_ENTRIES_PER_SEC` (default 1500; at 400 a busy Google log could not catch up after downtime).
 - Batches are `DOMAINSCOUT_CT_BATCH` entries (default 256) or one tile.
 - A log that is caught up is polled every `DOMAINSCOUT_CT_POLL_MS` (default 10 s).
 - Errors back off exponentially (`DOMAINSCOUT_CT_BACKOFF_MS` 5 s up to `DOMAINSCOUT_CT_BACKOFF_MAX_MS` 5 min), and `Retry-After` is honoured.
+
+**Replay.** The tailer keeps only its current position in each log, so entries it moved past without recording are gone unless that range is read again. `POST /api/universe/ct/replay` (operator token) with `{ "ranges": [{ "log": "<log name or id>", "start": N, "end": M }], "reason": "..." }` queues the ranges `[start, end)`; `GET` on the same path, and `liveSites.ctLaunches.replay` in `/api/universe/health`, report how far each has been read. The tailer reads queued ranges through the same code as live entries, so a name already recorded is a duplicate and nothing is stored twice. It reads them at `DOMAINSCOUT_CT_REPLAY_ENTRIES_PER_SEC` (default 300) and only while no live log is behind; progress is kept in `<dataDir>/universe/ct/replay-progress.json` and survives a restart. Evidence times of replayed names are the time of the replay; a launch still carries its certificate's own time. Each tailer start logs every log's position, which is how the range of a past window is found.
+
+A slice of entries in which most cannot be read is a fault of the process or the log, not what the log holds: the position stays where it is, the log reports the error and the entries are read again (live tail and replay alike). On 2026-12-01 a build whose name reduction threw on every entry counted them as parse errors and moved on for six minutes; that range was replayed.
 
 **Parsing.** Certificates and precertificates (from `extra_data` or the tile's `pre_certificate`) are parsed with `node:crypto` `X509Certificate`. A minimal DER walker is the fallback for TBS-only input. DNS SANs are reduced to registrable domains: wildcards and subdomains collapse, IP literals are dropped, and common ccTLD second levels such as `co.uk` count as suffixes. The final label check is the observed-zones `registrableName` helper.
 
