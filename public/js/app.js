@@ -3309,7 +3309,7 @@ const app = {
   // Search box: one or more words (spaces or commas). A name is listed when it
   // contains any of them, so "inference compute" finds both kinds at once.
   _saleWatchWords() {
-    const words = String(this._saleWatchQuery || '').toLowerCase().split(/[\s,]+/).filter(w => /^[a-z0-9-]{2,40}$/.test(w));
+    const words = String(this._saleWatchQuery || '').toLowerCase().split(/[\s,]+/).filter(w => /^[a-z0-9-]{2,40}(\.[a-z0-9-]{2,24}){0,2}$/.test(w)); // a word, or a whole name with its extension
     return [...new Set(words)].slice(0, 6);
   },
 
@@ -3430,10 +3430,12 @@ const app = {
 
   // What the evidence says happened, in a few words (every listed name is a sale).
   _saleWatchWhy(row) {
+    // "Left Afternic" when the marketplace is known, "Left its seller" when it is not.
+    const left = row.origin ? `Left ${row.origin}` : 'Left its seller';
     const what = ({
-      'transferred-and-built': 'Left its seller, changed registrar and runs a site', 'likely-sale': 'Left its seller and is no longer for sale',
+      'transferred-and-built': `${left}, changed registrar and runs a site`, 'likely-sale': `${left} and is no longer for sale`,
       'listing-closed': 'Listing closed at Afternic, registry record changed',
-    })[row.classification] || 'Left its seller and runs a site';
+    })[row.classification] || `${left} and runs a site`;
     return row.dest ? `${what} · now at ${row.dest}` : what;
   },
 

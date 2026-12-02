@@ -77,6 +77,13 @@ test('reproduction: a seller departure with no transfer record and no site is in
     assert.deepEqual(names(hit), ['matrixinference.com'], `q=${q}`);
   }
   assert.deepEqual(names(read(db, { verdict: 'all', q: 'infer' })), [], 'whole words only');
+  // A name with digits stores only its dictionary word; typed whole (with or without the extension) it is still found.
+  insertCandidate(db, departure('pay018.com', 8));
+  insertCandidate(db, departure('payday.com', 8));
+  store.storeAssessmentsSync(db, { now: NOW });
+  assert.deepEqual(names(read(db, { verdict: 'all', q: 'pay018' })), ['pay018.com']);
+  assert.deepEqual(names(read(db, { verdict: 'all', q: 'pay018.com' })), ['pay018.com']);
+  assert.deepEqual(names(read(db, { verdict: 'all', q: 'matrixinference.com' })), ['matrixinference.com']);
   db.close();
 });
 
@@ -137,6 +144,10 @@ test('the ledger holds every stored verdict at once: sold, lead, unknown, portfo
   const sold = read(db, { verdict: 'sold' });
   assert.deepEqual(names(sold), ['modalinference.com']);
   assert.deepEqual(sold.window.totals, all.window.totals);
+  // A sold row names the marketplace it left, read from the seller nameservers its candidate keeps.
+  const soldRow = sold.days.flatMap(d => d.rows)[0];
+  assert.equal(soldRow.origin, 'Afternic');
+  assert.equal(soldRow.dest, 'example-host.net');
 
   // q=inference: names with the word, never site wording, sold first within a day.
   const found = read(db, { verdict: 'all', q: 'inference' });

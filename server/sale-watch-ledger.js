@@ -647,8 +647,30 @@ function searchIds(db, { q, fromN, toN }) {
     const parts = ledgerWords(`${words[0]}.com`).split(' ').filter(Boolean);
     if (parts.length > 1) { words = parts; ids = run(parts); }
   }
+  if (!ids.length) {
+    // A whole name typed ("pay018", "studio57.com"): its stored words are only
+    // its dictionary words ("pay", "studio"), so no word search finds it. Read
+    // the name itself from the assessment store (primary-key range on domain).
+    const exact = exactNameIds(db, q, fromN, toN);
+    if (exact.length) return { ids: exact, words, capped: false };
+  }
   const capped = ids.length > SEARCH_CAP;
   return { ids: capped ? ids.slice(0, SEARCH_CAP) : ids, words, capped };
+}
+
+/** Ledger ids, newest first, of the names whose label (or whole name, when an extension was typed) is exactly q. */
+function exactNameIds(db, q, fromN, toN) {
+  const m = /^([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)((?:\.[a-z0-9-]+)+)?$/.exec(String(q || '').trim().toLowerCase());
+  if (!m) return [];
+  let rows;
+  try {
+    rows = m[2]
+      ? db.prepare('SELECT ledger_id AS id FROM sale_watch_assessments WHERE domain = ? AND ledger_id IS NOT NULL').all(m[0])
+      : db.prepare('SELECT ledger_id AS id FROM sale_watch_assessments WHERE domain >= ? AND domain < ? AND ledger_id IS NOT NULL LIMIT 200').all(`${m[1]}.`, `${m[1]}/`);
+  } catch (_) { return []; }
+  const lo = fromN * DAY_SPAN;
+  const hi = (toN + 1) * DAY_SPAN;
+  return rows.map(r => Number(r.id)).filter(id => id >= lo && id < hi).sort((x, y) => y - x);
 }
 
 /**
@@ -670,6 +692,13 @@ function readLedgerDaily(db, query = {}) {
   try { versionOf = db.prepare('SELECT version FROM sale_watch_assessments WHERE domain = ?'); } catch (_) { return out; }
   const current = require('./sale-watch-evidence').VERSION;
   const listing = require('./sale-watch-listing-sweep');
+  // The marketplace a sold name left, named from the seller nameservers its candidate row keeps (one keyed read per sold row on the page).
+  let sellerOf = null;
+  try { sellerOf = db.prepare("SELECT json_extract(evidence_json, '$.sellerNameservers') AS ns FROM sale_watch_candidates WHERE domain = ?"); } catch (_) { sellerOf = null; }
+  const originOf = domain => {
+    if (!sellerOf) return null;
+    try { const hosts = JSON.parse((sellerOf.get(domain) || {}).ns || '[]'); return Array.isArray(hosts) && hosts.length ? require('./nameserver-classes').destinationLabel(hosts) : null; } catch (_) { return null; }
+  };
   let held = 0;
   for (const d of out.days) {
     if (!Array.isArray(d.rows)) continue;
@@ -679,6 +708,7 @@ function readLedgerDaily(db, query = {}) {
       const closed = listing.listingSale(db, row.domain);
       if (row.classification === listing.CLASSIFICATION) {
         if (closed) { row.reason = closed.reason; row.evidence = closed.evidence; }
+        row.origin = 'Afternic';
         return true;
       }
       // The same sale seen again when the buyer later repoints the name: listed once, on the day its listing closed.
@@ -686,7 +716,7 @@ function readLedgerDaily(db, query = {}) {
       // The ledger is for sales nobody reported; a reported sale stored before that rule is never listed.
       if (row.classification === 'reported-sale') return false;
       const stored = versionOf.get(row.domain);
-      if (!stored || stored.version === current) return true;
+      if (!stored || stored.version === current) { row.origin = originOf(row.domain); return true; }
       held += 1;
       return false;
     });
