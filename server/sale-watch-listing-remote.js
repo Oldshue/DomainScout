@@ -12,7 +12,7 @@
 //   POST /api/sale-watch/listing-sweep/lease    { worker, count, concurrency? }
 //     the next batch of the pass (a lease). The shared cursor moves past it at
 //     once, so the in-cloud sweep and every worker read different names.
-//   POST /api/sale-watch/listing-sweep/results  { worker, leaseId, results: [{ domain, state, code }], claim?, concurrency? }
+//   POST /api/sale-watch/listing-sweep/results  { worker, leaseId, results: [{ domain, state, code }], control?, claim?, concurrency? }
 //     what the worker read, saved by the same function the in-cloud sweep uses
 //     (sale-watch-listing-sweep.js applyListingResults). `claim` asks for the
 //     next lease in the same request.
@@ -41,7 +41,7 @@ function workerName(value) {
 function remoteExchange(db, request = {}) {
   const out = {};
   const common = { worker: request.worker, concurrency: request.concurrency };
-  if (request.report) out.report = sweep.applyListingResults(db, { ...common, leaseId: request.report.leaseId, results: request.report.results });
+  if (request.report) out.report = sweep.applyListingResults(db, { ...common, leaseId: request.report.leaseId, results: request.report.results, control: request.report.control });
   if (request.claim) out.lease = sweep.claimListingBatch(db, { ...common, count: request.claim });
   return out;
 }
@@ -84,12 +84,16 @@ function registerListingSweepRemoteRoutes(app, { runJob, ready = () => {}, enabl
     const leaseId = Number(body.leaseId);
     if (!Number.isSafeInteger(leaseId) || leaseId <= 0) return res.status(400).json({ error: 'leaseId: the id the lease was handed out with' });
     if (!Array.isArray(body.results) || body.results.length > sweep.DEFAULTS.maxLease) return res.status(400).json({ error: `results: an array of at most ${sweep.DEFAULTS.maxLease} { domain, state, code }` });
+    const entry = r => ({ domain: r.domain, state: typeof r.state === 'string' ? r.state.slice(0, 16) : 'unknown', code: typeof r.code === 'string' && r.code ? r.code.slice(0, 64) : null });
     const results = [];
     for (const r of body.results) {
       if (!r || typeof r.domain !== 'string' || r.domain.length > 253) return res.status(400).json({ error: 'results: every entry needs a domain' });
-      results.push({ domain: r.domain, state: typeof r.state === 'string' ? r.state.slice(0, 16) : 'unknown', code: typeof r.code === 'string' && r.code ? r.code.slice(0, 64) : null });
+      results.push(entry(r));
     }
-    const request = { worker, report: { leaseId, results }, concurrency: concurrency(body.concurrency) };
+    // The worker's reads of the control names its lease carried (names stored as listed): how a report from
+    // an address the front answers "not listed" for everything is recognised and refused.
+    const control = (Array.isArray(body.control) ? body.control.slice(0, 64) : []).filter(r => r && typeof r.domain === 'string' && r.domain.length <= 253).map(entry);
+    const request = { worker, report: { leaseId, results, control }, concurrency: concurrency(body.concurrency) };
     if (body.claim) request.claim = count(body.claim);
     return exchange(res, request, result => {
       const report = result.report || { ok: false, error: 'no report' };

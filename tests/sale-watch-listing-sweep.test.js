@@ -57,7 +57,7 @@ function world(db, { listings = {}, nameservers = {}, registry = {} } = {}) {
   };
   w.client = client;
   w.run = (extra = {}) => sweep.runListingSweep(db, {
-    client, clock: () => w.now, budgetMs: 1, passIntervalMs: 0, confirmGapMs: 4 * HOUR, sleep: async () => {},
+    client, clock: () => w.now, budgetMs: 1, passIntervalMs: 0, confirmGapMs: 4 * HOUR, sleep: async () => {}, controlNames: 0,
     resolveNs: async domain => (domain in w.nameservers ? w.nameservers[domain] : AFTERNIC),
     inspectRdap: async domain => { w.rdapReads.push(domain); return w.registry[domain] || { events: [], statuses: [], checkedAt: iso(w.now) }; },
     ...extra,
@@ -421,7 +421,7 @@ test('a pass starts at most once per interval, saves its cursor, and reports nam
   const db = buildDb(names);
   const w = world(db, { listings: Object.fromEntries(names.map(n => [n, OFFER])) });
   // A budget that ends after the first batch: the cursor is saved mid-pass.
-  const first = await sweep.runListingSweep(db, { client: w.client, clock: () => T0 + (w.asked.length >= 10 ? 10 * 60000 : 0), budgetMs: 60000, batch: 10, sleep: async () => {} });
+  const first = await sweep.runListingSweep(db, { client: w.client, clock: () => T0 + (w.asked.length >= 10 ? 10 * 60000 : 0), budgetMs: 60000, batch: 10, controlNames: 0, sleep: async () => {} });
   assert.equal(first.passCompleted, false);
   assert.equal(first.cursor, 'walk09.com');
   w.now = T0 + 20 * 60000;

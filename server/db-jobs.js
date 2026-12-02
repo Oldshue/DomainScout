@@ -62,6 +62,9 @@ const JOBS = {
       db = new Database(args.saleWatchDbPath);
       db.pragma('busy_timeout = 30000');
       require('./sale-watch-reconstruction').configureSaleWatchDb(db);
+      // One-off: undo the reads of 2026-12-01/02 made while the front answered one worker "not listed" for everything.
+      const repaired = sweep.repairDegradedReads(listingDb);
+      if (repaired) console.log(`[SaleWatchListingSweep] repair ${JSON.stringify(repaired)}`);
       const result = await sweep.runListingSweep(listingDb, {
         ledgerDb: db,
         budgetMs: args.budgetMs, concurrency: args.concurrency,

@@ -60,7 +60,7 @@ function cloud(db, t) {
     halve() { this.concurrency = Math.max(1, Math.floor(this.concurrency / 2)); return this.concurrency; }, recover() { return this.concurrency; }, close() {},
   };
   const run = (extra = {}) => sweep.runListingSweep(db, {
-    client, clock: () => t.now, budgetMs: 1, sleep: async () => {}, confirmGapMs: HOUR,
+    client, clock: () => t.now, budgetMs: 1, sleep: async () => {}, confirmGapMs: HOUR, controlNames: 0,
     resolveNs: async () => AFTERNIC, inspectRdap: async domain => (t.registry && t.registry[domain]) || { events: [], statuses: [], checkedAt: iso(t.now) }, ...extra,
   });
   return { asked, run, client };
@@ -303,7 +303,7 @@ test('the lane reports its remote workers (who, last seen, names a minute) and t
   }
   sweep.recordRun(db, { perMinute: 18000, unknownCodes: {} }, now);
   const status = sweep.listingSweepStatus(db, now);
-  assert.deepEqual(status.remoteWorkers, [{ worker: 'mini', lastSeenAt: iso(now), namesPerMinute: 1500, names: 3000, concurrency: 240, blocked: false, active: true }]);
+  assert.deepEqual(status.remoteWorkers, [{ worker: 'mini', lastSeenAt: iso(now), namesPerMinute: 1500, names: 3000, concurrency: 240, blocked: false, degraded: false, active: true }]);
   assert.equal(status.cloudNamesPerMinute, 18000);
   assert.equal(status.namesPerMinute, 19500);
   const check = at => freshness.evaluateFreshness({ now: iso(at), listingSweep: sweep.listingSweepStatus(db, at) }, { now: iso(at) }).checks.find(c => c.name === 'listing-sweep');
@@ -437,7 +437,7 @@ test('the endpoints are token-protected like the other agent writes, parse their
   assert.doesNotMatch(fs.readFileSync(path.join(__dirname, '..', 'server', 'sale-watch-listing-remote.js'), 'utf8'), /require\('better-sqlite3'\)/);
   // One implementation: the in-cloud sweep saves through the same two functions the endpoints use.
   const source = fs.readFileSync(path.join(__dirname, '..', 'server', 'sale-watch-listing-sweep.js'), 'utf8');
-  const run = source.slice(source.indexOf('async function runListingSweep'), source.indexOf('function recordRun'));
+  const run = source.slice(source.indexOf('async function runListingSweep'), source.indexOf('// ── repair of 2026-12-02'));
   assert.match(run, /claimListingBatch\(db/);
   assert.match(run, /applyListingResults\(db/);
   assert.doesNotMatch(run, /db\.prepare\(|UPDATE |INSERT /);
@@ -464,13 +464,13 @@ test('an exchange runs in a child process with its own connection; the report re
     const got = [...a.result.lease.names, ...b.result.lease.names].sort();
     assert.deepEqual(got, [...names].sort(), 'two exchanges at once are two leases, never one shared answer');
     // 1,500 results are well past what a command line holds.
-    const results = answers(a.result.lease.names, GONE);
+    const results = answers(a.result.lease.names, GONE).map((r, i) => (i % 3 ? r : { domain: r.domain, ...BUY }));
     assert.ok(JSON.stringify(results).length > 80000);
     const done = await run({ worker: 'mini', report: { leaseId: a.result.lease.leaseId, results }, claim: 10 });
     assert.equal(done.ok, true, done.error);
     assert.equal(done.result.report.checked, 1500);
     assert.equal(done.result.lease.draining, true);
-    assert.equal(listing.prepare(`SELECT COUNT(*) AS n FROM ${sweep.TABLE} WHERE state = ${sweep.S_UNLISTED}`).get().n, 1500);
+    assert.equal(listing.prepare(`SELECT COUNT(*) AS n FROM ${sweep.TABLE} WHERE state = ${sweep.S_UNLISTED}`).get().n, 1000);
     assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM ${sweep.TABLE} WHERE state = ${sweep.S_UNLISTED}`).get().n, 0, 'nothing is written to sale_watch.db');
 
     // sale_watch.db held by a writer for as long as it likes (the probe wave's ingest): the pass does not wait.
@@ -491,6 +491,154 @@ test('an exchange runs in a child process with its own connection; the report re
   }
 });
 
+// ── degraded answers ──────────────────────────────────────────────────────
+
+test('an address the front answers "not listed" for everything is recognised by its control names: nothing it reports is saved', async () => {
+  const names = seq(400);
+  const db = buildDb(names);
+  const t = { now: T0, listings: Object.fromEntries(names.map(n => [n, BUY])) };
+  const c = cloud(db, t);
+  await c.run(); // pass 1, in the cloud: every name listed
+  const before = db.prepare(`SELECT * FROM ${sweep.TABLE} ORDER BY domain`).all();
+
+  // Pass 2: the lease carries control names, stored as listed, from elsewhere in the universe.
+  t.now = T0 + 2 * HOUR;
+  const clock = () => t.now;
+  const lease = sweep.claimListingBatch(db, { worker: 'mini', count: 200, clock, random: () => 0.99 });
+  assert.equal(lease.control.length, sweep.DEFAULTS.controlNames);
+  assert.ok(lease.control.every(name => row(db, name).state === sweep.S_BUY_NOW));
+  // The worker's address is degraded: every name, and every control name, reads "not listed".
+  const degraded = sweep.applyListingResults(db, { worker: 'mini', leaseId: lease.leaseId, results: answers(lease.names, GONE), control: answers(lease.control, GONE), clock });
+  assert.equal(degraded.ok, true);
+  assert.equal(degraded.blocked, true);
+  assert.equal(degraded.degraded, true);
+  assert.deepEqual(degraded.control, { read: 16, unlisted: 16 });
+  assert.deepEqual(db.prepare(`SELECT * FROM ${sweep.TABLE} ORDER BY domain`).all(), before, 'no state changed');
+  assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM ${sweep.FLIPS_TABLE}`).get().n, 0, 'no flip opened');
+  assert.equal(meta(db, 'cursor'), '', 'the names were handed back');
+  const status = sweep.listingSweepStatus(db, t.now);
+  assert.equal(status.remoteWorkers[0].degraded, true);
+  assert.equal(status.blocked, null, 'the lane itself is not blocked: the cloud reads on');
+  sweep.recordRun(db, { perMinute: 15000, unknownCodes: {} }, t.now);
+  const check = freshness.evaluateFreshness({ now: iso(t.now), listingSweep: sweep.listingSweepStatus(db, t.now) }, { now: iso(t.now) }).checks.find(x => x.name === 'listing-sweep');
+  assert.match(check.detail, /\(cloud 15000 \+ mini 0 degraded\)/);
+  // Until it reads truthfully again the worker gets a small lease.
+  const probe = sweep.claimListingBatch(db, { worker: 'mini', count: 200, clock });
+  assert.equal(probe.names.length, sweep.DEFAULTS.blockedLease);
+
+  // A real mass unlisting is not mistaken for it: the lease's names read "not listed", the control names still listed.
+  const real = sweep.applyListingResults(db, { worker: 'mini', leaseId: probe.leaseId, results: answers(probe.names, GONE), control: answers(probe.control, BUY), clock });
+  assert.equal(real.blocked, false);
+  assert.equal(real.opened, 100, 'every one of them opens a flip; the cloud decides each on its second check');
+  assert.equal(sweep.listingSweepStatus(db, t.now).remoteWorkers[0].degraded, false);
+
+  // One or two control names really unlisted since they were stored changes nothing; an unreadable or unknown control name does not count.
+  const next = sweep.claimListingBatch(db, { worker: 'mini', count: 50, clock });
+  const control = answers(next.control, BUY);
+  control[0] = { domain: control[0].domain, ...GONE };
+  control[1] = { domain: control[1].domain, ...GONE };
+  control[2] = { domain: control[2].domain, state: 'unknown', code: null };
+  control.push({ domain: 'not-in-the-universe.com', ...GONE }, { domain: probe.names[0], ...GONE }, { domain: control[0].domain, ...GONE }); // not in the universe, not stored as listed, named twice
+  const fine = sweep.applyListingResults(db, { worker: 'mini', leaseId: next.leaseId, results: answers(next.names, BUY), control, clock });
+  assert.equal(fine.blocked, false);
+  assert.equal(fine.checked, 50);
+});
+
+test('with no control to read (nothing stored as listed yet) a report that is nearly all "not listed" is refused', () => {
+  const names = seq(300);
+  const db = buildDb(names);
+  const clock = () => T0;
+  const first = sweep.claimListingBatch(db, { worker: 'mini', count: 100, clock });
+  assert.deepEqual(first.control, [], 'a universe never read has no listed name to offer');
+  const all = sweep.applyListingResults(db, { worker: 'mini', leaseId: first.leaseId, results: answers(first.names, GONE), clock });
+  assert.equal(all.degraded, true);
+  assert.equal(row(db, 'name000.com').state, sweep.S_UNSEEN);
+  sweep.claimListingBatch(db, { worker: 'office', count: 100, clock }); // the first hundred again
+  const second = sweep.claimListingBatch(db, { worker: 'office', count: 100, clock });
+  // The usual mix (a third not listed) is taken.
+  const mixed = sweep.applyListingResults(db, { worker: 'office', leaseId: second.leaseId, results: answers(second.names, BUY).map((r, i) => (i % 3 ? r : { domain: r.domain, ...GONE })), clock });
+  assert.equal(mixed.blocked, false);
+  assert.equal(mixed.checked, 100);
+});
+
+test('the in-cloud sweep refuses its own degraded answers the same way and reports it in health', async () => {
+  const names = seq(120);
+  const db = buildDb(names);
+  const t = { now: T0, listings: Object.fromEntries(names.map(n => [n, OFFER])) };
+  const c = cloud(db, t);
+  await c.run({ controlNames: 16 });
+  const before = db.prepare(`SELECT * FROM ${sweep.TABLE} ORDER BY domain`).all();
+  t.now = T0 + 3 * HOUR;
+  for (const n of names) t.listings[n] = { ...GONE, status: 307 };
+  const run = await c.run({ controlNames: 16 });
+  assert.equal(run.blocked, true);
+  assert.equal(run.checked, 0);
+  assert.equal(run.opened, 0);
+  assert.equal(run.blockedBatches, sweep.DEFAULTS.maxBlockedBatches);
+  assert.deepEqual(db.prepare(`SELECT * FROM ${sweep.TABLE} ORDER BY domain`).all(), before);
+  assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM ${sweep.FLIPS_TABLE}`).get().n, 0);
+  sweep.recordRun(db, run, t.now);
+  const status = sweep.listingSweepStatus(db, t.now);
+  assert.match(status.blocked.reason, /^answers degraded/);
+  assert.deepEqual(status.blocked.control, { read: 16, unlisted: 16 });
+  const check = freshness.evaluateFreshness({ now: iso(t.now), listingSweep: status }, { now: iso(t.now) }).checks.find(x => x.name === 'listing-sweep');
+  assert.equal(check.status, 'degraded');
+  assert.match(check.detail, /^blocked: answers degraded/);
+  // The front answers truthfully again: the same names are read and saved.
+  t.now = T0 + 4 * HOUR;
+  for (const n of names) t.listings[n] = OFFER;
+  t.listings['name050.com'] = GONE;
+  const clean = await c.run({ controlNames: 16 });
+  assert.equal(clean.blocked, false);
+  assert.equal(clean.opened, 1);
+  assert.equal(sweep.listingSweepStatus(db, t.now).blocked, null);
+});
+
+test('the repair of 2026-12-02 undoes every "not listed" read of the degraded window and nothing else', () => {
+  const db = buildDb([]);
+  const uday = Math.floor(T0 / DAY);
+  const FROM = Date.parse('2026-12-01T23:30:00Z');
+  const TO = Date.parse('2026-12-02T00:34:00Z');
+  const put = db.prepare(`INSERT INTO ${sweep.TABLE}(domain, uday, state, checked_at, listed_at, listed_state) VALUES (?, ${uday}, ?, ?, ?, ?)`);
+  const listedAt = Date.parse('2026-12-01T19:30:00Z');
+  put.run('was-listed-buy.com', sweep.S_UNLISTED, FROM + HOUR / 2, listedAt, sweep.S_BUY_NOW);     // listed at 19:30, "not listed" in the window, flip open
+  put.run('was-listed-offer.com', sweep.S_UNLISTED, TO - 1000, listedAt, sweep.S_MAKE_OFFER);
+  put.run('never-seen.com', sweep.S_UNLISTED, FROM + 1000, null, null);                              // first read was in the window
+  put.run('unlisted-before.com', sweep.S_UNLISTED, FROM - 1000, null, null);                         // read by the cloud before: stands
+  put.run('unlisted-after.com', sweep.S_UNLISTED, TO + 1000, null, null);                            // read by the cloud after the worker stopped: stands
+  put.run('listed-in-window.com', sweep.S_MAKE_OFFER, FROM + 5000, FROM + 5000, sweep.S_MAKE_OFFER); // a degraded answer never says listed: stands
+  put.run('unread.com', sweep.S_UNSEEN, 0, null, null);
+  const flipPut = db.prepare(`INSERT INTO ${sweep.FLIPS_TABLE}(domain, status, listed_state, listed_at, first_unlisted_at, confirmed_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`);
+  flipPut.run('was-listed-buy.com', 'pending-confirm', sweep.S_BUY_NOW, listedAt, FROM + HOUR / 2, null, FROM + HOUR / 2);
+  flipPut.run('was-listed-offer.com', 'pending-confirm', sweep.S_MAKE_OFFER, listedAt, TO - 1000, null, TO - 1000);
+  flipPut.run('real-later.com', 'pending-confirm', sweep.S_BUY_NOW, listedAt, TO + HOUR, null, TO + HOUR);
+  flipPut.run('real-earlier.com', 'pending-registry', sweep.S_BUY_NOW, listedAt, FROM - HOUR, FROM, FROM);
+  const set = db.prepare(`INSERT INTO ${sweep.META_TABLE}(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`);
+  set.run('pass_completed_at', '2026-12-02T00:31:34.209Z');
+  set.run('last_pass', JSON.stringify({ names: 5130106 }));
+  set.run('cursor', '8therapy.com');
+
+  const done = sweep.repairDegradedReads(db, { chunk: 2, clock: () => TO + HOUR });
+  assert.deepEqual(done, { relisted: 2, unseen: 1, flipsDeleted: 2, passCleared: true });
+  assert.deepEqual(row(db, 'was-listed-buy.com'), { domain: 'was-listed-buy.com', uday, state: sweep.S_BUY_NOW, checked_at: listedAt, listed_at: listedAt, listed_state: sweep.S_BUY_NOW });
+  assert.equal(row(db, 'was-listed-offer.com').state, sweep.S_MAKE_OFFER);
+  assert.deepEqual(row(db, 'never-seen.com'), { domain: 'never-seen.com', uday, state: sweep.S_UNSEEN, checked_at: 0, listed_at: null, listed_state: null });
+  assert.equal(row(db, 'unlisted-before.com').state, sweep.S_UNLISTED);
+  assert.equal(row(db, 'unlisted-after.com').state, sweep.S_UNLISTED);
+  assert.equal(row(db, 'listed-in-window.com').state, sweep.S_MAKE_OFFER);
+  assert.deepEqual(db.prepare(`SELECT domain FROM ${sweep.FLIPS_TABLE} ORDER BY domain`).all().map(r => r.domain), ['real-earlier.com', 'real-later.com']);
+  assert.equal(meta(db, 'pass_completed_at'), null);
+  assert.equal(meta(db, 'cursor'), '8therapy.com', 'the pass under way goes on');
+  const status = sweep.listingSweepStatus(db, TO + HOUR);
+  assert.equal(status.lastFullPassAt, null, 'the pass that completed on degraded answers is not a pass');
+  assert.equal(status.lastPass, null);
+  assert.equal(status.repair.relisted, 2);
+  // Once.
+  db.prepare(`UPDATE ${sweep.TABLE} SET state = ${sweep.S_UNLISTED}, checked_at = ? WHERE domain = 'unread.com'`).run(FROM + 10);
+  assert.equal(sweep.repairDegradedReads(db), null);
+  assert.equal(row(db, 'unread.com').state, sweep.S_UNLISTED);
+});
+
 // ── the lane's own database ───────────────────────────────────────────────
 
 test('the lane keeps its tables in its own database: moved out of sale_watch.db once, with the pass exactly where it was', async () => {
@@ -506,7 +654,7 @@ test('the lane keeps its tables in its own database: moved out of sale_watch.db 
     await before.run({ zones: null });
     t.now = T0 + 2 * HOUR;
     t.listings['name005.com'] = GONE;
-    await sweep.runListingSweep(old, { client: before.client, clock: () => t.now + (before.asked.length >= 54 ? 10 * MIN : 0), budgetMs: 60000, batch: 10, zones: null, sleep: async () => {} });
+    await sweep.runListingSweep(old, { client: before.client, clock: () => t.now + (before.asked.length >= 54 ? 10 * MIN : 0), budgetMs: 60000, batch: 10, zones: null, controlNames: 0, sleep: async () => {} });
     assert.equal(meta(old, 'cursor'), 'name008.com');
     assert.equal(flip(old, 'name005.com').status, 'pending-confirm');
 
@@ -642,6 +790,7 @@ test('the worker loops lease, check, report until told to stop, and backs off wh
   let calls = 0;
   let outages = 0;
   let readInPass = 0;
+  let controlHanded = 0;
   const seenToken = new Set();
   const fetchThrough = async (url, init) => {
     calls += 1;
@@ -653,6 +802,7 @@ test('the worker loops lease, check, report until told to stop, and backs off wh
     const text = await res.text();
     // The pass is done: the worker is told to stop (it still reads whatever it had already taken of the next pass).
     if (text.includes('"passCompleted":true') && !signal.aborted) { signal.aborted = true; readInPass = checked.length; }
+    try { const lease = JSON.parse(text).lease; if (lease && Array.isArray(lease.control)) controlHanded += lease.control.length; } catch (_) { /* not a lease */ }
     return new Response(text, { status: res.status, headers: { 'Content-Type': 'application/json' } });
   };
   const naps = [];
@@ -667,7 +817,9 @@ test('the worker loops lease, check, report until told to stop, and backs off wh
     assert.ok(lines.some(l => /next try in 60 s/.test(l)), 'the server\'s own retry time is honoured');
     assert.deepEqual([...seenToken], ['t'.repeat(32)]);
     // Every name of the pass was read once, by this worker, and saved by the cloud.
-    assert.equal(new Set(checked.slice(0, readInPass)).size, readInPass, 'no name is read twice in a pass');
+    const repeats = readInPass - new Set(checked.slice(0, readInPass)).size;
+    assert.ok(repeats <= controlHanded, `no name of the pass is read twice (only control names are read again: ${repeats} repeats, ${controlHanded} control names handed out)`);
+    assert.ok(controlHanded > 0, 'leases carry control names once listed names are known');
     const status = sweep.listingSweepStatus(db);
     assert.equal(status.lastPass.names + status.lastPass.abandoned, 1200);
     assert.deepEqual(Object.keys(status.lastPass.workers), ['test-mini']);
@@ -679,6 +831,86 @@ test('the worker loops lease, check, report until told to stop, and backs off wh
     assert.equal(row(db, 'name007.com').state, sweep.S_UNSEEN, 'an unverified code saves nothing');
     assert.equal(status.remoteWorkers[0].worker, 'test-mini');
   } finally { await s.close(); }
+});
+
+test('a worker answered "not listed" for everything stops, comes back slower, and never returns to the level that caused it', async () => {
+  const { runWorker } = await import('../bin/listing-sweep-worker.mjs');
+  const names = seq(3000);
+  const db = buildDb(names);
+  // The cloud has read the universe once: every name listed.
+  const t = { now: Date.now() - HOUR, listings: Object.fromEntries(names.map(n => [n, BUY])) };
+  await cloud(db, t).run();
+  const before = db.prepare(`SELECT COUNT(*) AS n FROM ${sweep.TABLE} WHERE state = ${sweep.S_BUY_NOW}`).get().n;
+  assert.equal(before, 3000);
+  const s = await serve(db);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'listing-worker-state-'));
+  const stateFile = path.join(dir, 'state.json');
+  let limit = 0;
+  let truthful = true;
+  const client = {
+    get concurrency() { return limit; }, front: { addresses: ['192.0.2.1'], servername: 'x' },
+    limit(n) { limit = n; return n; },
+    async ensureFront() { return this.front; },
+    // Above 100 connections the front answers this address "not listed" for every name.
+    async check() { if (limit > 100) truthful = false; return truthful ? { ...BUY, status: 307 } : { ...GONE, status: 307 }; },
+    recover() {}, ease() {}, halve() {}, close() {},
+  };
+  const signal = { aborted: false };
+  const lines = [];
+  let ahead = 0;
+  const levels = [];
+  try {
+    const totals = await runWorker({ url: s.base, token: 't'.repeat(32), name: 'mini', concurrency: 256, start: 80, stateFile, batch: 100, maxRunMs: 0 }, {
+      fetch, client, signal, clock: () => Date.now() + ahead,
+      log: line => { lines.push(line); levels.push(limit); if (/degraded lease/.test(line)) signal.aborted = true; },
+      // Each nap moves the worker's clock on a second, so clean minutes pass quickly.
+      sleep: async () => { ahead += 1000; await new Promise(resolve => setImmediate(resolve)); },
+    });
+    assert.ok(lines[0].includes('level 80 of at most 256'), lines[0]);
+    assert.ok(lines.some(l => /clean for 3 min: level 96 of at most 256/.test(l)), 'a few clean minutes raise the level a little');
+    assert.ok(lines.some(l => /clean for 3 min: level 112 /.test(l)));
+    const stop = lines.find(l => /degraded lease/.test(l));
+    assert.match(stop, /16\/16 control names read "not listed"/);
+    assert.match(stop, /level 56, not above 84 for 6 h, pause 5 min/);
+    assert.equal(limit, 56);
+    assert.ok(totals.degradedLeases >= 1);
+    assert.equal(lines.filter(l => /degraded lease/.test(l)).length, 1, 'leases read before the stop took effect are the same event');
+    assert.deepEqual({ level: 56, ceiling: 84 }, (({ level, ceiling }) => ({ level, ceiling }))(JSON.parse(fs.readFileSync(stateFile, 'utf8'))), 'the level found is kept across restarts');
+    // The cloud took nothing from the degraded lease, and shows the worker as degraded.
+    assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM ${sweep.TABLE} WHERE state = ${sweep.S_UNLISTED}`).get().n, 0);
+    assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM ${sweep.FLIPS_TABLE}`).get().n, 0);
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(sweep.listingSweepStatus(db).remoteWorkers[0].degraded, true);
+
+    // Restarted (after the leases it dropped have run out), it begins at the level it kept and does not climb past the ceiling.
+    db.prepare(`DELETE FROM ${sweep.LEASES_TABLE}`).run();
+    truthful = true;
+    limit = 0;
+    const again = { aborted: false };
+    const more = [];
+    await runWorker({ url: s.base, token: 't'.repeat(32), name: 'mini', concurrency: 256, start: 80, stateFile, batch: 100, maxRunMs: 0 }, {
+      fetch, client, signal: again, clock: () => Date.now() + ahead,
+      log: line => { more.push(line); if (more.filter(l => /names\/min/.test(l)).length >= 12) again.aborted = true; },
+      sleep: async () => { ahead += 1000; await new Promise(resolve => setImmediate(resolve)); },
+    });
+    assert.ok(more[0].includes('level 56 of at most 84'), more[0]);
+    assert.ok(more.some(l => /level 84 of at most 84/.test(l)), more.map(l => l.slice(0, 150)).join('\n'));
+    assert.ok(!more.some(l => /degraded lease/.test(l)));
+    assert.ok(limit <= 84);
+  } finally { await s.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the client holds a limit set from outside: never more connections than it, whatever recover() would allow', () => {
+  const client = sweep.createLanderClient({ concurrency: 256 });
+  assert.equal(client.concurrency, 256);
+  assert.equal(client.limit(48), 48);
+  for (let i = 0; i < 10; i += 1) client.recover();
+  assert.equal(client.concurrency, 48);
+  assert.equal(client.ease(), 36, 'easing starts from what is in use');
+  assert.equal(client.limit(64), 36);
+  for (let i = 0; i < 10; i += 1) client.recover();
+  assert.equal(client.concurrency, 44, 'and the refused level is still not retried at once');
+  client.close();
 });
 
 test('a worker the front refuses halves its connections, pauses, and leaves the names to others', async () => {
