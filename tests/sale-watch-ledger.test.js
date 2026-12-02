@@ -137,6 +137,10 @@ test('the ledger holds every stored verdict at once: sold, lead, unknown, portfo
   const sold = read(db, { verdict: 'sold' });
   assert.deepEqual(names(sold), ['modalinference.com']);
   assert.deepEqual(sold.window.totals, all.window.totals);
+  // A sold row names the marketplace it left, read from the seller nameservers its candidate keeps.
+  const soldRow = sold.days.flatMap(d => d.rows)[0];
+  assert.equal(soldRow.origin, 'Afternic');
+  assert.equal(soldRow.dest, 'example-host.net');
 
   // q=inference: names with the word, never site wording, sold first within a day.
   const found = read(db, { verdict: 'all', q: 'inference' });

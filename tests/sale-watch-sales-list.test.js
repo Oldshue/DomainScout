@@ -58,6 +58,23 @@ test('the page opens on names that sold in the past 90 days, newest first', asyn
   assert.deepEqual(names(out), ['alpha.com', 'beta.ai']);
   assert.match(out, /Left its seller and runs a site · now at Cloudflare/);
   assert.match(out, /Left its seller, changed registrar and runs a site</);
+});
+
+test('a row names the marketplace the name left when it is known', async () => {
+  const { app, el } = loadFrontend({ respond: () => page([sold('gamma.com', '2026-11-29', { classification: 'likely-sale', origin: 'Afternic' }), sold('delta.com', '2026-11-29', { origin: 'Atom' }), sold('eps.com', '2026-11-29', { classification: 'listing-closed', origin: 'Afternic', dest: null })]) });
+  await app.loadSaleWatchSales();
+  await flush();
+  const out = el('sale-watch-daily').innerHTML;
+  assert.match(out, /Left Afternic and is no longer for sale · now at Cloudflare/);
+  assert.match(out, /Left Atom and runs a site · now at Cloudflare/);
+  assert.match(out, /Listing closed at Afternic, registry record changed</);
+});
+
+test('the page opens: date and subtitle', async () => {
+  const { app, el, windowButtons } = loadFrontend({ respond: () => page([sold('alpha.com', '2026-11-29'), sold('beta.ai', '2026-11-28', { classification: 'transferred-and-built', dest: null })], { pagination: { nextCursor: 'c2' } }) });
+  await app.loadSaleWatchSales();
+  await flush();
+  const out = el('sale-watch-daily').innerHTML;
   assert.match(out, /title="2026-11-29">Nov 29</);
   assert.equal(el('sale-watch-subtitle').textContent, '47,654 names sold, past 90 days, newest first');
   assert.equal(windowButtons[1].attrs['aria-pressed'], 'true');
