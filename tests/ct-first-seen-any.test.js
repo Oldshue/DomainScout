@@ -11,6 +11,9 @@ const fss = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const ct = require('../server/ct-launches');
+// The disk as these tests see it: the capacity guard reads the host's real disk otherwise, and a
+// build machine under its 10% reserve then pauses first-seen recording in tests that are not about it.
+const roomyDisk = () => ({ bavail: 50_000_000, bsize: 4096, blocks: 100_000_000 });
 
 const DAY_MS = 86400000;
 const START = Date.parse('2026-07-01T00:00:00Z');
@@ -28,7 +31,7 @@ async function tmp(t) {
 test('ct-first-seen on any zone stays off for 90 days of history, then launches first sightings only', async t => {
   const { dataDir, universeDir } = await tmp(t);
   let now = START;
-  const make = () => ct.createCtLaunchDetector({
+  const make = () => ct.createCtLaunchDetector({ statfs: roomyDisk,
     dataDir, universeDir, env: {}, clock: () => now, log: quiet, siteFetchImpl: siteFetch, logList: { operators: [] },
     config: { recheckMs: 0, healthEveryMs: 3600000, indexRefreshMs: 3600000, logListRefreshMs: 3600000 },
   });
@@ -122,7 +125,7 @@ test('offline time never advances retained first-seen coverage after a trim', as
     seenAnyTrimmedThrough: START,
     updatedAt: new Date(START + 10 * DAY_MS).toISOString(),
   }));
-  const detector = ct.createCtLaunchDetector({
+  const detector = ct.createCtLaunchDetector({ statfs: roomyDisk,
     dataDir, universeDir, clock: () => START + 100 * DAY_MS, log: quiet, siteFetchImpl: siteFetch,
     logList: { operators: [] }, config: { firstSeenHistoryDays: 90 },
   });
@@ -148,7 +151,7 @@ test('a history write failure invalidates coverage and bounded maintenance resum
   const store = ct.openLaunchStore(path.join(dataDir, 'write-failure.db'));
   t.after(() => store.close());
   let now = START;
-  const detector = ct.createCtLaunchDetector({
+  const detector = ct.createCtLaunchDetector({ statfs: roomyDisk,
     dataDir, universeDir, store, clock: () => now, log: quiet, siteFetchImpl: siteFetch,
     logList: { operators: [] }, indexLoader: async () => ({ days: 0, files: 0, rows: 0, pruned: 0 }),
     config: { healthEveryMs: 3600000, indexRefreshMs: 3600000, logListRefreshMs: 3600000 },

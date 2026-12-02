@@ -10,6 +10,9 @@ const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const ct = require('../server/ct-launches');
+// The disk as these tests see it: the capacity guard reads the host's real disk otherwise, and a
+// build machine under its 10% reserve then pauses first-seen recording in tests that are not about it.
+const roomyDisk = () => ({ bavail: 50_000_000, bsize: 4096, blocks: 100_000_000 });
 
 const NOW = Date.parse('2026-10-27T10:00:00Z');
 const quiet = { log() {}, warn() {}, error() {} };
@@ -40,7 +43,7 @@ function entryFor(index, hosts) {
 }
 
 function make({ dataDir, universeDir }, extra = {}) {
-  return ct.createCtLaunchDetector({
+  return ct.createCtLaunchDetector({ statfs: roomyDisk,
     dataDir, universeDir, env: {}, clock: () => NOW, log: quiet, siteFetchImpl: siteFetch, storeCounts: false,
     ...extra, config: { recheckMs: 0, warmupDays: 0, memoSize: 50, requestIntervalMs: 0, replayEntriesPerSec: 100000, ...(extra.config || {}) },
   });
@@ -62,7 +65,7 @@ test('a request names a log the tail follows and a valid range; the same range t
   await assert.rejects(ct.requestCtReplay({ dataDir: dirs.dataDir, ranges: [] }), /ranges is required/);
   await assert.rejects(ct.requestCtReplay({ dataDir: dirs.dataDir, ranges: [{ log: 'Nobody', start: 1, end: 2 }] }), /unknown CT log/);
   await assert.rejects(ct.requestCtReplay({ dataDir: dirs.dataDir, ranges: [{ log: 'Log A', start: 10, end: 10 }] }), /invalid range/);
-  await assert.rejects(ct.requestCtReplay({ dataDir: dirs.dataDir, ranges: [{ log: 'Log A', start: 0, end: 6000000 }] }), /at most/);
+  await assert.rejects(ct.requestCtReplay({ dataDir: dirs.dataDir, ranges: [{ log: 'Log A', start: 0, end: 60000000 }] }), /at most/);
   await assert.rejects(ct.requestCtReplay({ dataDir: dirs.dataDir, ranges: [{ log: 'Log A', start: 4000, end: 5001 }] }), /beyond the log's 5000 entries/);
   assert.equal(ct.readCtReplay({ dataDir: dirs.dataDir }).ranges.length, 0, 'a refused request queues nothing');
 
@@ -228,7 +231,7 @@ test('a replay waits while a live log is behind', async t => {
   assert.equal(reads, 0, 'no replay read while the live log is 99,000 entries behind');
   tail.position = 100000;
   await d.stepReplay(d.nextReplay());
-  assert.equal(reads, 1);
+  assert.equal(reads, 2, 'the 100-entry range is read in two reads of 64 sent together');
   await d.stop();
 });
 
