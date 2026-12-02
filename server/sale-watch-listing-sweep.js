@@ -31,6 +31,15 @@
 // A name listed again cancels the flip. A blocked, failed or unreadable check
 // is "unknown" and changes nothing.
 //
+// Degraded answers. An address that reads too fast is not refused: the front
+// answers it TDFS_DASLNC ("not listed") for every name, listed or not
+// (2026-12-02: one address at about 100,000 names a minute was answered that way
+// within two minutes, for 3.9 million names; production at 15-20,000 a minute
+// never was). Such an answer cannot be told from a real one by itself, so every
+// lease carries a few control names, names stored as listed from elsewhere in
+// the universe. The checker reads them with the lease; when most of them come
+// back "not listed" the whole report is refused and nothing is written.
+//
 // Storage (all reads are primary-key ranges or point reads). The lane's working tables live in their
 // own file, sale_watch_listing.db, beside sale_watch.db: sale_watch.db has writers that hold its write
 // lock for minutes at a time (the probe wave's ingest: 2026-12-01, every listing write, the in-cloud
@@ -110,6 +119,13 @@ const DEFAULTS = Object.freeze({
   // Remote workers: the largest lease, the lease a worker whose last report was mostly unreadable gets,
   // and how long after its last report a worker still counts toward the lane's rate.
   maxLease: 20000, blockedLease: 100, workerActiveMs: 3 * 60000,
+  // Control names per lease, and when a report is degraded: of at least controlMin control names read,
+  // controlUnlisted or more, and more than controlShare of them, read "not listed". (One or two of sixteen
+  // names really unlisting since they were stored is ordinary; three is about one lease in fifteen thousand.
+  // An address a third of whose answers are false is caught nine times in ten by the first lease.)
+  // With no usable control (a universe with nothing stored as listed yet), a report of at least
+  // degradedMinBatch readable names that is more than degradedShare "not listed".
+  controlNames: 16, controlMin: 8, controlUnlisted: 3, controlShare: 0.18, degradedMinBatch: 50, degradedShare: 0.8,
 });
 
 function ensureListingSchema(db) {
@@ -445,6 +461,9 @@ function createLanderClient(options = {}) {
   };
   let ceiling = max;
   let probeIn = 0;
+  // A limit set from outside (limit(n)): a checker that found the rate the front answers truthfully holds it here.
+  let cap = max;
+  const effective = () => Math.min(concurrency, cap);
   // New connections are opened at most openRate a second. A request starts at once when a connection
   // the pool holds is free (or the pool is full and it will queue for one); otherwise it waits for
   // whichever comes first, a connection another request frees or its turn to open a new one.
@@ -498,16 +517,17 @@ function createLanderClient(options = {}) {
     return { state: 'unknown', code: null, status: answer.status, blocked: answer.status === 403 || answer.status === 429, error: answer.error || null };
   };
   return {
-    get concurrency() { return concurrency; },
+    get concurrency() { return effective(); },
+    limit(n) { cap = Math.max(min, Math.min(max, Math.floor(Number(n)) || max)); return effective(); },
     get front() { return front; },
     /** Connections held (busy and idle), requests in flight, and requests waiting to open a connection. */
     get stats() { let idle = 0; if (agent) for (const key in agent.freeSockets) idle += agent.freeSockets[key].length; return { connections: agent ? held() : 0, idle, inFlight, opening: waiting.length }; },
-    halve() { concurrency = Math.max(min, Math.floor(concurrency / 2)); return concurrency; },
+    halve() { concurrency = Math.max(min, Math.floor(effective() / 2)); return concurrency; },
     // The front's ceiling differs by source address (2026-12-01: new connections are reset from about 340
     // on one home address, far lower from production), so the client finds it: a few more connections after every clean batch,
     // a quarter fewer when connections are refused, and the refused rate is not tried again for 100 batches.
-    recover() { probeIn -= 1; if (probeIn <= 0) ceiling = max; concurrency = Math.max(min, Math.min(max, ceiling, concurrency + 4)); return concurrency; },
-    ease() { ceiling = Math.max(min, concurrency - 4); probeIn = 100; concurrency = Math.max(min, Math.floor(concurrency * 0.75)); return concurrency; },
+    recover() { probeIn -= 1; if (probeIn <= 0) ceiling = max; concurrency = Math.max(min, Math.min(max, ceiling, cap, concurrency + 4)); return concurrency; },
+    ease() { const at = effective(); ceiling = Math.max(min, at - 4); probeIn = 100; concurrency = Math.max(min, Math.floor(at * 0.75)); return concurrency; },
     /** Finds the front from the first candidate name that resolves and answers a lander redirect. */
     async ensureFront(candidates) {
       if (front) return front;
@@ -881,6 +901,8 @@ function listingStore(db) {
     leasesOut: db.prepare(`SELECT COUNT(*) AS n FROM ${LEASES_TABLE}`),
     leasesExpired: db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(names), 0) AS names FROM ${LEASES_TABLE} WHERE leased_at < ?`),
     leasesExpire: db.prepare(`DELETE FROM ${LEASES_TABLE} WHERE leased_at < ?`),
+    stateOf: db.prepare(`SELECT state FROM ${TABLE} WHERE domain = ?`),
+    listedFrom: db.prepare(`SELECT domain FROM ${TABLE} WHERE domain > ? AND state IN (${S_BUY_NOW}, ${S_MAKE_OFFER}) ORDER BY domain LIMIT ?`),
   };
   st.bump = (key, n) => st.metaSet(key, (Number(st.metaGet(key)) || 0) + n);
   stores.set(db, st);
@@ -889,12 +911,12 @@ function listingStore(db) {
 
 // What the lane knows of a remote worker: when it was last seen and how fast it reports (the names of
 // its last reports over the time they span).
-function touchWorker(st, worker, at, { names = 0, blocked, concurrency } = {}) {
+function touchWorker(st, worker, at, { names = 0, blocked, degraded, concurrency } = {}) {
   const all = parseJson(st.metaGet('remote_workers'), {}) || {};
   const w = all[worker] || { firstSeenAt: new Date(at).toISOString(), names: 0, recent: [], perMinute: null, blocked: false };
   w.lastSeenAt = new Date(at).toISOString();
   if (concurrency != null && Number.isFinite(Number(concurrency))) w.concurrency = Number(concurrency);
-  if (blocked !== undefined) w.blocked = !!blocked;
+  if (blocked !== undefined) { w.blocked = !!blocked; w.degraded = !!(blocked && degraded); if (w.degraded) w.degradedAt = new Date(at).toISOString(); }
   if (names) {
     w.names = (Number(w.names) || 0) + names;
     const recent = Array.isArray(w.recent) ? w.recent : [];
@@ -918,6 +940,19 @@ function giveBack(st, lease) {
   else st.bump('pass_abandoned', lease.names);
 }
 
+// A few names stored as listed, from a random place in the universe: what a checker reads beside its lease
+// so that an address the front is answering "not listed" for everything is recognised.
+function controlNames(st, o) {
+  const want = Math.max(0, Math.floor(Number(o.controlNames)) || 0);
+  if (!want) return [];
+  const random = typeof o.random === 'function' ? o.random : Math.random;
+  const letters = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  const from = letters[Math.floor(random() * letters.length)] + letters[Math.floor(random() * letters.length)];
+  const found = st.listedFrom.all(from, want).map(row => row.domain);
+  if (found.length < want) for (const row of st.listedFrom.all('', want - found.length)) if (!found.includes(row.domain)) found.push(row.domain);
+  return found;
+}
+
 /**
  * Hands the next batch of the pass to one checker and moves the shared cursor
  * past it, in one transaction, so the in-cloud sweep and remote workers never
@@ -926,7 +961,8 @@ function giveBack(st, lease) {
  * sweep are dropped here and never handed out.
  * options: worker (default the in-cloud sweep), count, clock.
  * Returns one of
- *   { leaseId, names, examined, dropped }  names to check (leaseId null when every name read was dropped)
+ *   { leaseId, names, control, examined, dropped }  names to check (leaseId null when every name read was dropped)
+ *                                          and control names (stored as listed, from elsewhere in the universe) to read with them
  *   { idle }                               no universe yet, or the pass interval has not elapsed
  *   { draining, leasesOut }                every name is handed out; leases are still unreported
  *   { passCompleted, lastPass }            the pass is done and its numbers are saved
@@ -990,7 +1026,7 @@ function claimListingBatch(db, options = {}) {
     const last = rows[rows.length - 1].domain;
     const leaseId = names.length ? Number(st.leaseAdd.run(worker, cursor, last, names.length, now).lastInsertRowid) : null;
     st.metaSet('cursor', last);
-    return { leaseId, names, examined: rows.length, dropped };
+    return { leaseId, names, control: leaseId ? controlNames(st, o) : [], examined: rows.length, dropped };
   }).immediate());
 }
 
@@ -1003,7 +1039,11 @@ function claimListingBatch(db, options = {}) {
  * A name outside the lease, or no longer in the universe, is rejected. A state
  * is taken only when it is the verified meaning of its code. A batch that is
  * mostly unreadable is a blocked batch: nothing is written and the lease is
- * given back. Returns { ok, blocked, accepted, rejected, checked, listed,
+ * given back. The same holds for a degraded report (blocked and degraded both
+ * true): its control names (options.control, the checker's reads of the names
+ * the lease carried as control) mostly read "not listed" although stored as
+ * listed, so the front is answering that address "not listed" for everything.
+ * Returns { ok, blocked, accepted, rejected, checked, listed,
  * unlisted, unknown, opened, cancelled, codes, unknownCodes } or
  * { ok: false, error: 'unknown-lease' } (a late report is taken for as long
  * as its lease has not been dropped by a later claim).
@@ -1042,6 +1082,32 @@ function applyListingResults(db, options = {}) {
       giveBack(st, lease);
       if (remote) touchWorker(st, worker, at, { blocked: true, concurrency: o.concurrency });
       return { ...counts, blocked: true, unreadable };
+    }
+    // Degraded answers: the control names, stored as listed, mostly read "not listed".
+    const control = { read: 0, unlisted: 0 };
+    const seenControl = new Set();
+    for (const raw of Array.isArray(o.control) ? o.control.slice(0, 64) : []) {
+      const domain = String((raw && raw.domain) || '').toLowerCase();
+      if (!domain || seenControl.has(domain)) continue;
+      seenControl.add(domain);
+      const code = raw.code ? String(raw.code).slice(0, 64) : null;
+      const meaning = code && Object.prototype.hasOwnProperty.call(LANDER_CODES, code) ? LANDER_CODES[code] : 'unknown';
+      if (meaning === 'unknown' || raw.state !== meaning) continue;
+      const stored = st.stateOf.get(domain);
+      if (!stored || (stored.state !== S_BUY_NOW && stored.state !== S_MAKE_OFFER)) continue;
+      control.read += 1;
+      if (meaning === 'unlisted') control.unlisted += 1;
+    }
+    let readable = 0;
+    let unlistedNow = 0;
+    for (const { result } of checks) { if (result.state !== 'unknown') { readable += 1; if (result.state === 'unlisted') unlistedNow += 1; } }
+    const degraded = control.read >= o.controlMin
+      ? control.unlisted >= o.controlUnlisted && control.unlisted / control.read > o.controlShare
+      : readable >= o.degradedMinBatch && unlistedNow / readable > o.degradedShare;
+    if (degraded) {
+      giveBack(st, lease);
+      if (remote) touchWorker(st, worker, at, { blocked: true, degraded: true, concurrency: o.concurrency });
+      return { ...counts, blocked: true, degraded: true, control, readable, unlisted: unlistedNow };
     }
     for (const { row, result } of checks) {
       if (result.code) counts.codes[result.code] = (counts.codes[result.code] || 0) + 1;
@@ -1140,8 +1206,17 @@ async function runListingSweep(db, options = {}) {
       counts.dropped += lease.dropped;
       if (!lease.leaseId) continue;
       held = lease.leaseId;
-      const { results, unreadable } = await checkBatch(client, lease.names, { sleep });
-      const applied = applyListingResults(db, { ...o, worker: CLOUD_WORKER, leaseId: lease.leaseId, concurrency: undefined, results: lease.names.map((domain, i) => ({ domain, state: results[i] ? results[i].state : 'unknown', code: results[i] ? results[i].code : null })) });
+      // The control names are read with the lease, from the same address at the same moment.
+      const controlAsked = lease.control || [];
+      const read = await checkBatch(client, [...lease.names, ...controlAsked], { sleep });
+      const results = read.results.slice(0, lease.names.length);
+      const unreadable = results.filter(r => !r || r.state === 'unknown' && !r.code).length;
+      const answer = (domain, r) => ({ domain, state: r ? r.state : 'unknown', code: r ? r.code : null });
+      const applied = applyListingResults(db, {
+        ...o, worker: CLOUD_WORKER, leaseId: lease.leaseId, concurrency: undefined,
+        results: lease.names.map((domain, i) => answer(domain, results[i])),
+        control: controlAsked.map((domain, i) => answer(domain, read.results[lease.names.length + i])),
+      });
       held = null;
       // A lease dropped while its names were read (applied.ok false) leaves them to the next pass.
       if (applied.blocked || (!applied.ok && lease.names.length >= o.blockedMinBatch && unreadable / lease.names.length > o.blockedShare)) {
@@ -1152,7 +1227,8 @@ async function runListingSweep(db, options = {}) {
         probing = true;
         const statuses = {};
         for (const r of results) { const k = r && (r.error || r.status) || 'none'; statuses[k] = (statuses[k] || 0) + 1; }
-        metaSet('blocked', JSON.stringify({ at: new Date(clock()).toISOString(), reason: 'most checks unreadable', statuses, concurrency: client.halve() }));
+        const reason = applied.degraded ? 'answers degraded: the front answers "not listed" for names stored as listed' : 'most checks unreadable';
+        metaSet('blocked', JSON.stringify({ at: new Date(clock()).toISOString(), reason, statuses, ...(applied.degraded ? { control: applied.control } : {}), concurrency: client.halve() }));
         if (blockedRun >= o.maxBlockedBatches) break;
         await sleep(Math.min(o.maxBackoffMs, o.backoffMs * 2 ** (blockedRun - 1)));
         continue;
@@ -1170,6 +1246,67 @@ async function runListingSweep(db, options = {}) {
     if (held) { try { releaseListingLease(db, { leaseId: held, worker: CLOUD_WORKER }); } catch (_) { /* the lease runs out by itself */ } }
     if (ownClient) client.close();
   }
+}
+
+// ── repair of 2026-12-02 ──────────────────────────────────────────────────
+
+const REPAIR_KEY = 'repair_degraded_20261202';
+const REPAIR_FROM = Date.parse('2026-12-01T23:30:00Z');
+const REPAIR_TO = Date.parse('2026-12-02T00:34:00Z');
+
+/**
+ * Undoes what one remote worker wrote while the front was answering its address "not listed" for
+ * every name (2026-12-01 23:32 to 2026-12-02 00:32:50 UTC; that worker read 4.25 million names, the
+ * in-cloud sweep 0.64 million). Between those times 86-91% of names read as not listed against the
+ * usual 20-30%, and 78,920 flips opened in the first two minutes of the next pass on names production
+ * still read as listed. A "not listed" read of that window cannot be told true from false, so every
+ * one is undone and read again:
+ *   * a name that was listed before goes back to that listing state (its flip of the window is deleted,
+ *     unless the name has been read "not listed" again after the window or its flip was already confirmed);
+ *   * a name never seen before goes back to unseen;
+ *   * the pass that "completed" at 00:31:34 is not a pass: its completion is cleared.
+ * Reads of "listed" in the window stand (a degraded answer never says listed). Runs once; idempotent.
+ * Returns the counts, or null when it has already run.
+ */
+function repairDegradedReads(db, options = {}) {
+  ensureListingSchema(db);
+  const metaGet = metaReader(db);
+  const metaSet = metaWriter(db);
+  if (metaGet(REPAIR_KEY)) return null;
+  const from = options.from == null ? REPAIR_FROM : options.from;
+  const to = options.to == null ? REPAIR_TO : options.to;
+  const clock = typeof options.clock === 'function' ? options.clock : Date.now;
+  const counts = { relisted: 0, unseen: 0, flipsDeleted: 0, passCleared: false };
+  // By primary-key range, a chunk per transaction, so the write-ahead log stays small and other writers get their turn.
+  const edge = db.prepare(`SELECT domain FROM ${TABLE} WHERE domain > ? ORDER BY domain LIMIT 1 OFFSET ?`);
+  const relist = db.prepare(`UPDATE ${TABLE} SET state = listed_state, checked_at = listed_at WHERE domain > ? AND domain <= ? AND state = ${S_UNLISTED} AND checked_at >= ? AND checked_at <= ? AND listed_state IS NOT NULL AND listed_at IS NOT NULL`);
+  const unsee = db.prepare(`UPDATE ${TABLE} SET state = ${S_UNSEEN}, checked_at = 0, listed_at = NULL, listed_state = NULL WHERE domain > ? AND domain <= ? AND state = ${S_UNLISTED} AND checked_at >= ? AND checked_at <= ?`);
+  const chunk = Math.max(1, Number(options.chunk) || 50000);
+  let after = '';
+  for (;;) {
+    const end = edge.get(after, chunk - 1);
+    const until = end ? end.domain : '\uffff';
+    lockRetrySync(() => db.transaction(() => {
+      counts.relisted += Number(relist.run(after, until, from, to).changes) || 0;
+      counts.unseen += Number(unsee.run(after, until, from, to).changes) || 0;
+    }).immediate());
+    if (!end) break;
+    after = end.domain;
+  }
+  lockRetrySync(() => db.transaction(() => {
+    // A flip of the window stands when the name has been read "not listed" again since, by a checker that was
+    // answered truthfully (the in-cloud sweep went on reading after the worker stopped), or was already confirmed.
+    counts.flipsDeleted = Number(db.prepare(`DELETE FROM ${FLIPS_TABLE} WHERE status = 'pending-confirm' AND confirmed_at IS NULL AND first_unlisted_at >= ? AND first_unlisted_at <= ?
+      AND NOT EXISTS (SELECT 1 FROM ${TABLE} AS r WHERE r.domain = ${FLIPS_TABLE}.domain AND r.state = ${S_UNLISTED} AND r.checked_at > ?)`).run(from, to, to).changes) || 0;
+    const completed = Date.parse(metaGet('pass_completed_at') || '');
+    if (Number.isFinite(completed) && completed >= from && completed <= to) {
+      metaSet('pass_completed_at', null);
+      metaSet('last_pass', null);
+      counts.passCleared = true;
+    }
+    metaSet(REPAIR_KEY, JSON.stringify({ ...counts, from: new Date(from).toISOString(), to: new Date(to).toISOString(), at: new Date(clock()).toISOString() }));
+  }).immediate());
+  return counts;
 }
 
 /** Records a run's result for health (called by the job after runListingSweep). */
@@ -1203,7 +1340,7 @@ function listingSweepStatus(db, nowMs = Date.now()) {
   // reported for workerActiveMs adds nothing to the lane's rate.
   const remoteWorkers = Object.entries(parseJson(meta.remote_workers, {}) || {}).map(([worker, w]) => {
     const active = Number.isFinite(Date.parse(w.lastSeenAt)) && nowMs - Date.parse(w.lastSeenAt) <= DEFAULTS.workerActiveMs;
-    return { worker, lastSeenAt: w.lastSeenAt || null, namesPerMinute: w.perMinute == null ? null : w.perMinute, names: Number(w.names) || 0, concurrency: w.concurrency == null ? null : w.concurrency, blocked: !!w.blocked, active };
+    return { worker, lastSeenAt: w.lastSeenAt || null, namesPerMinute: w.perMinute == null ? null : w.perMinute, names: Number(w.names) || 0, concurrency: w.concurrency == null ? null : w.concurrency, blocked: !!w.blocked, degraded: !!w.degraded, active };
   }).sort((x, y) => String(y.lastSeenAt).localeCompare(String(x.lastSeenAt)));
   const remotePerMinute = remoteWorkers.reduce((sum, w) => sum + (w.active && w.namesPerMinute ? w.namesPerMinute : 0), 0);
   return {
@@ -1224,6 +1361,7 @@ function listingSweepStatus(db, nowMs = Date.now()) {
     flipsPendingRegistry: count(`SELECT COUNT(*) AS n FROM ${FLIPS_TABLE} WHERE status = 'pending-registry'`),
     salesFound: countIn(db)(`SELECT COUNT(*) AS n FROM ${SALES_TABLE}`),
     store: { ownFile: store !== db, movedAt: meta.store_moved_at || null },
+    repair: parseJson(meta[REPAIR_KEY]),
   };
 }
 
@@ -1253,5 +1391,5 @@ module.exports = {
   sweptZones, LISTING_DB_FILE, listingDbPath, openListingDb, TABLE, FLIPS_TABLE, SALES_TABLE, META_TABLE, LEASES_TABLE, CLOUD_WORKER, PROVIDER, CLASSIFICATION, REASON, DEFAULTS, LANDER_CODES, ACTIVE_FLIPS,
   S_UNSEEN, S_BUY_NOW, S_MAKE_OFFER, S_UNLISTED,
   ensureListingSchema, parseLanderLocation, nextListingState, registryChange, onProviderNameservers, saleDecision,
-  createLanderClient, checkBatch, createCheckPool, refreshListingUniverse, processFlips, claimListingBatch, applyListingResults, releaseListingLease, runListingSweep, recordRun, listingSweepStatus, listingSale, listingSaleDays,
+  createLanderClient, checkBatch, createCheckPool, refreshListingUniverse, processFlips, claimListingBatch, applyListingResults, releaseListingLease, repairDegradedReads, runListingSweep, recordRun, listingSweepStatus, listingSale, listingSaleDays,
 };
