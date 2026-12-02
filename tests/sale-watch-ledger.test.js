@@ -77,6 +77,13 @@ test('reproduction: a seller departure with no transfer record and no site is in
     assert.deepEqual(names(hit), ['matrixinference.com'], `q=${q}`);
   }
   assert.deepEqual(names(read(db, { verdict: 'all', q: 'infer' })), [], 'whole words only');
+  // A name with digits stores only its dictionary word; typed whole (with or without the extension) it is still found.
+  insertCandidate(db, departure('pay018.com', 8));
+  insertCandidate(db, departure('payday.com', 8));
+  store.storeAssessmentsSync(db, { now: NOW });
+  assert.deepEqual(names(read(db, { verdict: 'all', q: 'pay018' })), ['pay018.com']);
+  assert.deepEqual(names(read(db, { verdict: 'all', q: 'pay018.com' })), ['pay018.com']);
+  assert.deepEqual(names(read(db, { verdict: 'all', q: 'matrixinference.com' })), ['matrixinference.com']);
   db.close();
 });
 

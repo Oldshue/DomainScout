@@ -647,8 +647,30 @@ function searchIds(db, { q, fromN, toN }) {
     const parts = ledgerWords(`${words[0]}.com`).split(' ').filter(Boolean);
     if (parts.length > 1) { words = parts; ids = run(parts); }
   }
+  if (!ids.length) {
+    // A whole name typed ("pay018", "studio57.com"): its stored words are only
+    // its dictionary words ("pay", "studio"), so no word search finds it. Read
+    // the name itself from the assessment store (primary-key range on domain).
+    const exact = exactNameIds(db, q, fromN, toN);
+    if (exact.length) return { ids: exact, words, capped: false };
+  }
   const capped = ids.length > SEARCH_CAP;
   return { ids: capped ? ids.slice(0, SEARCH_CAP) : ids, words, capped };
+}
+
+/** Ledger ids, newest first, of the names whose label (or whole name, when an extension was typed) is exactly q. */
+function exactNameIds(db, q, fromN, toN) {
+  const m = /^([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)((?:\.[a-z0-9-]+)+)?$/.exec(String(q || '').trim().toLowerCase());
+  if (!m) return [];
+  let rows;
+  try {
+    rows = m[2]
+      ? db.prepare('SELECT ledger_id AS id FROM sale_watch_assessments WHERE domain = ? AND ledger_id IS NOT NULL').all(m[0])
+      : db.prepare('SELECT ledger_id AS id FROM sale_watch_assessments WHERE domain >= ? AND domain < ? AND ledger_id IS NOT NULL LIMIT 200').all(`${m[1]}.`, `${m[1]}/`);
+  } catch (_) { return []; }
+  const lo = fromN * DAY_SPAN;
+  const hi = (toN + 1) * DAY_SPAN;
+  return rows.map(r => Number(r.id)).filter(id => id >= lo && id < hi).sort((x, y) => y - x);
 }
 
 /**
