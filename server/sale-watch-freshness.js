@@ -111,9 +111,9 @@ function readSellerRegistryBacklog(db, nowMs) {
   if (!K.candidateKeysReady(db)) return null;
   const T = K.TABLE;
   const cutoff = isoDay(nowMs - SELLER_BACKLOG_WINDOW_DAYS * DAY_MS);
-  const index = K.sellerUncheckedIndexReady(db) ? K.SELLER_UNCHECKED_INDEX : `idx_${T}_seller`;
-  return Number(db.prepare(`SELECT COUNT(*) AS n FROM ${T} k INDEXED BY ${index}
-    WHERE ${K.keySellerUncheckedSql('k')} AND k.rdap_at IS NULL AND k.exit_observed_day >= @cutoff`).get({ cutoff }).n) || 0;
+  const source = K.sellerUncheckedSource(db, 'k');
+  return Number(db.prepare(`SELECT COUNT(*) AS n FROM ${T} k INDEXED BY ${source.index}
+    WHERE ${source.where} AND k.rdap_at IS NULL AND k.exit_observed_day >= @cutoff`).get({ cutoff }).n) || 0;
 }
 
 function readSellerBacklog(db, nowMs) {
@@ -128,8 +128,9 @@ function readSellerBacklog(db, nowMs) {
   // The partial index over just the unchecked rows answers from a few index
   // pages (fast on a cold cache); until the indexer worker has built it, the
   // plain seller index is walked as before.
-  const where = `${K.keySellerUncheckedSql('k')} AND k.exit_observed_day >= @cutoff`;
-  const index = K.sellerUncheckedIndexReady(db) ? K.SELLER_UNCHECKED_INDEX : `idx_${T}_seller`;
+  const source = K.sellerUncheckedSource(db, 'k');
+  const where = `${source.where} AND k.exit_observed_day >= @cutoff`;
+  const index = source.index;
   const count = Number(db.prepare(`SELECT COUNT(*) AS n FROM ${T} k INDEXED BY ${index} WHERE ${where}`).get({ cutoff }).n) || 0;
   if (!count) return { ready: true, unchecked: 0, oldestDay: null, oldestArrivedAt: null };
   // Arrival of a row: the later of its departure day, the import of that

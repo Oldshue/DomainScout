@@ -29,7 +29,12 @@
 // predicate and evidence boundary are unchanged.
 
 const TABLE = 'sale_watch_candidate_keys';
-const SELLER_UNCHECKED_INDEX = `idx_${TABLE}_seller_unchecked`;
+// v2 (2026-12-02): a departure the registry answered as expiring is checked
+// (see keySellerUncheckedSql). A partial index is only usable by a query whose
+// WHERE repeats its predicate, so the changed predicate gets a new name and
+// the old index is dropped when the new one is built.
+const SELLER_UNCHECKED_INDEX = `idx_${TABLE}_seller_unchecked2`;
+const SELLER_UNCHECKED_INDEX_OLD = [`idx_${TABLE}_seller_unchecked`];
 const META_KEY = 'candidate_keys';
 // Bump when the key columns or their derivation change: the table is rebuilt.
 // v3 (2026-11-07): seller_dep / rdap_at for seller-departure-first checks.
@@ -149,8 +154,41 @@ function keySellerSql(k = 'k') {
 }
 
 /** Predicate (on alias k) for a seller departure still missing its first RDAP check or first probe. */
+//
+// A row the registry read has parked as an expiration (state 'parked-watch'
+// with a registry check and no probe: only the RDAP sweep's redemption /
+// pending-delete answer produces that) has had its answer: the name is
+// expiring, not sold, and its next look is 45 days out. 2026-12-02: seven
+// such names (camgo.net, simay.net, ...) stood as "unchecked" from the hour
+// they were read and would have for those 45 days, which held the freshness
+// verdict at degraded with nothing left to check.
 function keySellerUncheckedSql(k = 'k') {
-  return `(${k}.seller_dep = 1 AND ${k}.live = 1 AND ${k}.eligible = 1 AND (${k}.rdap_at IS NULL OR COALESCE(${k}.probe_count, 0) = 0))`;
+  return `(${k}.seller_dep = 1 AND ${k}.live = 1 AND ${k}.eligible = 1 AND (${k}.rdap_at IS NULL OR (COALESCE(${k}.probe_count, 0) = 0 AND ${k}.state <> 'parked-watch')))`;
+}
+
+/**
+ * How to read the unchecked seller departures right now: { index, where }
+ * for alias `k` (the caller adds its own AND terms).
+ *   - the current partial index, once the indexer worker has built it;
+ *   - else the previous partial index (same rows plus the registry-answered
+ *     expirations, which the extra term removes), so a deploy that changes the
+ *     predicate never falls back to the plain seller index while the new one
+ *     is built: on production that count did not finish in 90 s
+ *     (2026-12-02, ~140,000 seller keys, cold), and an unreadable backlog
+ *     reads as stale;
+ *   - else the plain seller index (a database that has neither yet).
+ * Read-only.
+ */
+function sellerUncheckedSource(db, k = 'k') {
+  if (sellerUncheckedIndexReady(db)) return { index: SELLER_UNCHECKED_INDEX, where: keySellerUncheckedSql(k) };
+  for (const name of SELLER_UNCHECKED_INDEX_OLD) {
+    let present = false;
+    try { present = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?").get(name)); } catch (_) { present = false; }
+    if (present) {
+      return { index: name, where: `(${k}.seller_dep = 1 AND ${k}.live = 1 AND ${k}.eligible = 1 AND (${k}.rdap_at IS NULL OR COALESCE(${k}.probe_count, 0) = 0)) AND (${k}.rdap_at IS NULL OR ${k}.state <> 'parked-watch')` };
+    }
+  }
+  return { index: `idx_${TABLE}_seller`, where: keySellerUncheckedSql(k) };
 }
 
 /** True once the partial index over the unchecked seller departures exists. Read-only. */
@@ -167,7 +205,10 @@ function sellerUncheckedIndexReady(db) {
  * when it created the index. Writable handle only.
  */
 function ensureSellerUncheckedIndex(db) {
-  if (sellerUncheckedIndexReady(db)) return false;
+  if (sellerUncheckedIndexReady(db)) {
+    for (const name of SELLER_UNCHECKED_INDEX_OLD) { try { db.exec(`DROP INDEX IF EXISTS ${name}`); } catch (_) { /* a later pass drops it */ } }
+    return false;
+  }
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(TABLE)) return false;
   db.exec(`CREATE INDEX IF NOT EXISTS ${SELLER_UNCHECKED_INDEX} ON ${TABLE} (exit_observed_day, domain) WHERE ${keySellerUncheckedSql(TABLE)}`);
   return true;
@@ -395,6 +436,7 @@ module.exports = {
   keyDueSql,
   keySellerSql,
   keySellerUncheckedSql,
+  sellerUncheckedSource,
   SELLER_UNCHECKED_INDEX,
   sellerUncheckedIndexReady,
   ensureSellerUncheckedIndex,

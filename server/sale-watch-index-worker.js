@@ -36,11 +36,22 @@ async function main() {
     try {
       db.pragma('journal_mode = WAL');
       db.pragma('synchronous = NORMAL');
+      // This connection writes more than any other (the stored verdicts), so it
+      // is the one that most often restarts the log: without a size limit of
+      // its own the -wal file was never cut back when it did (the limit is per
+      // connection, and only the wave's and the server's handles set it).
+      db.pragma('wal_autocheckpoint = 2000');
+      db.pragma(`journal_size_limit = ${require('./sale-watch-reconstruction').SALE_WATCH_JOURNAL_SIZE_LIMIT}`);
     } catch (_) { /* keep the file's journal mode */ }
     const options = data.options || {};
     const envPause = parseInt(process.env.DOMAINSCOUT_SALE_WATCH_INDEX_PAUSE_MS, 10);
     require('./sale-watch-yield').setTransactionPause(Number.isFinite(Number(data.pauseMs)) ? Number(data.pauseMs)
       : (Number.isFinite(envPause) && envPause >= 0 ? envPause : DEFAULT_PAUSE_MS));
+    // Between two write transactions: keep the WAL from being left large (see createWalKeeper).
+    try {
+      const busyTimeoutMs = Number(data.busyTimeoutMs) > 0 ? Math.floor(Number(data.busyTimeoutMs)) : 15000;
+      require('./sale-watch-yield').setBetweenTransactions(require('./sale-watch-reconstruction').createWalKeeper(db, { busyTimeoutMs }));
+    } catch (_) { /* upkeep is advisory */ }
     const startedAt = new Date().toISOString();
     let lastBeat = 0;
     let progress = { indexed: 0, examined: 0 };

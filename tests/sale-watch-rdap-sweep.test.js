@@ -71,7 +71,7 @@ test('(a) transfer 5 days before exit, small cohort -> promoted for immediate fu
     registrarId: '1234', statuses: [], events: [], checkedAt: '2026-09-16T20:20:00Z',
   });
   const result = await rdapSweep(db, { now: NOW, inspectRdap });
-  assert.deepEqual(result, { scanned: 1, checked: 1, seller: 0, sellerOldUnchecked: 0, sellerUnchecked: 0, sellerRechecked: 0, transfers: 1, pending: 0, expirations: 0, deferred: 0, errors: 0, ms: result.ms });
+  assert.deepEqual(result, { scanned: 1, checked: 1, seller: 0, sellerOldUnchecked: 0, sellerUnchecked: 0, sellerUnreadFirst: 0, sellerUnreadChecked: 0, sellerRechecked: 0, failedUnread: 0, cooling: 0, coolingSkips: 0, requeued: result.requeued, transfers: 1, pending: 0, expirations: 0, deferred: 0, errors: 0, ms: result.ms });
   const row = getRow(db, 'a.com');
   assert.equal(row.probe_priority, 1);
   assert.ok(near(row.next_probe_at, NOW.getTime()), 'next_probe_at is ~now');
@@ -147,20 +147,80 @@ test('(e) redemptionPeriod status -> parked-watch/expiration/+45d', async () => 
   assert.ok(near(row.next_probe_at, NOW.getTime() + 45 * 86400000));
 });
 
-test('(f) inspectRdap throws -> errors 1, rdap error stored, row excluded from a second sweep', async () => {
+test('(f) a failed read is not a read: the row stays unread and is asked again; the fourth failure in a row is stored as its check', async () => {
   const db = buildDb();
   insertCandidate(db, { domain: 'f.com', exit_observed_day: '2026-09-10', cohortSize: 1 });
   const inspectRdap = async () => { throw new Error('registry unreachable'); };
   const result = await rdapSweep(db, { now: NOW, inspectRdap });
   assert.equal(result.errors, 1);
+  assert.equal(result.failedUnread, 1);
   assert.equal(result.scanned, 1);
-  const row = getRow(db, 'f.com');
-  const evidence = JSON.parse(row.evidence_json);
+  let evidence = JSON.parse(getRow(db, 'f.com').evidence_json);
+  assert.equal(evidence.discovery.rdap, undefined, 'no record is stored for a failed read');
+  assert.equal(evidence.discovery.rdapCheckedAt, undefined, 'and no check is stamped');
+  assert.equal(evidence.discovery.rdapError, 'registry unreachable');
+  assert.equal(evidence.discovery.rdapFailures, 1);
+
+  // Asked again on the next sweep; a good answer replaces the failure note.
+  const good = async () => ({ registrar: 'Example Registrar', registrarId: '1', statuses: [], events: [], pendingTransfer: false, checkedAt: '2026-09-16T21:20:00Z' });
+  const copy = buildDb();
+  insertCandidate(copy, { domain: 'f.com', exit_observed_day: '2026-09-10', cohortSize: 1 });
+  await rdapSweep(copy, { now: NOW, inspectRdap });
+  const retried = await rdapSweep(copy, { now: NOW, inspectRdap: good });
+  assert.equal(retried.checked, 1);
+  evidence = JSON.parse(getRow(copy, 'f.com').evidence_json);
+  assert.equal(evidence.discovery.rdap.registrar, 'Example Registrar');
+  assert.equal(evidence.discovery.rdapError, undefined);
+  assert.equal(evidence.discovery.rdapFailures, undefined);
+
+  // A registry that never answers does not hold the row forever: the fourth failure is the check.
+  await rdapSweep(db, { now: NOW, inspectRdap });
+  await rdapSweep(db, { now: NOW, inspectRdap });
+  assert.equal(JSON.parse(getRow(db, 'f.com').evidence_json).discovery.rdapFailures, 3);
+  await rdapSweep(db, { now: NOW, inspectRdap });
+  evidence = JSON.parse(getRow(db, 'f.com').evidence_json);
   assert.equal(evidence.discovery.rdap.error, 'registry unreachable');
   assert.ok(evidence.discovery.rdap.checkedAt);
+  const after = await rdapSweep(db, { now: NOW, inspectRdap: async () => { throw new Error('should not be called'); } });
+  assert.equal(after.scanned, 0);
+});
 
+test('(f2) a 404 is an answer: stored at once and not asked again', async () => {
+  const db = buildDb();
+  insertCandidate(db, { domain: 'gone.com', exit_observed_day: '2026-09-10', cohortSize: 1 });
+  const result = await rdapSweep(db, { now: NOW, inspectRdap: async () => ({ error: '404 Not Found', checkedAt: '2026-09-16T20:20:00Z', statuses: [] }) });
+  assert.equal(result.failedUnread, 0);
+  assert.equal(JSON.parse(getRow(db, 'gone.com').evidence_json).discovery.rdap.error, '404 Not Found');
   const second = await rdapSweep(db, { now: NOW, inspectRdap: async () => { throw new Error('should not be called'); } });
   assert.equal(second.scanned, 0);
+});
+
+test('(f3) a registry resting after a 429 costs no read and no write; the row is asked again in the same sweep once the rest is over', async () => {
+  const db = buildDb();
+  insertCandidate(db, { domain: 'rest.com', exit_observed_day: '2026-09-10', cohortSize: 1 });
+  insertCandidate(db, { domain: 'other.org', exit_observed_day: '2026-09-10', cohortSize: 1 });
+  const before = getRow(db, 'rest.com').evidence_json;
+  let restUntil = Date.now() + 40;
+  const asked = [];
+  const inspectRdap = async domain => {
+    if (domain === 'rest.com' && Date.now() < restUntil) return { error: 'Registry rate limit; retry scheduled', cooling: true, retryAt: new Date(restUntil).toISOString(), checkedAt: new Date().toISOString() };
+    asked.push(domain);
+    return { registrar: 'R', registrarId: '1', statuses: [], events: [], pendingTransfer: false, checkedAt: new Date().toISOString() };
+  };
+  // Out of time before the rest ends: nothing is written for the resting row.
+  const cut = await rdapSweep(db, { now: NOW, inspectRdap, minIntervalMs: 0, maxMs: 10 });
+  assert.equal(cut.checked, 1);
+  assert.equal(cut.cooling, 1);
+  assert.equal(cut.errors, 0);
+  assert.equal(getRow(db, 'rest.com').evidence_json, before, 'row untouched');
+  // With time left the sweep waits out the rest and reads it.
+  restUntil = Date.now() + 40;
+  const waited = await rdapSweep(db, { now: NOW, inspectRdap, minIntervalMs: 0, maxMs: 5000 });
+  assert.equal(waited.checked, 1);
+  assert.equal(waited.cooling, 0);
+  assert.ok(waited.coolingSkips >= 1);
+  assert.equal(JSON.parse(getRow(db, 'rest.com').evidence_json).discovery.rdap.registrar, 'R');
+  assert.deepEqual(asked.sort(), ['other.org', 'rest.com']);
 });
 
 test('(g) probe_count 1 is excluded from the population', async () => {

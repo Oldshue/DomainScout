@@ -18,10 +18,20 @@ function transactionPause() {
   return pauseMs;
 }
 
+// Housekeeping the owner of the writing connection wants run between two
+// transactions (the indexer worker's WAL upkeep). It throttles itself; a
+// failure never reaches the drain.
+let betweenTransactions = null;
+
+function setBetweenTransactions(fn) {
+  betweenTransactions = typeof fn === 'function' ? fn : null;
+}
+
 function yieldBetweenTransactions() {
+  if (betweenTransactions) { try { betweenTransactions(); } catch (_) { /* upkeep is advisory */ } }
   return pauseMs > 0
     ? new Promise(resolve => setTimeout(resolve, pauseMs))
     : new Promise(resolve => setImmediate(resolve));
 }
 
-module.exports = { setTransactionPause, transactionPause, yieldBetweenTransactions };
+module.exports = { setTransactionPause, transactionPause, setBetweenTransactions, yieldBetweenTransactions };
