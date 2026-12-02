@@ -29,6 +29,7 @@ const { freeDiskMb } = require('./nrd-importer');
 const { ensureZoneNsUniverseSchema } = require('./zone-ns-universe');
 const { SUFFIX_WEIGHTS, signalWeight, SIGNAL_POLICY_NOTE } = require('./domain-signal-policy');
 const { delegationEvidence } = require('./sale-watch-dns');
+const { isHostDefaultTitle } = require('./website-content-quality');
 const { PROBE_CLIENT_VERSION } = require('./sale-watch-discovery');
 const {
   STATIC_PLATFORM_HOSTS,
@@ -2932,6 +2933,11 @@ const KIT_KEY_GENERIC_RESIDUES = new Set([
 function deriveKitKey(domain, evidence) {
   const title = evidence?.buyerTitle || evidence?.discovery?.homepage?.title;
   if (!title) return null;
+  // A web host's or registrar's own page ("TransIP - Reserved domain", one.com's
+  // "Parked") is shown by every customer of that company: unrelated buyers, not
+  // one operator's brand. 2026-12-02: three unrelated names on TransIP formed a
+  // kit and casinoactu.com lost its sale.
+  if (isHostDefaultTitle(title, { domain, nameservers: evidence?.discovery?.movement?.currentNameservers || evidence?.buyerNameservers || [], registrar: evidence?.discovery?.rdap?.registrar || '' })) return null;
   const domainLower = String(domain || '').toLowerCase();
   const label = domainLower.split('.')[0] || '';
   let key = String(title).toLowerCase();

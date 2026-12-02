@@ -122,7 +122,24 @@ const SOLD_RULE_DAYS = 30;
 const SOLD_RULE_RUN_MS = 240000;
 const SOLD_RULE_BATCH = 25;
 const META_SOLD_RULE = 'assessment_sold_rule';
-const CAN_CHANGE = Object.freeze(['unconfirmed-move', 'acquisition-candidate', 'seller-departure', 'likely-sale', 'transfer-in-progress', 'transfer-completed', 'transferred-and-built']);
+// 'portfolio-kit' since rule 3: a kit formed from a web host's own page title is no kit.
+const CAN_CHANGE = Object.freeze(['unconfirmed-move', 'acquisition-candidate', 'seller-departure', 'likely-sale', 'transfer-in-progress', 'transfer-completed', 'transferred-and-built', 'portfolio-kit']);
+// ── Names that left Spaceship's for-sale nameservers ──────────────────────
+// launch1/launch2.spaceship.net are cataloged as parking on the tapes (they
+// also hold every new Spaceship registration: 35,000 movement rows a day), so
+// those departures are not in the seller index the two queues above read.
+// Since rule 3 such a name is a listing when its registry record sits at
+// another registrar. New departures get their verdict from the ordinary dirty
+// queue after their checks. The ones already stored are found once per
+// SOLD_RULE from the movement tapes: every departure from that pair in the
+// last SPACESHIP_PASS_DAYS days whose stored registry record names another
+// registrar is re-judged (a few dozen a day of about 9,000). One tape is read
+// per round, newest day first; the position is saved in META_SPACESHIP_RULE.
+const SPACESHIP_PASS_DAYS = 21;
+const SPACESHIP_PASS_RUN_MS = 60000;
+const META_SPACESHIP_RULE = 'assessment_spaceship_rule';
+const SPACESHIP_TAPE_ORIGIN = /"prev_ns":\["launch\d*\.spaceship\.(?:net|com)"/;
+const SPACESHIP_ORIGIN_HOST = /^launch\d*\.spaceship\.(?:net|com)$/i;
 const LIVE_STATES_SQL = "('detected','transferring','probing','parked-watch','exited')";
 // Candidate columns the adjudicator reads (candidateEntry / candidateSelectSql
 // eligibility): a change to one of their INPUT KEYS (inputKeySql) marks the
@@ -1030,7 +1047,107 @@ async function runSellerPriority(db, common, { soldRuleMs = SOLD_RULE_RUN_MS, pr
     }
     out.soldRule = { examined: common.totals.examined - before, done: drained };
   }
+  // 3. Once per sale rule: stored departures from Spaceship's for-sale nameservers.
+  try { out.spaceship = await runSpaceshipPass(db, common); } catch (error) { out.spaceship = { ran: false, error: String(error && error.message || error) }; }
   return out;
+}
+
+/** The Spaceship pass's saved state { rule, from, day, offset, done, examined, written, at }, or null. Read-only. */
+function spaceshipRuleState(db) {
+  const raw = metaValue(db, META_SPACESHIP_RULE);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && Number.isFinite(Number(parsed.rule)) ? parsed : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/** The names that left Spaceship's for-sale nameservers for other nameservers on `day`, from the day's zone tape. */
+async function spaceshipDepartures(directory, day) {
+  const fs = require('fs');
+  const readline = require('readline');
+  const names = [];
+  const seen = new Set();
+  let tapes = [];
+  try { tapes = require('./universe-lane').dayMovementTapes(directory, day).filter(t => t.source === 'czds'); } catch (_) { tapes = []; }
+  for (const tape of tapes) {
+    const lines = readline.createInterface({ input: fs.createReadStream(tape.tape), crlfDelay: Infinity });
+    for await (const line of lines) {
+      if (!SPACESHIP_TAPE_ORIGIN.test(line)) continue;
+      let row = null;
+      try { row = JSON.parse(line); } catch (_) { continue; }
+      if (!row || row.selection !== 'departures' || !Array.isArray(row.prev_ns) || !Array.isArray(row.today_ns) || !row.today_ns.length) continue;
+      if (!row.prev_ns.every(ns => SPACESHIP_ORIGIN_HOST.test(String(ns)))) continue;
+      const domain = String(row.domain || '').toLowerCase();
+      if (!domain || seen.has(domain)) continue;
+      seen.add(domain);
+      names.push(domain);
+    }
+  }
+  return names;
+}
+
+// One day's list stays in memory between rounds (a round is a minute; a tape read is seconds).
+let spaceshipDayCache = null;
+/**
+ * One round of the Spaceship pass (see SPACESHIP_PASS_DAYS). Returns
+ * { ran, done, examined, written }. Writable handle only.
+ */
+async function runSpaceshipPass(db, common, { directory = process.env.DOMAINSCOUT_UNIVERSE_DIR || null, runMs = SPACESHIP_PASS_RUN_MS, departures = spaceshipDepartures } = {}) {
+  const rule = Number(evidenceModule.SOLD_RULE) || 0;
+  const state = spaceshipRuleState(db);
+  if (!(rule > 0) || (state && Number(state.rule) === rule && state.done)) return { ran: false, done: true };
+  const today = common.now.toISOString().slice(0, 10);
+  const resume = state && Number(state.rule) === rule && typeof state.day === 'string';
+  const from = resume && typeof state.from === 'string' ? state.from : dayMinus(today, SPACESHIP_PASS_DAYS);
+  let day = resume ? state.day : today;
+  let offset = resume ? Math.max(0, Number(state.offset) || 0) : 0;
+  let examined = resume ? Number(state.examined) || 0 : 0;
+  let written = resume ? Number(state.written) || 0 : 0;
+  const save = done => retryBusy(() => setMeta(db, META_SPACESHIP_RULE, JSON.stringify({ rule, from, day, offset, done, examined, written, at: new Date().toISOString() })), common.totals);
+  if (!directory) { await save(true); return { ran: false, done: true }; }
+  // Registry record of one candidate, by primary key.
+  const registrar = db.prepare(`SELECT CASE WHEN json_valid(evidence_json) THEN json_extract(evidence_json, '$.discovery.rdap.registrar') END AS registrar,
+    CASE WHEN json_valid(evidence_json) THEN json_extract(evidence_json, '$.discovery.rdap.error') END AS error FROM sale_watch_candidates WHERE domain = ?`);
+  const stop = Date.now() + runMs;
+  const startExamined = examined;
+  const startWritten = written;
+  while (day >= from) {
+    if (!spaceshipDayCache || spaceshipDayCache.day !== day || spaceshipDayCache.directory !== directory) {
+      spaceshipDayCache = { day, directory, names: await departures(directory, day) };
+    }
+    const names = spaceshipDayCache.names;
+    while (offset < names.length) {
+      const slice = names.slice(offset, offset + 200);
+      const keys = [];
+      for (const domain of slice) {
+        const row = registrar.get(domain);
+        if (row && row.registrar && !row.error && !/spaceship/i.test(String(row.registrar))) keys.push({ domain, day, noev: 0 });
+      }
+      for (let i = 0; i < keys.length; i += SOLD_RULE_BATCH) {
+        const result = await writeBatchWithRetry(db, keys.slice(i, i + SOLD_RULE_BATCH), { now: common.now, onBatch: common.onBatch, totals: common.totals });
+        written += result.written;
+        common.totals.written += result.written;
+        common.totals.failed += result.failed;
+        await require('./sale-watch-yield').yieldBetweenTransactions();
+      }
+      examined += slice.length;
+      offset += slice.length;
+      await save(false);
+      await yieldToEventLoop();
+      if (Date.now() >= stop) return { ran: true, done: false, examined: examined - startExamined, written: written - startWritten };
+    }
+    day = dayMinus(day, 1);
+    offset = 0;
+    spaceshipDayCache = null;
+    await save(false);
+    if (Date.now() >= stop) return { ran: true, done: false, examined: examined - startExamined, written: written - startWritten };
+  }
+  await save(true);
+  if (common.log) { try { common.log.log(`[SaleWatchAssessments] assess-spaceship-origin: ${examined} departures read, ${written} re-judged, done`); } catch (_) { /* advisory */ } }
+  return { ran: true, done: true, examined: examined - startExamined, written: written - startWritten };
 }
 
 /**
@@ -1501,6 +1618,7 @@ module.exports = {
   META_PROGRESS,
   META_SOLD_RULE, CAN_CHANGE, PRIORITY_DAYS, SOLD_RULE_DAYS,
   soldRuleState, runSellerPriority, departureCohortLookup,
+  META_SPACESHIP_RULE, SPACESHIP_PASS_DAYS, spaceshipRuleState, spaceshipDepartures, runSpaceshipPass,
   rebuildProgress,
   signalCursor,
   DEFAULT_WINDOW_DAYS,
