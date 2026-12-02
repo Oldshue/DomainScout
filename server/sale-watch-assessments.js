@@ -120,6 +120,7 @@ const PRIORITY_INTERVAL_MS = 120000;
 const PRIORITY_RUN_MS = 300000;
 const SOLD_RULE_DAYS = 30;
 const SOLD_RULE_RUN_MS = 240000;
+const SOLD_RULE_BATCH = 25;
 const META_SOLD_RULE = 'assessment_sold_rule';
 const CAN_CHANGE = Object.freeze(['unconfirmed-move', 'acquisition-candidate', 'seller-departure', 'likely-sale', 'transfer-in-progress', 'transfer-completed', 'transferred-and-built']);
 const LIVE_STATES_SQL = "('detected','transferring','probing','parked-watch','exited')";
@@ -1015,7 +1016,9 @@ async function runSellerPriority(db, common, { soldRuleMs = SOLD_RULE_RUN_MS, pr
     let last = before;
     const save = (cursor, done) => setMeta(db, META_SOLD_RULE, JSON.stringify({ rule, from, day: cursor.day, domain: cursor.domain, done, startedAt, at: new Date().toISOString(), examined }));
     const drained = await drainQueue(db, {
-      ...quiet, phase: 'assess-sold-rule', until: () => Date.now() >= stop,
+      // Small reads: each stored row is looked up by primary key in a cold table
+      // (production: 27 s for 200 matches), and a long read holds the worker.
+      ...quiet, batch: Math.min(quiet.batch, SOLD_RULE_BATCH), phase: 'assess-sold-rule', until: () => Date.now() >= stop,
       initial: resume ? { day: state.day, domain: state.domain, from } : { ...top, from },
       cursorOf: k => ({ day: k.day, domain: k.domain, from }),
       onCursor: cursor => { examined += common.totals.examined - last; last = common.totals.examined; save(cursor, false); },
