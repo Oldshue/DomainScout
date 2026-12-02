@@ -163,3 +163,12 @@ test('names not yet re-judged under the current rule are held back, and the coun
   assert.equal(el('sale-watch-subtitle').textContent, '1 name sold with “inference”, past 90 days');
   assert.deepEqual(names(el('sale-watch-daily').innerHTML), ['highinference.com']);
 });
+
+test('a whole name typed with its extension is searched as typed', async () => {
+  const { app, fetches, el } = loadFrontend({ respond: () => page([sold('pay018.com', '2026-11-29')]) });
+  el('sale-watch-search').value = 'pay018.com';
+  app._saleWatchQuery = 'pay018.com';
+  await app.loadSaleWatchSales();
+  await flush();
+  assert.ok(fetches.some(u => /[?&]q=pay018\.com(&|$)/.test(u)), fetches.join(' '));
+});
