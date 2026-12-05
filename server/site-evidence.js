@@ -58,7 +58,7 @@ function ensureSiteEvidenceSchema(db) {
 // A registrar's or host's own page on a name nobody has built on: newly
 // registered, expired, reserved, shut down, or the host's start page. Seen on
 // alternate extensions 2026-12-05 counted as built sites.
-const HOST_DEFAULT_TEXT = /(?:recently registered with|domain registration has expired|registration (?:of this domain )?has expired|reserved domain|domain (?:is|has been) reserved|has been shut down|website is no longer available|this site can.?t be reached|your browser does not support frames|click here to enter|\bpark(?:ed|page|ing page)\b|holding page|domain is registered|whois contact information verification|not available for registration|has been purchased at|this domain has been registered|site is under development|under development|down for maintenance|temporarily offline|tijdelijk offline|server'?s default page|default page|wordpress installation|my wordpress blog|just another wordpress site|theme demo|demo site|хостинг готов|купить|jest utrzymywana na serwerach|お名前\.com|ドメインは.{0,12}取得|domeinmakelaar|domains? \| inquiry|by exabytes|totally awesome idea|something (?:amazing|awesome|great|new) (?:will be|is) (?:constructed|coming|being built)|this is a simple (?:website|page)|срок регистрации домена|домен зарегистрирован|начальная страница домена|домен не привязан|сайт не настроен|域名已过期|域名停靠|default (?:web ?site|server) page|apache2? (?:ubuntu |debian )?default page|welcome to nginx|it works!|future home of|web hosting by|hosted by .{0,30}(?:one\.com|strato|ionos|transip))/i;
+const HOST_DEFAULT_TEXT = /(?:recently registered with|domain registration has expired|registration (?:of this domain )?has expired|reserved domain|domain (?:is|has been) reserved|has been shut down|website is no longer available|this site can.?t be reached|your browser does not support frames|click here to enter|launching soon|default index|doména je zaregistrovaná|\bpark(?:ed|page|ing page)\b|holding page|domain is registered|whois contact information verification|not available for registration|has been purchased at|this domain has been registered|site is under development|under development|down for maintenance|temporarily offline|tijdelijk offline|server'?s default page|default page|wordpress installation|my wordpress blog|just another wordpress site|theme demo|demo site|хостинг готов|купить|jest utrzymywana na serwerach|お名前\.com|ドメインは.{0,12}取得|domeinmakelaar|domains? \| inquiry|by exabytes|totally awesome idea|something (?:amazing|awesome|great|new) (?:will be|is) (?:constructed|coming|being built)|this is a simple (?:website|page)|срок регистрации домена|домен зарегистрирован|начальная страница домена|домен не привязан|сайт не настроен|域名已过期|域名停靠|default (?:web ?site|server) page|apache2? (?:ubuntu |debian )?default page|welcome to nginx|it works!|future home of|web hosting by|hosted by .{0,30}(?:one\.com|strato|ionos|transip))/i;
 // Slot and pirate-video pages planted on lapsed or hacked names; they often paste the name into the title.
 const HIJACK_SPAM_TEXT = /(?:slot gacor|situs (?:slot|judi|toto)|\btogel\b|scatter hitam|maxwin|\brtp\b|在线观看|免费观看|影院)/i;
 const TEMPLATE_TITLE = /^(?:page title|title|document|react app|vite(?: \+ \w+)?|vite app|next\.?js app|create next app|nuxt app|my (?:site|website|app)|website|site|new tab|index|default|localhost|hq)$/i;
@@ -267,12 +267,12 @@ function resolveQueueConcurrencyFromEnv(raw = process.env[QUEUE_CONCURRENCY_ENV_
 }
 
 /**
- * Runs classifySite on a worker thread. Returns { classify(domain), close() }.
+ * Runs classifySite in a child process (own event loop, own DNS thread pool). Returns { classify(domain), close() }.
  * The worker is started on first use and started again if it dies; checks in
  * flight when it dies reject, and the caller keeps the stored row.
  */
 function createSiteProbeWorker(opts = {}) {
-  const { Worker } = require('node:worker_threads');
+  const { fork } = require('node:child_process');
   const file = opts.file || require('node:path').join(__dirname, 'site-evidence-worker.js');
   const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : 150000;
   let worker = null;
@@ -284,8 +284,9 @@ function createSiteProbeWorker(opts = {}) {
   };
   function ensure() {
     if (worker) return worker;
-    const started = new Worker(file);
+    const started = fork(file, [], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'] });
     started.unref();
+    started.channel?.unref?.();
     started.on('message', (message) => {
       const entry = waiting.get(message && message.id);
       if (!entry) return;
@@ -305,7 +306,7 @@ function createSiteProbeWorker(opts = {}) {
       const timer = setTimeout(() => { waiting.delete(id); reject(new Error('site probe timed out in worker')); }, timeoutMs);
       timer.unref?.();
       waiting.set(id, { resolve, reject, timer });
-      try { ensure().postMessage({ id, domain }); }
+      try { ensure().send({ id, domain }); }
       catch (error) { waiting.delete(id); clearTimeout(timer); reject(error); }
     });
   }
@@ -313,7 +314,7 @@ function createSiteProbeWorker(opts = {}) {
     const current = worker;
     worker = null;
     failAll('site probe worker closed');
-    if (current) await current.terminate();
+    if (current) current.kill();
   }
   return { classify, close };
 }
@@ -327,7 +328,7 @@ function createProbeQueue(db, opts = {}) {
     : (resolveQueueConcurrencyFromEnv() ?? DEFAULT_QUEUE_CONCURRENCY);
   const spacingMs = Number.isFinite(opts.spacingMs) && opts.spacingMs >= 0 ? opts.spacingMs : DEFAULT_QUEUE_SPACING_MS;
   const inspectOpt = opts.inspect;
-  // Production reads sites on a worker thread; a caller that injects its own reader (tests) stays in-thread.
+  // Production reads sites in a child process; a caller that injects its own reader (tests) stays in-thread.
   const probeWorker = inspectOpt || opts.classify ? null : createSiteProbeWorker();
   const classifyOpt = opts.classify || (probeWorker ? probeWorker.classify : undefined);
   const queued = new Set();

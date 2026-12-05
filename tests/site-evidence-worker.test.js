@@ -1,6 +1,6 @@
 'use strict';
 
-// Site checks run on a worker thread (server/site-evidence.js createSiteProbeWorker)
+// Site checks run in their own process (server/site-evidence.js createSiteProbeWorker)
 // so a busy main thread cannot turn a live site into a dead one.
 
 const test = require('node:test');
