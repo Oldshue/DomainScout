@@ -159,6 +159,7 @@ async function refreshSiteEvidence(db, domains, opts = {}) {
   const spacingMs = Number.isFinite(opts.spacingMs) && opts.spacingMs >= 0 ? opts.spacingMs : DEFAULT_SPACING_MS;
   const maxAgeDays = Number.isFinite(opts.maxAgeDays) && opts.maxAgeDays >= 0 ? opts.maxAgeDays : DEFAULT_MAX_AGE_DAYS;
   const inspectOpt = opts.inspect;
+  const classify = typeof opts.classify === 'function' ? opts.classify : ((domain) => classifySite(domain, { inspect: inspectOpt }));
 
   const summary = { checked: 0, built: 0, parked: 0, forSale: 0, placeholder: 0, dead: 0, unknown: 0 };
   try {
@@ -197,9 +198,11 @@ async function refreshSiteEvidence(db, domains, opts = {}) {
         if (spacingMs) await new Promise((resolve) => setTimeout(resolve, spacingMs));
         let classified;
         try {
-          classified = await classifySite(domain, { inspect: inspectOpt });
+          classified = await classify(domain);
         } catch (_) {
-          classified = { status: 'dead', title: null, finalHost: null, httpStatus: null };
+          // The check itself failed (worker lost, internal error). That says nothing about the site: keep the stored row.
+          summary.failed = (summary.failed || 0) + 1;
+          continue;
         }
         const checkedAt = new Date().toISOString();
         try {
@@ -263,18 +266,77 @@ function resolveQueueConcurrencyFromEnv(raw = process.env[QUEUE_CONCURRENCY_ENV_
   return n;
 }
 
+/**
+ * Runs classifySite on a worker thread. Returns { classify(domain), close() }.
+ * The worker is started on first use and started again if it dies; checks in
+ * flight when it dies reject, and the caller keeps the stored row.
+ */
+function createSiteProbeWorker(opts = {}) {
+  const { Worker } = require('node:worker_threads');
+  const file = opts.file || require('node:path').join(__dirname, 'site-evidence-worker.js');
+  const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : 150000;
+  let worker = null;
+  let nextId = 1;
+  const waiting = new Map();
+  const failAll = (reason) => {
+    for (const [, entry] of waiting) { clearTimeout(entry.timer); entry.reject(new Error(reason)); }
+    waiting.clear();
+  };
+  function ensure() {
+    if (worker) return worker;
+    const started = new Worker(file);
+    started.unref();
+    started.on('message', (message) => {
+      const entry = waiting.get(message && message.id);
+      if (!entry) return;
+      waiting.delete(message.id);
+      clearTimeout(entry.timer);
+      if (message.error) entry.reject(new Error(message.error)); else entry.resolve(message.result);
+    });
+    const gone = (reason) => { if (worker === started) worker = null; failAll(reason); };
+    started.on('error', (error) => gone(`site probe worker error: ${error.message}`));
+    started.on('exit', () => gone('site probe worker exited'));
+    worker = started;
+    return worker;
+  }
+  function classify(domain) {
+    return new Promise((resolve, reject) => {
+      const id = nextId++;
+      const timer = setTimeout(() => { waiting.delete(id); reject(new Error('site probe timed out in worker')); }, timeoutMs);
+      timer.unref?.();
+      waiting.set(id, { resolve, reject, timer });
+      try { ensure().postMessage({ id, domain }); }
+      catch (error) { waiting.delete(id); clearTimeout(timer); reject(error); }
+    });
+  }
+  async function close() {
+    const current = worker;
+    worker = null;
+    failAll('site probe worker closed');
+    if (current) await current.terminate();
+  }
+  return { classify, close };
+}
+
+// Names read per pass of the queue: a newly asked name waits for at most this many, not for the whole backlog.
+const QUEUE_SLICE = 48;
+
 function createProbeQueue(db, opts = {}) {
   const concurrency = Number.isFinite(opts.concurrency) && opts.concurrency > 0
     ? Math.floor(opts.concurrency)
     : (resolveQueueConcurrencyFromEnv() ?? DEFAULT_QUEUE_CONCURRENCY);
   const spacingMs = Number.isFinite(opts.spacingMs) && opts.spacingMs >= 0 ? opts.spacingMs : DEFAULT_QUEUE_SPACING_MS;
   const inspectOpt = opts.inspect;
+  // Production reads sites on a worker thread; a caller that injects its own reader (tests) stays in-thread.
+  const probeWorker = inspectOpt || opts.classify ? null : createSiteProbeWorker();
+  const classifyOpt = opts.classify || (probeWorker ? probeWorker.classify : undefined);
   const queued = new Set();
   let drainPromise = null;
 
   async function drainLoop() {
     while (queued.size) {
-      const batch = Array.from(queued);
+      // Newest asks first: Set order is insertion order, so take from the end.
+      const batch = Array.from(queued).slice(-QUEUE_SLICE);
       try {
         await refreshSiteEvidence(db, batch, {
           budget: batch.length,
@@ -282,6 +344,7 @@ function createProbeQueue(db, opts = {}) {
           spacingMs,
           maxAgeDays: 0,
           inspect: inspectOpt,
+          classify: classifyOpt,
         });
       } catch (err) {
         console.warn(`[SiteEvidence] probe queue refresh failed: ${err.message}`);
@@ -432,5 +495,6 @@ module.exports = {
   sampleThemeRegistrations,
   themeBuiltSignal,
   createProbeQueue,
+  createSiteProbeWorker,
   resolveQueueConcurrencyFromEnv,
 };
