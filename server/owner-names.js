@@ -270,6 +270,21 @@ function createOwnerNamesLane(options = {}) {
     return { ...parsed, added, watchSource: WATCH_TLDS.includes(parsed.tld), total: q.nameCount.get().n };
   }
 
+  // Additive bulk add: names already on the list stay, nothing is removed.
+  function addNames(body) {
+    const { accepted, rejected } = normalizeAll(parseNameInput(body));
+    const { db, q } = S();
+    const at = isoNow();
+    const added = inTransaction(db, () => {
+      let n = 0;
+      for (const name of accepted.values()) n += q.nameInsert.run(name.domain, name.label, name.tld, at).changes;
+      return n;
+    });
+    if (q.nameCount.get().n > MAX_NAMES) throw requestError(`At most ${MAX_NAMES} names are supported`, 413);
+    afterChange(added > 0);
+    return { added, total: q.nameCount.get().n, watchedLabels: q.watchedCount.get().n, rejectedCount: rejected.length, rejected: rejected.slice(0, 20) };
+  }
+
   function removeName(raw) {
     const parsed = normalizeDomain(raw);
     if (!parsed) throw requestError('Not a valid domain name');
@@ -630,7 +645,7 @@ function createOwnerNamesLane(options = {}) {
 
   return {
     enabled, storePath,
-    replaceNames, addName, removeName, listNames,
+    replaceNames, addName, addNames, removeName, listNames,
     run, schedule, inventory, matches, rollup, health, close,
     get running() { return running; },
   };
@@ -655,6 +670,8 @@ function registerOwnerNameRoutes(app, lane) {
   app.put('/api/owner-names', guard, jsonBody, textBody, handle(req => lane.replaceNames(req.body)));
   app.post('/api/owner-names', guard, jsonBody, textBody, handle((req, res) => {
     const body = req.body;
+    // A list ({ "domains": [...] } or a JSON array) adds every name and removes none.
+    if (Array.isArray(body) || Array.isArray(body?.domains)) return lane.addNames(body);
     const domain = typeof body === 'string' ? body.trim() : body?.domain;
     const result = lane.addName(domain);
     res.status(result.added ? 201 : 200);

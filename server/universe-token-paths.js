@@ -27,6 +27,8 @@ const AGENT_TOKEN_POST_PATHS = Object.freeze([
   // Listing sweep remote workers (bin/listing-sweep-worker.mjs): take a batch of the pass, report what was read.
   '/api/sale-watch/listing-sweep/lease',
   '/api/sale-watch/listing-sweep/results',
+  // The portfolio host keeps My names current: POST only adds names, never removes (server/owner-names.js).
+  '/api/owner-names',
 ]);
 
 module.exports = { AGENT_TOKEN_POST_PATHS, UNIVERSE_TOKEN_POST_PATHS };

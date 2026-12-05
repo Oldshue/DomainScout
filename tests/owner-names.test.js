@@ -258,3 +258,15 @@ test('lane is on by default and off only with DOMAINSCOUT_OWNER_NAMES_ENABLED=0'
   assert.equal(on.ownerNamesEnabled({}), true);
   assert.equal(on.ownerNamesEnabled({ DOMAINSCOUT_OWNER_NAMES_ENABLED: '0' }), false);
 });
+
+test('bulk add keeps every existing name, adds the missing ones, and is open to the agent token', async t => {
+  const { lane } = await fixture(t);
+  lane.replaceNames(['workpilot.com', 'quillharbor.org']);
+  const first = lane.addNames({ domains: ['workpilot.com', 'cafézen.ai', 'bad entry!'] });
+  assert.equal(first.added, 1);
+  assert.equal(first.total, 3);
+  assert.equal(first.rejectedCount, 1);
+  assert.equal(lane.addNames(['workpilot.com', 'cafézen.ai']).added, 0);
+  assert.equal(lane.listNames().total, 3);
+  assert.ok(require('../server/universe-token-paths').AGENT_TOKEN_POST_PATHS.includes('/api/owner-names'));
+});
