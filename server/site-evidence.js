@@ -55,24 +55,54 @@ function ensureSiteEvidenceSchema(db) {
   }
 }
 
+// A registrar's or host's own page on a name nobody has built on: newly
+// registered, expired, reserved, shut down, or the host's start page. Seen on
+// alternate extensions 2026-12-05 counted as built sites.
+const HOST_DEFAULT_TEXT = /(?:recently registered with|domain registration has expired|registration (?:of this domain )?has expired|reserved domain|domain (?:is|has been) reserved|has been shut down|website is no longer available|this site can.?t be reached|your browser does not support frames|click here to enter|\bpark(?:ed|page|ing page)\b|holding page|domain is registered|whois contact information verification|not available for registration|has been purchased at|this domain has been registered|site is under development|under development|down for maintenance|temporarily offline|tijdelijk offline|server'?s default page|default page|wordpress installation|my wordpress blog|just another wordpress site|theme demo|demo site|хостинг готов|купить|jest utrzymywana na serwerach|お名前\.com|ドメインは.{0,12}取得|domeinmakelaar|domains? \| inquiry|by exabytes|totally awesome idea|something (?:amazing|awesome|great|new) (?:will be|is) (?:constructed|coming|being built)|this is a simple (?:website|page)|срок регистрации домена|домен зарегистрирован|начальная страница домена|домен не привязан|сайт не настроен|域名已过期|域名停靠|default (?:web ?site|server) page|apache2? (?:ubuntu |debian )?default page|welcome to nginx|it works!|future home of|web hosting by|hosted by .{0,30}(?:one\.com|strato|ionos|transip))/i;
+// Slot and pirate-video pages planted on lapsed or hacked names; they often paste the name into the title.
+const HIJACK_SPAM_TEXT = /(?:slot gacor|situs (?:slot|judi|toto)|\btogel\b|scatter hitam|maxwin|\brtp\b|在线观看|免费观看|影院)/i;
+const TEMPLATE_TITLE = /^(?:page title|title|document|react app|vite(?: \+ \w+)?|vite app|next\.?js app|create next app|nuxt app|my (?:site|website|app)|website|site|new tab|index|default|localhost|hq)$/i;
+const RETRY_DELAYS_MS = Object.freeze([2000, 8000]);
+
+// The inspector reports an HTTP error status as an error message that starts with the code.
+function answeredWithError(result) {
+  return !!(result && /^\d{3}\b/.test(String(result.error || '')));
+}
+
+function noResponse(result) {
+  return !result || result.error || !result.finalUrl;
+}
+
 /**
  * Classifies one domain's live homepage via opts.inspect (default:
- * sale-watch-discovery's inspectHomepage). error/no response -> 'dead';
- * parked -> 'parked' ('for-sale' when the title or final URL reads as a
- * sales lander); placeholder -> 'placeholder'; active with a non-empty
- * title -> 'built'; else 'unknown'. Never throws.
+ * sale-watch-discovery's inspectHomepage).
+ *
+ * built: the page answers 2xx, reads as an operating site (not a sales
+ * lander, parking page, placeholder, access wall, spam or a registrar/host
+ * default page) and has a title that says more than the domain itself.
+ * A name that only forwards to another operating site is built too.
+ * A fetch that gets no response is tried again before it is called dead:
+ * one missed fetch in a burst is not a dead site. Never throws.
  */
 async function classifySite(domain, opts = {}) {
   const inspect = opts.inspect || require('./sale-watch-discovery').inspectHomepage;
+  const delays = Array.isArray(opts.retryDelaysMs) ? opts.retryDelaysMs : RETRY_DELAYS_MS;
   let result = null;
-  try {
-    result = await inspect(domain);
-  } catch (_) {
-    result = null;
+  for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+    if (attempt) await new Promise((resolve) => setTimeout(resolve, delays[attempt - 1]));
+    try {
+      result = await inspect(domain);
+    } catch (_) {
+      result = null;
+    }
+    // An HTTP error status is an answer from the site; only silence is retried.
+    if (!noResponse(result) || answeredWithError(result)) break;
   }
-  if (!result || result.error || !result.finalUrl) {
+  if (noResponse(result)) {
+    // 401/403/5xx: something is serving the name but would not show it to us. Not dead, and not readable.
+    const refused = answeredWithError(result) && !/^(?:404|410)\b/.test(String(result.error));
     return {
-      status: 'dead',
+      status: refused ? 'unknown' : 'dead',
       title: (result && result.title) || null,
       finalHost: (result && result.finalHost) || null,
       httpStatus: (result && result.status) || null,
@@ -85,19 +115,36 @@ async function classifySite(domain, opts = {}) {
   const description = result.description || null;
   const textSample = result.textSample || null;
   const summary = description || textSample || null;
+  const done = (status) => ({ status, title, finalHost, httpStatus, summary });
   if (result.parked) {
     const sample = `${title || ''}\n${result.finalUrl || ''}`;
-    return { status: FOR_SALE_TEXT.test(sample) ? 'for-sale' : 'parked', title, finalHost, httpStatus, summary };
+    return done(FOR_SALE_TEXT.test(sample) ? 'for-sale' : 'parked');
   }
-  if (result.placeholder) {
-    return { status: 'placeholder', title, finalHost, httpStatus, summary };
-  }
+  if (result.placeholder) return done('placeholder');
+  if (HOST_DEFAULT_TEXT.test(`${title || ''}\n${textSample || ''}`)) return done('parked');
+  const ownHost = String(domain || '').toLowerCase().replace(/^www\./, '');
+  const label = ownHost.split('.')[0].replace(/[^a-z0-9]/g, '');
+  const compact = (value) => String(value || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  // A gambling or link-farm page under some other brand is spam; one that trades under this very name is a site in use.
+  if (HIJACK_SPAM_TEXT.test(title || '')) return done('spam');
+  if (result.purpose && result.purpose.kind === 'spam' && !(label.length >= 4 && compact(title).includes(label))) return done('spam');
   const success = httpStatus >= 200 && httpStatus < 300;
-  const hasSubstantialText = !!(textSample && textSample.length >= 80);
-  if (success && (title || hasSubstantialText)) {
-    return { status: 'built', title, finalHost, httpStatus, summary };
+  if (!success || !title) return done('unknown');
+  // Inspectors that report purpose say whether the page is an operating site.
+  if (result.active === false && result.purpose && result.purpose.kind !== 'spam') return done('unknown');
+  const bareTitle = title.toLowerCase().replace(/^https?:\/\//, '').replace(/^www\./, '').replace(/[\s/]+$/g, '').trim();
+  if (TEMPLATE_TITLE.test(title.trim())) return done('placeholder');
+  // A title that is only the address is what a host shows before anyone builds.
+  // It counts as built only when the page itself says something more: eight or more words that are not the name.
+  if (bareTitle === ownHost || (finalHost && bareTitle === finalHost)) {
+    const words = new Set(String(textSample || '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((word) => word.length > 1 && !compact(ownHost).includes(compact(word)) && compact(word) !== label));
+    return done(words.size >= 8 ? 'built' : 'placeholder');
   }
-  return { status: 'unknown', title, finalHost, httpStatus, summary };
+  if (finalHost === ownHost || !finalHost) {
+    const { destinationIdentity } = require('./sale-watch-evidence');
+    if (destinationIdentity({ domain: ownHost, title, finalUrl: result.finalUrl }).templateTitle) return done('placeholder');
+  }
+  return done('built');
 }
 
 /**
@@ -175,6 +222,7 @@ async function refreshSiteEvidence(db, domains, opts = {}) {
         else if (classified.status === 'for-sale') summary.forSale += 1;
         else if (classified.status === 'placeholder') summary.placeholder += 1;
         else if (classified.status === 'dead') summary.dead += 1;
+        else if (classified.status === 'spam') summary.spam = (summary.spam || 0) + 1;
         else summary.unknown += 1;
       }
     }
