@@ -1,18 +1,21 @@
 'use strict';
 
-// Worker thread for the site-evidence probe queue (server/site-evidence.js
-// createSiteProbeWorker). The main thread of the server is regularly busy for
-// 10-20 s at a time; a fetch started there times out while it waits and the
-// site reads as dead. Fetching and classifying here keeps its own event loop.
+// Site reader for the site-evidence probe queue (server/site-evidence.js
+// createSiteProbeWorker), run as its own process. The server's main thread is
+// regularly busy for 10-20 s at a time and its libuv thread pool (DNS lookups)
+// is shared with worker threads, so a fetch started anywhere inside the server
+// process can time out while it waits and the site reads as dead. A separate
+// process has its own event loop and its own thread pool.
 
-const { parentPort } = require('node:worker_threads');
 const { classifySite } = require('./site-evidence');
 
-parentPort.on('message', async (message) => {
+process.on('message', async (message) => {
   const { id, domain } = message || {};
   try {
-    parentPort.postMessage({ id, result: await classifySite(domain) });
+    process.send({ id, result: await classifySite(domain) });
   } catch (error) {
-    parentPort.postMessage({ id, error: String((error && error.message) || error) });
+    process.send({ id, error: String((error && error.message) || error) });
   }
 });
+// The server going away takes this reader with it.
+process.on('disconnect', () => process.exit(0));

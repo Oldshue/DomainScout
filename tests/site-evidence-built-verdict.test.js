@@ -27,6 +27,7 @@ test('registrar and host pages are never built, titled or not', async () => {
   assert.equal(await verdict('quillharbor.se', { title: 'Parked at Loopia', textSample: '' }), 'parked');
   assert.equal(await verdict('quillharbor.world', { title: 'Registrant WHOIS contact information verification | Namecheap.com' }), 'parked');
   assert.equal(await verdict('quillharbor.org', { title: 'This site is under development' }), 'parked');
+  assert.equal(await verdict('quillharbor.dev', { title: 'quillharbor.dev', textSample: 'quillharbor.dev quillharbor.dev Launching Soon Launching Soon Contact Us Drop us a line Name Email Send This site is protected' }), 'parked');
 });
 
 test('a page with no title is not built', async () => {
