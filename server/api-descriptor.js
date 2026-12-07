@@ -183,6 +183,40 @@ const ENDPOINTS = [
     response: 'GET: JSON { ranges: [{ id, name, start, end, source, position, remaining, entries, parseErrors, domains, launches, errors, lastError, startedAt, updatedAt, completedAt }], pending, remaining }. POST: 202 JSON { queued, duplicates, replay }; 400 for an unknown log or an invalid range; 401 without a valid token.',
   },
   {
+    path: "/api/keywords/emergent",
+    summary: "Words, two-word phrases and coined terms in newly registered names, ranked by how far the period sits above the share each term held in the 28 days before (server/emergent-keywords.js). Source: every name added to every zone each day. A term counts only where the name uses it as a word. Ranking weighs independent uses, so one registrant's batch is not a rise; names is the plain count and always equals the list from /api/keywords/names for the same term, kind, scope and days.",
+    params: [
+      { name: "window", type: "integer", required: false, description: "Days in the period, ending on the latest day: 1, 3, 7 or 14. Default 3." },
+      { name: "scope", type: "string", required: false, description: "\"all\" (default; every extension that carries signal) or \"com\"." },
+      { name: "view", type: "string", required: false, description: "\"rising\" (default; words and phrases at least twice their usual share), \"new\" (no registrations in the 28 days before), \"coined\" (terms that are not dictionary words) or \"top\" (most registered)." },
+      { name: "q", type: "string", required: false, description: "Keep only terms containing these letters." },
+      { name: "limit", type: "integer", required: false, description: "Rows to return (1-500). Default 100." },
+      { name: "offset", type: "integer", required: false, description: "Rows to skip. Default 0." },
+    ],
+    response: "200 JSON { status: \"ok\", window, scope, view, latestDay, windowDays, baselineDays, windowTotal, seriesDays, excludedExtensions, builtAt, total, offset, limit, rows: [{ term, kind: \"word\" | \"phrase\" | \"coined\", names, shapes (independent uses), baselineNames, expected, score, activeDays, isNew, timesUsual, series (names per day over seriesDays), examples }] }. While the first index is being built: { status: \"building\", rows: [] }.",
+  },
+  {
+    path: "/api/keywords/names",
+    summary: "Every newly registered name that uses one keyword, newest day first (.com first within a day), with the count per day. Reads the daily zone-addition tapes directly, so any keyword can be looked up whether or not it is ranked.",
+    params: [
+      { name: "term", type: "string", required: true, description: "The keyword: letters and digits, 2 to 40 characters." },
+      { name: "mode", type: "string", required: false, description: "\"word\" (default; names that use the term as a word) or \"contains\" (names with those letters anywhere)." },
+      { name: "kind", type: "string", required: false, description: "With mode=word: \"word\", \"phrase\" or \"coined\", to match a ranked row exactly. Omit to accept any." },
+      { name: "scope", type: "string", required: false, description: "\"all\" (default) or \"com\"." },
+      { name: "days", type: "integer", required: false, description: "Days to read, ending on the latest day (1-90). Default 30." },
+      { name: "limit", type: "integer", required: false, description: "Names to return (1-1000). Default 200." },
+      { name: "offset", type: "integer", required: false, description: "Names to skip. Default 0." },
+    ],
+    response: "200 JSON { term, kind, mode, scope, total, latestDay, oldestDay, days: [{ day, names }], names: [{ label, extensions, day }], listed, truncated (true when more than 5,000 names match; total still counts all of them), offset, limit }.",
+  },
+  {
+    path: "/api/keywords/status",
+    summary: "Whether the keyword rankings cover the latest day of zone additions.",
+    params: [
+    ],
+    response: "200 JSON { latestDay, latestTapeDay, current, builtAt, indexedDays, building, lastBuild, lastError }.",
+  },
+  {
     path: '/api/universe/themes',
     summary: 'Serves the vendored theme-convergence engine (independence-breadth scoring with single-actor-kit collapse) precomputed from the cloud registration-universe tapes, or (source=sales) from the Sale Watch likely-sale ledger.',
     params: [
@@ -534,6 +568,9 @@ const ASKS = {
   "/api/universe/observed/run": "Operator trigger. Not for reading.",
   "/api/universe/observed/status": "Operator status of one observed extension.",
   "/api/universe/ct/replay": "Operator route: read a past stretch of a certificate log again. Not for reading.",
+  "/api/keywords/emergent": "Keywords rising in newly registered names over the last 1, 3, 7 or 14 days.",
+  "/api/keywords/names": "Every newly registered name that uses one keyword, with counts per day.",
+  "/api/keywords/status": "Whether the keyword rankings are up to date.",
   "/api/universe/themes": "Themes many independent people are registering or building names around, rising against the span before.",
   "/api/domainlab/daily": "Words counted in each day's new registrations.",
   "/api/domainlab/trending": "Words trending in newly registered names right now.",

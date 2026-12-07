@@ -32,14 +32,14 @@
         All <span class="count" id="count-all">—</span>
       </div>
       <div class="stream-tab" data-stream="pending-delete" onclick="app.setStream('pending-delete')">
-        ⏳ Pending <span class="count" id="count-pending-delete">—</span>
+        <span class="tab-icon" aria-hidden="true">⏳</span> Pending <span class="count" id="count-pending-delete">—</span>
       </div>
       <div class="stream-tab" data-stream="just-dropped" onclick="app.setStream('just-dropped')">
-        💧 Dropped <span class="count" id="count-just-dropped">—</span>
+        <span class="tab-icon" aria-hidden="true">💧</span> Dropped <span class="count" id="count-just-dropped">—</span>
       </div>
       <div class="stream-tab-group">
         <div class="stream-tab stream-tab-group-label" id="godaddy-tab" onclick="app.toggleDropdown('godaddy-dropdown', 'godaddy-tab', event)">
-          🔨 GoDaddy <span class="stream-tab-arrow">▾</span>
+          <span class="tab-icon" aria-hidden="true">🔨</span> GoDaddy <span class="stream-tab-arrow">▾</span>
         </div>
         <div class="stream-dropdown" id="godaddy-dropdown">
           <div class="stream-dropdown-item" data-stream="godaddy-auction" onclick="app.setStreamDropdown('godaddy-auction', 'godaddy-tab', 'godaddy-dropdown')">Auctions <span class="count" id="count-godaddy-auction">—</span></div>
@@ -48,27 +48,27 @@
         </div>
       </div>
       <div class="stream-tab" data-stream="namecheap-auction" onclick="app.setStream('namecheap-auction')">
-        🏷 Namecheap <span class="count" id="count-namecheap-auction">—</span>
+        <span class="tab-icon" aria-hidden="true">🏷</span> Namecheap <span class="count" id="count-namecheap-auction">—</span>
       </div>
       <div class="stream-tab" data-stream="dynadot-auction" style="display:none" onclick="app.setStream('dynadot-auction')">
-        🏷 Dynadot <span class="count" id="count-dynadot-auction">—</span>
+        <span class="tab-icon" aria-hidden="true">🏷</span> Dynadot <span class="count" id="count-dynadot-auction">—</span>
       </div>
       <div class="stream-tab" data-stream="marketplace" onclick="app.setStream('marketplace')">
-        🏪 Market <span class="count" id="count-marketplace">—</span>
+        <span class="tab-icon" aria-hidden="true">🏪</span> Market <span class="count" id="count-marketplace">—</span>
       </div>
 
       <div class="stream-tab sale-watch-tab" data-stream="_salewatch" onclick="app.setStream('_salewatch')">
-        ◉ Sale Watch
+        <span class="tab-icon" aria-hidden="true">◉</span> Sale Watch
       </div>
       <div class="stream-tab" data-stream="_mynames" onclick="app.setStream('_mynames')">
-        ◎ My names
+        <span class="tab-icon" aria-hidden="true">◎</span> My names
       </div>
 
       <div class="stream-nav-divider"></div>
 
       <div class="stream-tab-group">
         <div class="stream-tab stream-tab-group-label" id="expiring-tab" onclick="app.openStreamGroup('_expiring90', 'expiring-dropdown', 'expiring-tab', event)">
-          ⏱ Expiring <span class="count" id="count-expiring-active">—</span> <span class="stream-tab-arrow">▾</span>
+          <span class="tab-icon" aria-hidden="true">⏱</span> Expiring <span class="count" id="count-expiring-active">—</span> <span class="stream-tab-arrow">▾</span>
         </div>
         <div class="stream-dropdown" id="expiring-dropdown">
           <div class="stream-dropdown-item" data-stream="_expiring1" onclick="app.setStreamDropdown('_expiring1', 'expiring-tab', 'expiring-dropdown')">Next 1 day <span class="count" id="count-expiring1">—</span></div>
@@ -82,7 +82,7 @@
 
       <div class="stream-tab-group">
         <div class="stream-tab stream-tab-group-label" id="expired-tab" onclick="app.openStreamGroup('_expired90', 'expired-dropdown', 'expired-tab', event)">
-          💀 Expired <span class="count" id="count-expired-active">—</span> <span class="stream-tab-arrow">▾</span>
+          <span class="tab-icon" aria-hidden="true">💀</span> Expired <span class="count" id="count-expired-active">—</span> <span class="stream-tab-arrow">▾</span>
         </div>
         <div class="stream-dropdown" id="expired-dropdown">
           <div class="stream-dropdown-item" data-stream="_expired1" onclick="app.setStreamDropdown('_expired1', 'expired-tab', 'expired-dropdown')">Last 1 day <span class="count" id="count-expired1">—</span></div>
@@ -97,47 +97,43 @@
       <div class="stream-nav-divider"></div>
 
       <div class="stream-tab" onclick="app.openWatchPanel()" title="Names you are watching for auction">
-        👁 Watching <span class="count" id="count-watching">—</span>
+        <span class="tab-icon" aria-hidden="true">👁</span> Watching <span class="count" id="count-watching">—</span>
       </div>
       <div class="stream-tab" data-stream="_saved" onclick="app.setStream('_saved')">
-        ★ Saved <span class="count" id="count-saved-view">—</span>
+        <span class="tab-icon" aria-hidden="true">★</span> Saved <span class="count" id="count-saved-view">—</span>
       </div>
       <div class="stream-tab" data-stream="_unseen" onclick="app.setStream('_unseen')">
-        ● Unseen <span class="count" id="count-unseen-view">—</span>
+        <span class="tab-icon" aria-hidden="true">●</span> Unseen <span class="count" id="count-unseen-view">—</span>
       </div>
 
       <div class="stream-nav-divider"></div>
 
       <div class="stream-tab" data-stream="_research" onclick="app.setStream('_research')">
-        🔍 Research
-      </div>
-
-      <div class="stream-tab" data-stream="_lookup" onclick="app.setStream('_lookup')">
-        🌐 Lookup
+        <span class="tab-icon" aria-hidden="true">🔍</span> Research
       </div>
 
       <div class="stream-tab" data-stream="_keywords" onclick="app.setStream('_keywords')">
-        🌱 Keywords
+        <span class="tab-icon" aria-hidden="true">🌱</span> Keywords
       </div>
 
-      <div class="stream-tab" data-stream="_trending" onclick="app.setStream('_trending')">
-        🔥 Trending
+      <div class="stream-tab-group">
+        <div class="stream-tab stream-tab-group-label" id="more-tab" onclick="app.toggleDropdown('more-dropdown', 'more-tab', event)">
+          More <span class="stream-tab-arrow">▾</span>
+        </div>
+        <div class="stream-dropdown" id="more-dropdown">
+          <div class="stream-dropdown-item" data-stream="_lookup" onclick="app.setStreamDropdown('_lookup', 'more-tab', 'more-dropdown')"><span class="tab-icon-menu" aria-hidden="true">🌐</span> Lookup</div>
+          <div class="stream-dropdown-item" data-stream="_trending" onclick="app.setStreamDropdown('_trending', 'more-tab', 'more-dropdown')"><span class="tab-icon-menu" aria-hidden="true">🔥</span> Trending</div>
+          <div class="stream-dropdown-item" data-stream="_zoneintel" onclick="app.setStreamDropdown('_zoneintel', 'more-tab', 'more-dropdown')"><span class="tab-icon-menu" aria-hidden="true">◈</span> Zone Intelligence</div>
+          <div class="stream-dropdown-item" data-stream="_tldgrowth" onclick="app.setStreamDropdown('_tldgrowth', 'more-tab', 'more-dropdown')"><span class="tab-icon-menu" aria-hidden="true">📈</span> Extension Growth</div>
+          <div class="stream-dropdown-item" data-stream="_domainlab" onclick="app.setStreamDropdown('_domainlab', 'more-tab', 'more-dropdown')"><span class="tab-icon-menu" aria-hidden="true">🧪</span> DomainLab</div>
+        </div>
       </div>
-
-      <div class="stream-tab" data-stream="_zoneintel" onclick="app.setStream('_zoneintel')">
-        ◈ Zone Intelligence
-      </div>
-
-      <div class="stream-tab" data-stream="_tldgrowth" onclick="app.setStream('_tldgrowth')">
-        📈 Extension Growth
-      </div>
-      <div class="stream-tab" data-stream="_domainlab" onclick="app.setStream('_domainlab')">🧪 DomainLab</div>
     </nav>
 
-    <!-- Filter bar -->
-    <div class="filter-bar">
+    <!-- Filter bar: the filters used every day stay in view; the rest sit in "More filters" (public/js/filter-bar.js) -->
+    <div class="filter-bar" id="filter-bar">
 
-      <div class="filter-bar-section">
+      <div class="filter-bar-section filter-bar-tlds">
         <div class="tld-pills">
           <div class="tld-pill active" data-tld="all"  onclick="app.setTLD('all')">all</div>
           <div class="tld-pill" data-tld=".com"  onclick="app.setTLD('.com')">.com</div>
@@ -150,98 +146,111 @@
         </div>
       </div>
 
-      <div class="filter-bar-divider"></div>
+      <button type="button" class="filter-toggle" id="filter-toggle" aria-expanded="false" aria-controls="filter-bar">Filters<span class="filter-count" id="filter-toggle-count" hidden></span></button>
 
-      <div class="filter-bar-section">
+      <div class="filter-bar-section filter-fold">
         <span class="filter-bar-label">Len</span>
-        <input class="filter-input filter-input-sm" type="number" id="minLength" placeholder="min" min="1" max="63" onchange="app.applyFilters()">
+        <input class="filter-input filter-input-sm" type="number" inputmode="numeric" id="minLength" placeholder="min" min="1" max="63" onchange="app.applyFilters()" aria-label="Shortest name length">
         <span class="filter-bar-sep">–</span>
-        <input class="filter-input filter-input-sm" type="number" id="maxLength" placeholder="max" min="1" max="63" onchange="app.applyFilters()">
+        <input class="filter-input filter-input-sm" type="number" inputmode="numeric" id="maxLength" placeholder="max" min="1" max="63" onchange="app.applyFilters()" aria-label="Longest name length">
       </div>
 
-      <div class="filter-bar-divider"></div>
-
-      <div class="filter-bar-section">
-        <span class="filter-bar-label">Age</span>
-        <input class="filter-input filter-input-sm" type="number" id="minAge" placeholder="min" min="0" onchange="app.applyFilters()">
-        <span class="filter-bar-sep">–</span>
-        <input class="filter-input filter-input-sm" type="number" id="maxAge" placeholder="max" min="0" onchange="app.applyFilters()">
-      </div>
-
-      <div class="filter-bar-divider"></div>
-
-      <div class="filter-bar-section">
+      <div class="filter-bar-section filter-fold" data-listings-only>
         <span class="filter-bar-label">Max $</span>
-        <input class="filter-input filter-input-sm" type="number" id="maxPrice" placeholder="budget" min="0" onchange="app.applyFilters()">
+        <input class="filter-input filter-input-sm" type="number" inputmode="numeric" id="maxPrice" placeholder="any" min="0" onchange="app.applyFilters()" aria-label="Highest price">
       </div>
 
-      <div class="filter-bar-divider"></div>
-
-      <div class="filter-bar-section">
-        <span class="filter-bar-label">Min Ext</span>
-        <input class="filter-input filter-input-sm" type="number" id="minTlds" placeholder="any" min="0" onchange="app.applyFilters()" title="Only names registered in at least this many extensions">
+      <div class="filter-bar-section filter-fold filter-bar-checks">
+        <label class="check-pill" title="Leave out names with digits"><input type="checkbox" id="noNumbers" onchange="app.applyFilters()"> No digits</label>
+        <label class="check-pill" title="Leave out names with hyphens"><input type="checkbox" id="noHyphens" onchange="app.applyFilters()"> No hyphens</label>
       </div>
 
-      <div class="filter-bar-divider"></div>
-
-      <div class="filter-bar-section filter-bar-checks">
-        <label class="check-pill"><input type="checkbox" id="noNumbers"   onchange="app.applyFilters()"> No #</label>
-        <label class="check-pill"><input type="checkbox" id="noHyphens"   onchange="app.applyFilters()"> No -</label>
-        <label class="check-pill"><input type="checkbox" id="hasWayback"  onchange="app.applyFilters()"> Wayback</label>
-        <input type="checkbox" id="dnsAvailable" style="display:none">
-        <label class="check-pill"><input type="checkbox" id="hasBids" onchange="app.applyFilters()"> Has bids</label>
-        <label class="check-pill"><input type="checkbox" id="hideSkipped"  onchange="app.applyFilters()"> Hide skipped</label>
-        <input type="checkbox" id="expiryToday" style="display:none">
-      </div>
-
-      <div class="filter-bar-divider"></div>
-
-      <div class="filter-bar-section">
-        <span class="filter-bar-label">Auction end</span>
-        <select id="date-window" class="filter-input" style="width:auto" onchange="app.applyFilters()">
-          <option value="any">Any date</option>
-          <option value="today">Ends today</option>
-          <option value="next24h">Next 24 hours</option>
-          <option value="tomorrow">Ends tomorrow</option>
-          <option value="next3">Next 3 days</option>
-          <option value="next7">Next 7 days</option>
-        </select>
-      </div>
-
-      <div class="filter-bar-divider"></div>
-
-      <div class="filter-bar-section">
+      <div class="filter-bar-section filter-fold" data-listings-only>
         <span class="filter-bar-label">Ends</span>
-        <input class="filter-input" type="text" id="domainSuffix" placeholder="group,realty,homes" style="width:140px" onchange="app.applyFilters()">
+        <select id="date-window" class="filter-input" style="width:auto" onchange="app.applyFilters()" aria-label="Auction end">
+          <option value="any">Any time</option>
+          <option value="today">Today</option>
+          <option value="next24h">Within 24 hours</option>
+          <option value="tomorrow">Tomorrow</option>
+          <option value="next3">Within 3 days</option>
+          <option value="next7">Within 7 days</option>
+        </select>
       </div>
 
-      <div class="filter-bar-divider"></div>
-
-      <div class="filter-bar-section sibling-tld-filter" style="gap:4px">
-        <span class="filter-bar-label">Same name</span>
-        <span id="taken-in-active-status" class="taken-in-status inactive" aria-live="polite">No sibling filter</span>
-        <button class="taken-in-pill" data-tld=".com"  onclick="app.toggleTakenIn('.com')">.com</button>
-        <button class="taken-in-pill" data-tld=".ai"   onclick="app.toggleTakenIn('.ai')">.ai</button>
-        <button class="taken-in-pill" data-tld=".io"   onclick="app.toggleTakenIn('.io')">.io</button>
-        <button class="taken-in-pill" data-tld=".app"  onclick="app.toggleTakenIn('.app')">.app</button>
-        <button class="taken-in-pill" data-tld=".dev"  onclick="app.toggleTakenIn('.dev')">.dev</button>
-        <button class="taken-in-pill" data-tld=".shop" onclick="app.toggleTakenIn('.shop')">.shop</button>
-        <button class="taken-in-pill" data-tld=".net"  onclick="app.toggleTakenIn('.net')">.net</button>
-        <button class="taken-in-pill" data-tld=".org"  onclick="app.toggleTakenIn('.org')">.org</button>
-        <button class="taken-in-pill" data-tld=".xyz"  onclick="app.toggleTakenIn('.xyz')">.xyz</button>
+      <div class="filter-bar-section filter-fold sibling-tld-filter">
+        <span class="filter-bar-label" title="Show names that are also registered in these extensions">Taken in</span>
+        <button class="taken-in-pill taken-in-static" data-tld=".com" onclick="app.toggleTakenIn('.com')">.com</button>
+        <button class="taken-in-pill taken-in-static" data-tld=".ai"  onclick="app.toggleTakenIn('.ai')">.ai</button>
+        <button class="taken-in-pill taken-in-static" data-tld=".io"  onclick="app.toggleTakenIn('.io')">.io</button>
         <span id="taken-in-custom-pills"></span>
-        <input class="filter-input sibling-tld-input" type="text" id="taken-in-custom" placeholder=".any" maxlength="64"
-          aria-label="Add sibling TLD" onkeydown="if(event.key==='Enter'){event.preventDefault();app.addTakenIn()}" />
-        <button class="taken-in-pill" onclick="app.addTakenIn()" title="Add a custom TLD">+</button>
-        <select id="taken-in-match" class="filter-input" style="width:auto" onchange="app.applyFilters()" aria-label="Sibling TLD match rule">
-          <option value="all">Match all selected</option>
-          <option value="any">Match any selected</option>
-        </select>
-        <select id="taken-in-mode" class="filter-input" style="width:auto" onchange="app.applyFilters()" aria-label="Sibling TLD filter mode">
-          <option value="taken">Taken only</option>
-          <option value="not_taken">Confirmed not taken</option>
-          <option value="any">Show all</option>
-        </select>
+      </div>
+
+      <div class="filter-bar-section filter-fold filter-more-wrap">
+        <button type="button" class="filter-more-btn" id="filter-more-btn" aria-expanded="false" aria-controls="filter-more">More filters<span class="filter-count" id="filter-more-count" hidden></span> <span class="stream-tab-arrow">▾</span></button>
+        <button type="button" class="filter-clear" id="filter-clear" onclick="app.resetFilters()" hidden>Clear</button>
+      </div>
+
+      <div class="filter-more" id="filter-more" hidden>
+        <div class="filter-more-group">
+          <h4>Name</h4>
+          <label class="filter-more-row">Age in years
+            <span><input class="filter-input filter-input-sm" type="number" inputmode="numeric" id="minAge" placeholder="min" min="0" onchange="app.applyFilters()" aria-label="Youngest age in years">
+            <span class="filter-bar-sep">–</span>
+            <input class="filter-input filter-input-sm" type="number" inputmode="numeric" id="maxAge" placeholder="max" min="0" onchange="app.applyFilters()" aria-label="Oldest age in years"></span>
+          </label>
+          <label class="filter-more-row">Taken in at least
+            <span><input class="filter-input filter-input-sm" type="number" inputmode="numeric" id="minTlds" placeholder="any" min="0" onchange="app.applyFilters()"> extensions</span>
+          </label>
+          <label class="filter-more-row">Name ends with
+            <input class="filter-input" type="text" id="domainSuffix" placeholder="group, realty, homes" autocapitalize="off" autocomplete="off" spellcheck="false" onchange="app.applyFilters()">
+          </label>
+        </div>
+        <div class="filter-more-group">
+          <h4>Show only</h4>
+          <label class="check-pill" data-listings-only><input type="checkbox" id="hasBids" onchange="app.applyFilters()"> Auctions with bids</label>
+          <label class="check-pill"><input type="checkbox" id="hasWayback" onchange="app.applyFilters()"> Names with archived pages</label>
+          <label class="check-pill"><input type="checkbox" id="hideSkipped" onchange="app.applyFilters()"> Names I have not skipped</label>
+          <input type="checkbox" id="dnsAvailable" style="display:none">
+          <input type="checkbox" id="expiryToday" style="display:none">
+          <label class="filter-more-row">Rows per page
+            <select id="limit-select" class="filter-input" style="width:auto" onchange="app.applyFilters()">
+              <option value="50">50</option>
+              <option value="100">100</option>
+              <option value="250" selected>250</option>
+              <option value="1000">1,000</option>
+              <option value="5000">5,000</option>
+              <option value="10000">10,000</option>
+            </select>
+          </label>
+        </div>
+        <div class="filter-more-group sibling-tld-filter">
+          <h4>Taken in other extensions</h4>
+          <div class="filter-more-pills">
+            <button class="taken-in-pill taken-in-static" data-tld=".app"  onclick="app.toggleTakenIn('.app')">.app</button>
+            <button class="taken-in-pill taken-in-static" data-tld=".dev"  onclick="app.toggleTakenIn('.dev')">.dev</button>
+            <button class="taken-in-pill taken-in-static" data-tld=".net"  onclick="app.toggleTakenIn('.net')">.net</button>
+            <button class="taken-in-pill taken-in-static" data-tld=".org"  onclick="app.toggleTakenIn('.org')">.org</button>
+            <button class="taken-in-pill taken-in-static" data-tld=".shop" onclick="app.toggleTakenIn('.shop')">.shop</button>
+            <button class="taken-in-pill taken-in-static" data-tld=".xyz"  onclick="app.toggleTakenIn('.xyz')">.xyz</button>
+            <input class="filter-input sibling-tld-input" type="text" id="taken-in-custom" placeholder=".any" maxlength="64" autocapitalize="off" autocomplete="off" spellcheck="false"
+              aria-label="Add another extension" onkeydown="if(event.key==='Enter'){event.preventDefault();app.addTakenIn()}" />
+            <button class="taken-in-pill" onclick="app.addTakenIn()" title="Add this extension">+</button>
+          </div>
+          <label class="filter-more-row">When several are picked
+            <select id="taken-in-match" class="filter-input" style="width:auto" onchange="app.applyFilters()">
+              <option value="all">Taken in all of them</option>
+              <option value="any">Taken in any of them</option>
+            </select>
+          </label>
+          <label class="filter-more-row">Show
+            <select id="taken-in-mode" class="filter-input" style="width:auto" onchange="app.applyFilters()">
+              <option value="taken">Names taken there</option>
+              <option value="not_taken">Names confirmed free there</option>
+              <option value="any">All names, with the result</option>
+            </select>
+          </label>
+          <span id="taken-in-active-status" class="taken-in-status inactive" aria-live="polite"></span>
+        </div>
       </div>
 
     </div>
@@ -295,14 +304,6 @@
             <option value="taken_in_status|ASC">Selected TLD: not taken first</option>
             <option value="age_years|DESC">Oldest domain</option>
             <option value="wayback_snapshots|DESC">Most history</option>
-          </select>
-          <select id="limit-select" class="filter-input" style="width:auto" onchange="app.applyFilters()">
-            <option value="50">50</option>
-            <option value="100">100</option>
-            <option value="250" selected>250</option>
-            <option value="1000">1,000</option>
-            <option value="5000">5,000</option>
-            <option value="10000">10,000</option>
           </select>
         </div>
       </div>
@@ -922,6 +923,7 @@
   <script src="/js/domainlab.js"></script>
   <script src="/js/domainlab-daily.js"></script>
   <script src="/js/keywords.js"></script>
+  <script src="/js/filter-bar.js"></script>
   <script src="/js/navigation-history.js"></script>
 </body>
 </html>

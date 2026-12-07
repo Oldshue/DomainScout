@@ -1434,7 +1434,7 @@ button.sale-watch-chip { background: none; font-family: inherit; cursor: pointer
 .kw-kind { margin-left: 8px; padding: 1px 5px; border: 1px solid var(--border); border-radius: var(--radius); color: var(--muted); font-size: 9px; text-transform: uppercase; letter-spacing: .05em; vertical-align: 2px; }
 .kw-examples { display: block; margin-top: 3px; color: var(--muted); font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .kw-spark { display: block; }
-.kw-bar { fill: #3a3c40; }
+.kw-bar { fill: color-mix(in srgb, var(--muted) 45%, var(--surface)); }
 .kw-bar-recent { fill: var(--accent); }
 .kw-count { text-align: right; color: var(--muted); font-size: 10px; line-height: 1.5; font-variant-numeric: tabular-nums; }
 .kw-count strong { color: var(--text); font-size: 13px; }
@@ -1477,3 +1477,65 @@ button.sale-watch-chip { background: none; font-family: inherit; cursor: pointer
   .kw-name-exts { max-width: 150px; }
   .kw-detail-head .btn { min-height: 44px; }
 }
+
+/* ── Filter bar and tab row: everything in view, nothing behind a sideways scroll (public/js/filter-bar.js) ── */
+.filter-bar { flex-wrap: wrap; height: auto; min-height: 40px; overflow: visible; padding: 5px 12px; gap: 6px 14px; position: relative; }
+.filter-bar .filter-bar-divider { display: none; }
+.filter-bar-section.filter-off { display: none; }
+.filter-more-wrap { margin-left: auto; gap: 8px; }
+.filter-more-btn, .filter-toggle, .filter-clear { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); color: var(--muted); font: 11px var(--font-mono); cursor: pointer; white-space: nowrap; }
+.filter-more-btn:hover, .filter-toggle:hover, .filter-clear:hover { color: var(--text); border-color: var(--muted); }
+.filter-more-btn.active, .filter-more-btn[aria-expanded="true"] { color: var(--accent); border-color: var(--accent); }
+.filter-clear { background: none; border-color: transparent; text-decoration: underline; padding: 5px 4px; }
+.filter-clear[hidden], .filter-count[hidden] { display: none; }
+.filter-count { min-width: 16px; padding: 0 4px; border-radius: 8px; background: var(--accent); color: var(--bg); font-weight: 700; font-size: 10px; line-height: 16px; text-align: center; }
+.filter-toggle { display: none; }
+.filter-more { position: fixed; z-index: 400; width: min(760px, calc(100vw - 24px)); display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; padding: 16px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: 0 12px 32px rgba(0, 0, 0, .5); }
+.filter-more[hidden] { display: none; }
+.filter-more-group { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.filter-more-group h4 { margin: 0 0 2px; color: var(--muted); font: 600 10px var(--font-mono); text-transform: uppercase; letter-spacing: .08em; }
+.filter-more-row { display: flex; flex-direction: column; gap: 5px; color: var(--muted); font: 11px var(--font-mono); }
+.filter-more-row > span { display: flex; align-items: center; gap: 6px; color: var(--muted); }
+.filter-more-row input[type=text] { width: 100%; box-sizing: border-box; }
+.filter-more .check-pill { font-size: 11px; }
+.filter-more-pills { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+.filter-more .taken-in-status { max-width: none; white-space: normal; }
+.stream-tab-group-label.active { color: var(--accent); }
+@media (min-width: 641px) {
+  /* The tab row wraps onto a second line on a narrow window. */
+  .stream-nav { flex-wrap: wrap; overflow: visible; row-gap: 0; }
+}
+@media (max-width: 640px) {
+  .filter-bar { flex-wrap: wrap; gap: 8px; padding: 8px 12px; max-height: 75vh; overflow-y: auto; }
+  .filter-bar-tlds { flex: 1 1 0; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+  .filter-bar-tlds::-webkit-scrollbar { display: none; }
+  .filter-bar-tlds .tld-pills { flex-wrap: nowrap; }
+  .filter-bar-tlds .tld-pill { min-height: 32px; display: inline-flex; align-items: center; }
+  .filter-toggle { display: inline-flex; min-height: 36px; }
+  .filter-toggle[aria-expanded="true"] { color: var(--accent); border-color: var(--accent); }
+  .filter-bar .filter-fold { display: none; }
+  .filter-bar.filters-open .filter-fold { display: flex; flex: 1 1 100%; flex-wrap: wrap; row-gap: 6px; }
+  .filter-bar.filters-open .filter-fold.filter-off { display: none; }
+  .filter-bar.filters-open .filter-more-btn { display: none; }
+  .filter-bar.filters-open .filter-more-wrap { margin-left: 0; }
+  .filter-bar .filter-more { display: none; }
+  .filter-bar.filters-open .filter-more, .filter-bar.filters-open .filter-more[hidden] { display: flex; flex-direction: column; position: static; width: 100%; box-sizing: border-box; padding: 12px 0 4px; border: 0; border-top: 1px solid var(--border); box-shadow: none; background: none; }
+  .filter-bar .filter-input, .filter-bar .filter-input-sm { min-height: 36px; font-size: 16px; }
+  .filter-bar .filter-input-sm { width: 72px; }
+  .filter-bar .check-pill { min-height: 36px; }
+  .filter-bar .taken-in-pill { min-height: 32px; min-width: 44px; }
+  .toolbar { flex-wrap: wrap; height: auto; row-gap: 6px; padding-top: 8px; padding-bottom: 8px; }
+  .toolbar .search-wrap { flex: 1 1 100%; }
+  .toolbar .search-wrap .search-input { flex: 1; min-width: 0; max-width: none; font-size: 16px; }
+  .toolbar-right { margin-left: 0; flex: 1 1 100%; justify-content: space-between; }
+}
+/* The tab row and filter bar take the height their contents need. */
+.app { grid-template-rows: 44px auto auto minmax(0, 1fr); }
+.stream-nav { min-height: 36px; }
+/* Tab icons are decoration: they give way first when the row is short of room. */
+.tab-icon { flex-shrink: 0; }
+.sale-watch-tab .tab-icon { display: none; }
+@media (max-width: 1799px) { .stream-nav .tab-icon { display: none; } }
+@media (min-width: 641px) and (max-width: 1399px) { .stream-tab { padding: 0 7px; } .stream-nav-divider { margin: 0 2px; } }
+.filter-more .taken-in-status.inactive { display: none; }
+@media (max-width: 640px) { #last-run { display: none; } }

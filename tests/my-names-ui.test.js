@@ -9,10 +9,13 @@ const root = path.join(__dirname, '..');
 const html = fs.readFileSync(path.join(root, 'public/index.html'), 'utf8');
 const app = fs.readFileSync(path.join(root, 'public/js/app.js'), 'utf8');
 const css = fs.readFileSync(path.join(root, 'public/css/app.css'), 'utf8');
-const myCss = css.slice(css.indexOf('My names: new extensions'));
+// The My names block ends where the next panel's styles begin.
+const myCssStart = css.indexOf('My names: new extensions');
+const myCssEnd = css.indexOf('── Keywords panel', myCssStart);
+const myCss = css.slice(myCssStart, myCssEnd === -1 ? undefined : myCssEnd);
 
 test('My names is a stream tab with its own tool panel', () => {
-  assert.match(html, /data-stream="_mynames" onclick="app\.setStream\('_mynames'\)"[^>]*>\s*◎ My names/);
+  assert.match(html, /data-stream="_mynames" onclick="app\.setStream\('_mynames'\)"[^>]*>\s*(?:<span class="tab-icon"[^>]*>)?◎(?:<\/span>)? My names/);
   assert.match(html, /<section id="my-names-panel"[^>]*style="display:none"/);
   for (const id of ['my-names-rollup', 'my-names-feed', 'my-names-window', 'my-names-ext', 'my-names-search', 'my-names-input', 'my-names-save']) {
     assert.ok(html.includes(`id="${id}"`), `missing #${id}`);
