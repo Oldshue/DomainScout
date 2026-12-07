@@ -37,6 +37,17 @@ async function writeUniverse(rowsForDay, dayCount = 12, lastDay = '2026-12-07') 
   return universeDir;
 }
 
+test('letters that spell a word inside something else are not that word', () => {
+  const words = new Set(['robotics', 'quantum', 'harbor', 'wart', 'dians']);
+  // One leftover run (a brand element) keeps the word; two or more do not.
+  assert.ok(keywords.termsOfLabel('aldrenrobotics', words).words.has('robotics'));
+  assert.ok(keywords.termsOfLabel('quantumharbor', words).words.has('quantum'));
+  assert.ok(!keywords.termsOfLabel('zhuangdianshijie', words).words.has('dians'));
+  assert.ok(!keywords.termsOfLabel('qidiansj', words).words.has('dians'));
+  assert.equal(keywords.labelUsesTerm('qidiansj', 'dians', 'word', words), false);
+  assert.equal(keywords.labelUsesTerm('aldrenrobotics', 'robotics', 'word', words), true);
+});
+
 test('a keyword counts only where the name uses it as a word', () => {
   assert.deepEqual([...keywords.termsOfLabel('harborlantern', dictionary).words].sort(), ['harbor', 'lantern']);
   assert.deepEqual([...keywords.termsOfLabel('harborlantern', dictionary).phrases], ['harborlantern']);
