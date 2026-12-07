@@ -1406,3 +1406,74 @@ button.sale-watch-chip { background: none; font-family: inherit; cursor: pointer
 .sale-watch-windows .btn[data-sale-watch-window][aria-pressed="true"] { background: var(--text); color: var(--bg); border-color: var(--text); font-weight: 700; }
 .sale-watch-building { margin: 0 0 8px; color: var(--muted); font-size: 13px; }
 @media (max-width: 640px) { .sale-watch-windows .btn { flex: 1 1 0; min-height: 44px; } }
+
+/* ── Keywords panel (public/js/keywords.js) ── */
+.kw-panel { max-width: 980px; }
+.kw-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+.kw-head h2 { margin: 2px 0 0; font-size: 20px; }
+.kw-seg { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; background: var(--surface); }
+.kw-seg button { border: 0; border-right: 1px solid var(--border); background: none; color: var(--muted); padding: 7px 11px; font: 11px var(--font-mono); cursor: pointer; white-space: nowrap; }
+.kw-seg button:last-child { border-right: 0; }
+.kw-seg button:hover { color: var(--text); }
+.kw-seg button.active { color: var(--bg); background: var(--accent); font-weight: 700; }
+.kw-search { width: 100%; box-sizing: border-box; padding: 11px 12px; margin-bottom: 10px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); color: var(--text); font: 14px var(--font-mono); }
+.kw-search:focus { outline: none; border-color: var(--accent); }
+.kw-controls { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.kw-status { min-height: 18px; margin: 10px 0; color: var(--muted); font: 11px/1.5 var(--font-mono); }
+.kw-status strong { color: var(--text); font-size: 13px; }
+.kw-lookup { display: block; width: 100%; margin: 0 0 10px; padding: 10px 12px; text-align: left; background: none; border: 1px dashed var(--accent); border-radius: var(--radius); color: var(--accent); font: 12px var(--font-mono); cursor: pointer; }
+.kw-lookup[hidden], .kw-more[hidden] { display: none; }
+.kw-list { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); overflow: hidden; }
+.kw-list:empty { display: none; }
+.kw-row { display: grid; grid-template-columns: 34px minmax(0, 1fr) auto 118px; align-items: center; gap: 12px; width: 100%; padding: 10px 12px; background: none; border: 0; border-bottom: 1px solid var(--border-light); color: var(--text); text-align: left; cursor: pointer; font: 12px var(--font-mono); }
+.kw-row:last-child { border-bottom: 0; }
+.kw-row:hover { background: rgba(212, 241, 78, .05); }
+.kw-rank { color: var(--muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+.kw-main { min-width: 0; }
+.kw-term { font-size: 15px; font-weight: 700; overflow-wrap: anywhere; }
+.kw-kind { margin-left: 8px; padding: 1px 5px; border: 1px solid var(--border); border-radius: var(--radius); color: var(--muted); font-size: 9px; text-transform: uppercase; letter-spacing: .05em; vertical-align: 2px; }
+.kw-examples { display: block; margin-top: 3px; color: var(--muted); font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kw-spark { display: block; }
+.kw-bar { fill: #3a3c40; }
+.kw-bar-recent { fill: var(--accent); }
+.kw-count { text-align: right; color: var(--muted); font-size: 10px; line-height: 1.5; font-variant-numeric: tabular-nums; }
+.kw-count strong { color: var(--text); font-size: 13px; }
+.kw-up { color: var(--green); }
+.kw-new { color: var(--accent); font-weight: 700; text-transform: uppercase; letter-spacing: .05em; }
+.kw-flat { color: var(--muted); }
+.kw-empty { padding: 18px 12px; color: var(--muted); font: 12px var(--font-mono); }
+.kw-more { display: block; margin: 12px auto 0; }
+.kw-foot { margin: 14px 0 0; color: var(--muted); font: 10px/1.6 var(--font-mono); }
+.kw-detail-head { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+.kw-detail-head h3 { flex: 1; min-width: 0; margin: 0; font: 700 20px var(--font-mono); color: var(--accent); overflow-wrap: anywhere; }
+.kw-chart { display: flex; align-items: flex-end; gap: 2px; height: 120px; padding: 16px 0 16px; margin-bottom: 12px; border-bottom: 1px solid var(--border); }
+.kw-chart:empty { display: none; }
+.kw-chart-col { position: relative; flex: 1 1 0; min-width: 0; height: 100%; display: flex; align-items: flex-end; }
+.kw-chart-col i { display: block; width: 100%; background: var(--accent); border-radius: 1px 1px 0 0; }
+.kw-chart-col b { position: absolute; bottom: -15px; left: 0; right: 0; text-align: center; color: var(--muted); font: 400 8px var(--font-mono); }
+.kw-chart-n { position: absolute; top: -14px; left: 0; right: 0; text-align: center; color: var(--muted); font: 8px var(--font-mono); display: none; }
+.kw-chart-col:hover .kw-chart-n { display: block; color: var(--text); }
+.kw-names { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
+.kw-names:empty { display: none; }
+.kw-name { display: grid; grid-template-columns: minmax(0, 1fr) auto 52px; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--border-light); font: 12px var(--font-mono); }
+.kw-name:last-child { border-bottom: 0; }
+.kw-name-label { overflow-wrap: anywhere; }
+.kw-name-label mark { background: none; color: var(--accent); font-weight: 700; }
+.kw-name-exts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 3px; max-width: 220px; }
+.kw-ext { padding: 1px 5px; border: 1px solid var(--border); border-radius: var(--radius); color: var(--muted); font-size: 10px; }
+.kw-ext-com { color: var(--accent); border-color: rgba(212, 241, 78, .4); }
+.kw-name-day { color: var(--muted); font-size: 10px; text-align: right; white-space: nowrap; }
+@media (max-width: 640px) {
+  .kw-seg { display: flex; width: 100%; }
+  .kw-seg button { flex: 1 1 0; min-height: 44px; padding: 7px 4px; }
+  .kw-controls .kw-seg { width: 100%; }
+  .kw-search { font-size: 16px; min-height: 44px; }
+  .kw-row { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 10px; padding: 12px; }
+  .kw-rank, .kw-trend { display: none; }
+  .kw-chart-col b { display: none; }
+  .kw-chart-col:nth-child(5n+1) b { display: block; }
+  .kw-name { grid-template-columns: minmax(0, 1fr) auto; }
+  .kw-name-day { grid-column: 1 / -1; text-align: left; }
+  .kw-name-exts { max-width: 150px; }
+  .kw-detail-head .btn { min-height: 44px; }
+}
