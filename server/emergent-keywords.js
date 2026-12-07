@@ -64,7 +64,7 @@ const LIST_KEEP = 1500;
 const USED_KEEP = 5000;
 const RISING_TIMES_USUAL = 2;
 // Rankings are recomputed from the day indexes when this changes; the day indexes are kept.
-const RANK_VERSION = 3;
+const RANK_VERSION = 4;
 // Gaining: an established term sitting above its own normal range.
 //   established  = registered on at least three of every four baseline days,
 //                  averaging at least GAIN_MIN_DAILY names a day
@@ -360,7 +360,6 @@ function rankDays(days, options = {}) {
       const heldOf = candidate => {
         if (priorStart < 0 || !heldTotal || !priorTotal) return [0, 0];
         let recent = 0, prior = 0, priorNames = 0, active = 0, sum = 0, sumSquares = 0;
-        for (let index = heldStart; index < count; index++) recent += candidate.shapes[index * 2 + column];
         for (let index = priorStart; index < heldStart; index++) {
           const uses = candidate.shapes[index * 2 + column];
           prior += uses;
@@ -371,9 +370,20 @@ function rankDays(days, options = {}) {
           sumSquares += share * share;
         }
         if (priorNames < gainMinDaily[scope] * HELD_DAYS || active < GAIN_ACTIVE_SHARE * HELD_DAYS) return [0, 0];
+        const mean = sum / HELD_DAYS;
+        // The higher level has to be the rule, not a few big days: above the earlier share on most
+        // of the recent days, with no single day supplying more than half the total.
+        let above = 0, largestDay = 0;
+        for (let index = heldStart; index < count; index++) {
+          const uses = candidate.shapes[index * 2 + column];
+          recent += uses;
+          if (uses > largestDay) largestDay = uses;
+          if (totals[index][column] && uses / totals[index][column] > mean) above += 1;
+        }
+        if (above < GAIN_DAYS_ABOVE_SHARE * HELD_DAYS) return [0, 0];
+        recent = Math.min(recent, 2 * (recent - largestDay));
         const usual = (prior / priorTotal) * heldTotal;
         if (recent <= usual) return [0, 0];
-        const mean = sum / HELD_DAYS;
         const spreadPerDay = Math.sqrt(Math.max(0, sumSquares / HELD_DAYS - mean * mean));
         const noise = Math.max(spreadPerDay * heldTotal / Math.sqrt(HELD_DAYS), Math.sqrt(usual + 1));
         return [(recent - usual) / noise, Math.round((recent / usual - 1) * 100)];
@@ -756,12 +766,16 @@ function createEmergentKeywords(options = {}) {
       && row.daysAbove >= Math.ceil(GAIN_DAYS_ABOVE_SHARE * window);
     const holding = row => row.held >= GAIN_MIN_SCORE && row.heldPercent >= (GAIN_MIN_LIFT - 1) * 100;
     if (view === 'gaining') {
-      const strength = row => Math.max(row.gainingNow ? row.gain : 0, row.holding ? row.held : 0);
       rows = rows.filter(row => row.kind !== 'coined').map(row => ({ ...row, gainingNow: gainingNow(row), holding: holding(row) }));
-      const qualifying = rows.filter(row => row.gainingNow || row.holding)
-        .sort((left, right) => strength(right) - strength(left) || right.names - left.names || left.term.localeCompare(right.term));
-      // A search also shows established terms inside their normal range, after the ones gaining.
-      rows = q ? [...qualifying, ...rows.filter(row => !row.gainingNow && !row.holding && row.baselineNames > 0).sort(byNames)] : qualifying;
+      // Terms gaining in this period lead, strongest first; terms only holding an earlier gain follow.
+      const qualifying = [
+        ...rows.filter(row => row.gainingNow).sort((left, right) => right.gain - left.gain || right.names - left.names || left.term.localeCompare(right.term)),
+        ...rows.filter(row => !row.gainingNow && row.holding).sort((left, right) => right.held - left.held || right.names - left.names || left.term.localeCompare(right.term)),
+      ];
+      // A search also shows established terms inside their normal range, after those. Terms at
+      // twice their usual or more without steady prior use belong to Rising, not here.
+      const steady = row => !row.gainingNow && !row.holding && row.baselineNames > 0 && row.timesUsual < RISING_TIMES_USUAL;
+      rows = q ? [...qualifying, ...rows.filter(steady).sort(byNames)] : qualifying;
     }
     else if (view === 'rising') rows = rows.filter(row => row.kind !== 'coined' && risen(row)).sort(byScore);
     else if (view === 'coined') rows = rows.filter(row => row.kind === 'coined' && risen(row)).sort(byScore);
