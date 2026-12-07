@@ -59,6 +59,21 @@ const KINDS = { words: 'word', phrases: 'phrase', coins: 'coined' };
 const MIN_NAMES = { all: { 1: 5, 3: 8, 7: 12, 14: 18 }, com: { 1: 4, 3: 6, 7: 8, 14: 12 } };
 const LIST_KEEP = 1500;
 const RISING_TIMES_USUAL = 2;
+// Rankings are recomputed from the day indexes when this changes; the day indexes are kept.
+const RANK_VERSION = 2;
+// Gaining: an established term sitting above its own normal range.
+//   established  = registered on at least three of every four baseline days,
+//                  averaging at least GAIN_MIN_DAILY names a day
+//   normal range = the day-to-day spread of its share of all new names over the baseline
+//   gain         = (independent uses - usual) / the spread expected over a window this long
+// A term qualifies at GAIN_MIN_SCORE spreads above usual, GAIN_MIN_LIFT times usual,
+// and above its usual share on most days of the window.
+const GAIN_MIN_BASELINE_DAYS = 14;
+const GAIN_ACTIVE_SHARE = 0.75;
+const GAIN_MIN_DAILY = { all: 2, com: 1 };
+const GAIN_MIN_SCORE = 2.5;
+const GAIN_MIN_LIFT = 1.15;
+const GAIN_DAYS_ABOVE_SHARE = 0.6;
 // A tape still being written is left for the next pass.
 const SETTLE_MS = 120_000;
 
@@ -313,7 +328,27 @@ function rankDays(days) {
         if (window > 1) shapes = Math.min(shapes, 2 * (shapes - largestDay));
         const expected = baselineTotal ? (baselineShapes / baselineTotal) * windowTotal : 0;
         const score = (shapes - expected) / Math.sqrt(expected + 1);
-        rows.push({ key, kind: candidate.kind, names, shapes, baselineNames, expected, score, activeDays });
+        let gain = 0, daysAbove = 0;
+        if (baselineDays >= GAIN_MIN_BASELINE_DAYS && baselineNames >= GAIN_MIN_DAILY[scope] * baselineDays && shapes > expected) {
+          let active = 0, sum = 0, sumSquares = 0;
+          for (let index = baselineStart; index < windowStart; index++) {
+            if (candidate.names[index * 2 + column]) active += 1;
+            const share = totals[index][column] ? candidate.shapes[index * 2 + column] / totals[index][column] : 0;
+            sum += share;
+            sumSquares += share * share;
+          }
+          if (active >= GAIN_ACTIVE_SHARE * baselineDays) {
+            const mean = sum / baselineDays;
+            const spreadPerDay = Math.sqrt(Math.max(0, sumSquares / baselineDays - mean * mean));
+            for (let index = windowStart; index < count; index++) {
+              if (totals[index][column] && candidate.shapes[index * 2 + column] / totals[index][column] > mean) daysAbove += 1;
+            }
+            // Never tighter than chance alone would allow for a count this size.
+            const noise = Math.max(spreadPerDay * windowTotal / Math.sqrt(window), Math.sqrt(expected + 1));
+            gain = (shapes - expected) / noise;
+          }
+        }
+        rows.push({ key, kind: candidate.kind, names, shapes, baselineNames, expected, score, activeDays, gain, daysAbove });
       }
       const pick = (filter, order) => rows.filter(filter).sort(order).slice(0, LIST_KEEP);
       const byScore = (left, right) => right.score - left.score || right.names - left.names || left.key.localeCompare(right.key);
@@ -325,10 +360,11 @@ function rankDays(days) {
         ...pick(row => row.kind === 'coined' && row.score > 0 && spread(row), byScore),
         ...pick(row => row.baselineNames === 0 && row.score > 0 && spread(row), byScore),
         ...pick(row => row.kind !== 'coined', byNames),
+        ...pick(row => row.kind !== 'coined' && row.gain > 0, (left, right) => right.gain - left.gain || left.key.localeCompare(right.key)),
       ]) chosen.set(row.key, row);
       lists[`${window}:${scope}`] = {
         window, scope, baselineDays, windowTotal, baselineTotal,
-        rows: [...chosen.values()].map(row => { kept.add(row.key); return [row.key, row.names, row.shapes, row.baselineNames, Number(row.expected.toFixed(2)), Number(row.score.toFixed(2)), row.activeDays]; }),
+        rows: [...chosen.values()].map(row => { kept.add(row.key); return [row.key, row.names, row.shapes, row.baselineNames, Number(row.expected.toFixed(2)), Number(row.score.toFixed(2)), row.activeDays, Number(row.gain.toFixed(2)), row.daysAbove]; }),
       };
     }
   }
@@ -344,6 +380,7 @@ function rankDays(days) {
   return {
     schema: 'domainscout.emergent-keywords/v1',
     version: INDEX_VERSION,
+    rankVersion: RANK_VERSION,
     latestDay: days.at(-1)?.day || null,
     oldestDay: days[0]?.day || null,
     indexedDays: days.map(day => day.day),
@@ -380,7 +417,7 @@ async function build(universeDir, { log = () => {}, now = Date.now() } = {}) {
   rankings.builtAt = new Date().toISOString();
   rankings.sources = tapeDays;
   await writeAtomic(rankingsPath(universeDir), JSON.stringify(rankings));
-  await writeAtomic(statePath(universeDir), JSON.stringify({ version: INDEX_VERSION, builtAt: rankings.builtAt, latestDay: rankings.latestDay, sources: tapeDays }));
+  await writeAtomic(statePath(universeDir), JSON.stringify({ version: INDEX_VERSION, rankVersion: RANK_VERSION, builtAt: rankings.builtAt, latestDay: rankings.latestDay, sources: tapeDays }));
   return { ok: true, days: days.length, built, latestDay: rankings.latestDay };
 }
 
@@ -468,7 +505,7 @@ function createEmergentKeywords(options = {}) {
     if (!tapeDays.length) return false;
     let state = null;
     try { state = JSON.parse(await fsp.readFile(statePath(universeDir), 'utf8')); } catch { /* never built */ }
-    return !state || state.version !== INDEX_VERSION || JSON.stringify(state.sources) !== JSON.stringify(tapeDays);
+    return !state || state.version !== INDEX_VERSION || state.rankVersion !== RANK_VERSION || JSON.stringify(state.sources) !== JSON.stringify(tapeDays);
   }
 
   function runBuild() {
@@ -521,13 +558,17 @@ function createEmergentKeywords(options = {}) {
     const list = rankings.lists[`${window}:${scope}`];
     if (!list) return { list: null, total: 0, rows: [] };
     const seriesKey = scope === 'com' ? 'com' : 'all';
-    let rows = list.rows.map(([key, names, shapes, baselineNames, expected, score, activeDays]) => {
+    let rows = list.rows.map(([key, names, shapes, baselineNames, expected, score, activeDays, gain = 0, daysAbove = 0]) => {
       const term = rankings.terms[key];
       return {
         term: term.term, kind: term.kind, names, shapes, baselineNames, expected, score, activeDays,
         isNew: baselineNames === 0,
         // How many times the usual: the window's independent uses against what the prior share predicts.
         timesUsual: baselineNames === 0 ? null : Number((shapes / Math.max(expected, 0.5)).toFixed(1)),
+        // Gaining: spreads above the term's own normal range, and the independent uses beyond usual.
+        gain, daysAbove,
+        extra: Math.max(0, Math.round(shapes - expected)),
+        percentOver: expected > 0 ? Math.round((shapes / expected - 1) * 100) : null,
         series: term[seriesKey], examples: term.examples,
       };
     });
@@ -536,7 +577,11 @@ function createEmergentKeywords(options = {}) {
     const byNames = (left, right) => right.names - left.names || left.term.localeCompare(right.term);
     // Rising: at least twice the usual. Anything less is ordinary day-to-day movement.
     const risen = row => row.score > 0 && spread(row) && (row.isNew || row.timesUsual >= RISING_TIMES_USUAL);
-    if (view === 'rising') rows = rows.filter(row => row.kind !== 'coined' && risen(row)).sort(byScore);
+    const byGain = (left, right) => right.gain - left.gain || right.names - left.names || left.term.localeCompare(right.term);
+    const gaining = row => row.kind !== 'coined' && row.gain >= GAIN_MIN_SCORE && row.expected > 0 && row.shapes >= GAIN_MIN_LIFT * row.expected
+      && row.daysAbove >= Math.ceil(GAIN_DAYS_ABOVE_SHARE * window);
+    if (view === 'gaining') rows = rows.filter(gaining).sort(byGain);
+    else if (view === 'rising') rows = rows.filter(row => row.kind !== 'coined' && risen(row)).sort(byScore);
     else if (view === 'coined') rows = rows.filter(row => row.kind === 'coined' && risen(row)).sort(byScore);
     else if (view === 'new') rows = rows.filter(row => row.isNew && row.score > 0 && spread(row)).sort(byScore);
     else rows = rows.filter(row => row.kind !== 'coined').sort(byNames);
@@ -549,8 +594,8 @@ function createEmergentKeywords(options = {}) {
     if (!WINDOWS.includes(window)) throw requestError(`window must be one of ${WINDOWS.join(', ')}`);
     const scope = String(query.scope || 'all');
     if (!SCOPES.includes(scope)) throw requestError('scope must be "all" or "com"');
-    const view = String(query.view || 'rising');
-    if (!['rising', 'new', 'top', 'coined'].includes(view)) throw requestError('view must be rising, new, top or coined');
+    const view = String(query.view || 'gaining');
+    if (!['gaining', 'rising', 'new', 'top', 'coined'].includes(view)) throw requestError('view must be gaining, rising, new, top or coined');
     const q = String(query.q || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
     const limit = Math.max(1, Math.min(500, Math.trunc(Number(query.limit) || 100)));
     const offset = Math.max(0, Math.trunc(Number(query.offset) || 0));

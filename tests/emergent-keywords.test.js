@@ -158,6 +158,35 @@ test('build ranks a term that rises above its usual share, and the name lookup m
   await fs.rm(universeDir, { recursive: true, force: true });
 });
 
+test('Gaining lists an established word running above its own range, and leaves out steady words and small-count jumps', async () => {
+  const universeDir = await writeUniverse((index, count) => {
+    const rows = [];
+    const recent = index >= count - 3;
+    // harbor: three different names a day for weeks, then seven a day
+    for (let i = 0; i < (recent ? 7 : 3); i++) rows.push([`harbor${FILLER[(index * 3 + i) % FILLER.length]}`, 'com']);
+    // lantern: three a day throughout
+    for (let i = 0; i < 3; i++) rows.push([`lantern${FILLER[(index * 5 + i) % FILLER.length]}`, 'com']);
+    // pebble: one name a week before, then three a day; a big multiple on a small count
+    if (recent) for (let i = 0; i < 3; i++) rows.push([`pebble${FILLER[(index + i) % FILLER.length]}`, 'com']);
+    else if (index % 7 === 0) rows.push([`pebble${FILLER[index % FILLER.length]}`, 'com']);
+    return rows;
+  }, 26);
+  assert.equal((await keywords.build(universeDir)).ok, true);
+  const engine = keywords.createEmergentKeywords({ universeDir, log: { error() {} } });
+  const gaining = await engine.list({ window: 3, scope: 'all' });
+  assert.equal(gaining.view, 'gaining', 'Gaining is the default view');
+  const terms = gaining.rows.map(row => row.term);
+  assert.ok(terms.includes('harbor'));
+  assert.ok(!terms.includes('lantern'), 'a steady word is not gaining');
+  assert.ok(!terms.includes('pebble'), 'a word without steady prior use belongs to Rising, not Gaining');
+  const harbor = gaining.rows.find(row => row.term === 'harbor');
+  assert.equal(harbor.names, 21);
+  assert.equal(harbor.daysAbove, 3);
+  assert.ok(harbor.percentOver >= 60 && harbor.extra >= 7);
+  const rising = await engine.list({ window: 3, scope: 'all', view: 'rising' });
+  assert.ok(rising.rows.some(row => row.term === 'pebble'));
+});
+
 test('search finds any term, ranked or not, and "anywhere" is separate from "as a word"', async () => {
   const universeDir = await writeUniverse((index, count) => (index === count - 1 ? [['sportharbor', 'com'], ['transportharbor', 'com'], ['passportdesk', 'net']] : []), 3);
   const engine = keywords.createEmergentKeywords({ universeDir, log: { error() {} } });
