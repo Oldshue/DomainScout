@@ -188,12 +188,12 @@ const ENDPOINTS = [
     params: [
       { name: "window", type: "integer", required: false, description: "Days in the period, ending on the latest day: 1, 3, 7 or 14. Default 3." },
       { name: "scope", type: "string", required: false, description: "\"all\" (default; every extension that carries signal) or \"com\"." },
-      { name: "view", type: "string", required: false, description: "\"rising\" (default; words and phrases at least twice their usual share), \"new\" (no registrations in the 28 days before), \"coined\" (terms that are not dictionary words) or \"top\" (most registered)." },
+      { name: "view", type: "string", required: false, description: "\"gaining\" (default; established words and phrases, registered on at least three of every four baseline days, now running above the day-to-day range of their own share; ranked by how many of those ranges above usual), \"rising\" (words and phrases at least twice their usual share), \"new\" (no registrations in the 28 days before), \"coined\" (terms that are not dictionary words) or \"top\" (most registered)." },
       { name: "q", type: "string", required: false, description: "Keep only terms containing these letters." },
       { name: "limit", type: "integer", required: false, description: "Rows to return (1-500). Default 100." },
       { name: "offset", type: "integer", required: false, description: "Rows to skip. Default 0." },
     ],
-    response: "200 JSON { status: \"ok\", window, scope, view, latestDay, windowDays, baselineDays, windowTotal, seriesDays, excludedExtensions, builtAt, total, offset, limit, rows: [{ term, kind: \"word\" | \"phrase\" | \"coined\", names, shapes (independent uses), baselineNames, expected, score, activeDays, isNew, timesUsual, series (names per day over seriesDays), examples }] }. While the first index is being built: { status: \"building\", rows: [] }.",
+    response: "200 JSON { status: \"ok\", window, scope, view, latestDay, windowDays, baselineDays, windowTotal, seriesDays, excludedExtensions, builtAt, total, offset, limit, rows: [{ term, kind: \"word\" | \"phrase\" | \"coined\", names, shapes (independent uses), baselineNames, expected, score, activeDays, isNew, timesUsual, gain (normal ranges above usual; 0 unless established), daysAbove, extra (independent uses beyond usual), percentOver, series (names per day over seriesDays), examples }] }. While the first index is being built: { status: \"building\", rows: [] }.",
   },
   {
     path: "/api/keywords/names",

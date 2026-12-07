@@ -7,11 +7,12 @@
   const fmt = n => Number(n || 0).toLocaleString();
   const shortDay = day => new Date(`${day}T12:00:00Z`).toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
 
-  const kw = { window: 3, scope: 'all', view: 'rising', q: '', offset: 0, rows: [], total: 0, term: '', kind: '', mode: 'word', names: [], namesTotal: 0, request: 0, retry: null };
+  const kw = { window: 3, scope: 'all', view: 'gaining', q: '', offset: 0, rows: [], total: 0, term: '', kind: '', mode: 'word', names: [], namesTotal: 0, request: 0, retry: null };
   const PAGE = 100;
   const NAME_PAGE = 200;
   const VIEW_NOTE = {
-    rising: 'Words and phrases registered more than their usual share',
+    gaining: 'Established words and phrases running above their own normal range',
+    rising: 'Words and phrases at twice their usual share or more',
     new: 'Terms with no registrations in the 28 days before',
     top: 'Most registered words and phrases',
     coined: 'Terms that are not dictionary words, registered more than usual',
@@ -29,6 +30,10 @@
   }
 
   function usualLabel(row) {
+    if (kw.view === 'gaining' && row.percentOver != null) {
+      const over = row.percentOver >= 1000 ? `${Math.round(row.percentOver / 100 + 1)}× usual` : `+${row.percentOver}%`;
+      return `<span class="kw-up" title="${fmt(row.shapes)} independent uses against a usual ${fmt(Math.round(row.expected))}">${over} · ${fmt(row.extra)} over usual</span>`;
+    }
     if (row.isNew) return '<span class="kw-new">new</span>';
     if (row.timesUsual == null) return '';
     if (row.timesUsual >= 100) return '<span class="kw-up">100×+ usual</span>';
