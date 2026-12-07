@@ -1458,6 +1458,10 @@ button.sale-watch-chip { background: none; font-family: inherit; cursor: pointer
 .kw-name { display: grid; grid-template-columns: minmax(0, 1fr) auto 52px; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--border-light); font: 12px var(--font-mono); }
 .kw-name:last-child { border-bottom: 0; }
 .kw-name-label { overflow-wrap: anywhere; }
+.kw-name-open { display: inline-block; margin-left: 6px; padding: 0 4px; color: var(--muted); text-decoration: none; font-size: 13px; line-height: 1; }
+.kw-name-open:hover, .kw-name-open:focus-visible { color: var(--accent); }
+a.kw-ext { text-decoration: none; }
+a.kw-ext:hover, a.kw-ext:focus-visible { color: var(--text); border-color: var(--muted); }
 .kw-name-label mark { background: none; color: var(--accent); font-weight: 700; }
 .kw-name-exts { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 3px; max-width: 220px; }
 .kw-ext { padding: 1px 5px; border: 1px solid var(--border); border-radius: var(--radius); color: var(--muted); font-size: 10px; }
@@ -1475,6 +1479,8 @@ button.sale-watch-chip { background: none; font-family: inherit; cursor: pointer
   .kw-name { grid-template-columns: minmax(0, 1fr) auto; }
   .kw-name-day { grid-column: 1 / -1; text-align: left; }
   .kw-name-exts { max-width: 150px; }
+  .kw-name-open { padding: 14px 15px; margin: -14px 0 -14px -4px; font-size: 15px; }
+  a.kw-ext { padding: 5px 7px; }
   .kw-detail-head .btn { min-height: 44px; }
 }
 

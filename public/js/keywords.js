@@ -94,10 +94,14 @@
   }
 
   function nameRow(name) {
-    const extensions = name.extensions.map(zone => `<span class="kw-ext${zone === 'com' ? ' kw-ext-com' : ''}">.${esc(zone)}</span>`).join('');
+    // Each extension opens that site in a new tab; the arrow opens the .com when there is one, else the first.
+    const site = zone => `https://${encodeURIComponent(name.label)}.${encodeURIComponent(zone)}`;
+    const extensions = name.extensions.map(zone => `<a class="kw-ext${zone === 'com' ? ' kw-ext-com' : ''}" href="${site(zone)}" target="_blank" rel="noopener noreferrer" title="Open ${esc(name.label)}.${esc(zone)} in a new tab">.${esc(zone)}</a>`).join('');
+    const main = name.extensions.includes('com') ? 'com' : name.extensions[0];
+    const open = main ? `<a class="kw-name-open" href="${site(main)}" target="_blank" rel="noopener noreferrer" title="Open ${esc(name.label)}.${esc(main)} in a new tab" aria-label="Open ${esc(name.label)}.${esc(main)} in a new tab">↗</a>` : '';
     const at = name.label.indexOf(kw.term);
     const label = at === -1 ? esc(name.label) : `${esc(name.label.slice(0, at))}<mark>${esc(kw.term)}</mark>${esc(name.label.slice(at + kw.term.length))}`;
-    return `<div class="kw-name"><span class="kw-name-label">${label}</span><span class="kw-name-exts">${extensions}</span><span class="kw-name-day">${esc(shortDay(name.day))}</span></div>`;
+    return `<div class="kw-name"><span class="kw-name-label">${label}${open}</span><span class="kw-name-exts">${extensions}</span><span class="kw-name-day">${esc(shortDay(name.day))}</span></div>`;
   }
 
   async function loadDetail(append) {
