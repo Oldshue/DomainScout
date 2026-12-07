@@ -173,8 +173,8 @@ assert.doesNotMatch(shared.__app.extensionCountCell({}, 'fixture', false), /Not 
 assert.match(shared.__app.extensionCountCell({}, 'fixture', false), /extension-detail-trigger materialized[\s\S]*>0<\/button>/);
 assert.ok(!frontendSource.includes('class="sibling-status'), 'selected-TLD filtering must not add a redundant table sub-row');
 assert.ok(frontendHtml.includes('id="taken-in-match"'));
-assert.ok(frontendHtml.includes('Match all selected'));
-assert.ok(frontendHtml.includes('Match any selected'));
+assert.ok(frontendHtml.includes('Taken in all of them'));
+assert.ok(frontendHtml.includes('Taken in any of them'));
 assert.ok(frontendHtml.includes('id="taken-in-active-status"'));
 assert.match(frontendHtml, /<option value="250" selected>250<\/option>/);
 assert.ok(frontendSource.includes("mode.disabled = !hasSelection"));

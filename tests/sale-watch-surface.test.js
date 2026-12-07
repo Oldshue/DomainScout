@@ -65,7 +65,7 @@ async function callSaleWatchRoute(entries, query) {
 }
 
 test('Sale Watch is a first-class visible DomainScout navigation surface', () => {
-  assert.match(html, /data-stream="_salewatch"[^>]*>\s*◉ Sale Watch/);
+  assert.match(html, /data-stream="_salewatch"[^>]*>\s*(?:<span class="tab-icon"[^>]*>)?◉(?:<\/span>)? Sale Watch/);
   assert.match(html, /id="sale-watch-panel"[\s\S]*id="sale-watch-title"[^>]*>Sale Watch</);
   assert.match(app, /_toolPanels: \[[^\]]*'_salewatch'/);
   assert.match(app, /if \(stream === '_salewatch'\)[\s\S]*this\.showSaleWatchPanel\(\)/);

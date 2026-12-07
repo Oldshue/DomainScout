@@ -525,7 +525,7 @@ const app = {
 
   syncTakenInControls() {
     const staticTlds = new Set();
-    document.querySelectorAll('.sibling-tld-filter > .taken-in-pill[data-tld]').forEach(el => {
+    document.querySelectorAll('.taken-in-pill.taken-in-static[data-tld]').forEach(el => {
       staticTlds.add(el.dataset.tld);
       const active = state.takenInTlds.has(el.dataset.tld);
       el.classList.toggle('active', active);
@@ -547,11 +547,11 @@ const app = {
     if (match) match.disabled = !hasSelection;
     const status = document.getElementById('taken-in-active-status');
     if (status) {
-      const modeLabel = state.takenInMode === 'not_taken' ? 'Confirmed not taken'
-        : state.takenInMode === 'any' ? 'Show all' : 'Taken only';
+      const modeLabel = state.takenInMode === 'not_taken' ? 'showing names confirmed free there'
+        : state.takenInMode === 'any' ? 'showing all names' : 'showing names taken there';
       status.textContent = hasSelection
-        ? `Active: ${[...state.takenInTlds].join(', ')} · ${modeLabel}`
-        : 'No sibling filter';
+        ? `${[...state.takenInTlds].join(', ')} · ${modeLabel}`
+        : '';
       status.classList.toggle('inactive', !hasSelection);
     }
     const sort = document.getElementById('sort-select');
@@ -1151,6 +1151,14 @@ const app = {
       }
       this.updateExpiredStatus();
     } catch (_) {}
+  },
+
+  // Tab badges show a short figure (2.1M); the exact count is the badge's tooltip.
+  setTabCount(el, value) {
+    if (!el) return;
+    const count = Number(value) || 0;
+    el.textContent = count < 10000 ? count.toLocaleString() : new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(count);
+    el.title = count.toLocaleString();
   },
 
   // ── Generic dropdown toggle (shared by Expiring + Expired) ──
@@ -2182,19 +2190,19 @@ const app = {
       state.streamCounts['all'] = data.total;
       state.streamCounts['_saved'] = data.saved;
       state.streamCounts['_unseen'] = data.unseen;
-      document.getElementById('count-all').textContent = data.total.toLocaleString();
-      document.getElementById('count-pending-delete').textContent = (streamMap['pending-delete'] || 0).toLocaleString();
-      document.getElementById('count-just-dropped').textContent = (streamMap['just-dropped'] || 0).toLocaleString();
-      document.getElementById('count-godaddy-auction').textContent = (streamMap['godaddy-auction'] || 0).toLocaleString();
-      document.getElementById('count-godaddy-closeout').textContent = (streamMap['godaddy-closeout'] || 0).toLocaleString();
+      this.setTabCount(document.getElementById('count-all'), data.total);
+      this.setTabCount(document.getElementById('count-pending-delete'), (streamMap['pending-delete'] || 0));
+      this.setTabCount(document.getElementById('count-just-dropped'), (streamMap['just-dropped'] || 0));
+      this.setTabCount(document.getElementById('count-godaddy-auction'), (streamMap['godaddy-auction'] || 0));
+      this.setTabCount(document.getElementById('count-godaddy-closeout'), (streamMap['godaddy-closeout'] || 0));
       const premEl = document.getElementById('count-godaddy-premium');
       if (premEl) premEl.textContent = (streamMap['godaddy-premium'] || 0).toLocaleString();
-      document.getElementById('count-namecheap-auction').textContent = (streamMap['namecheap-auction'] || 0).toLocaleString();
-      document.getElementById('count-dynadot-auction').textContent = (streamMap['dynadot-auction'] || 0).toLocaleString();
+      this.setTabCount(document.getElementById('count-namecheap-auction'), (streamMap['namecheap-auction'] || 0));
+      this.setTabCount(document.getElementById('count-dynadot-auction'), (streamMap['dynadot-auction'] || 0));
       // The Dynadot board tab appears once its complete board is being published.
       const dynadotTab = document.querySelector('.stream-tab[data-stream="dynadot-auction"]');
       if (dynadotTab) dynadotTab.style.display = streamMap['dynadot-auction'] ? '' : 'none';
-      document.getElementById('count-marketplace').textContent = (streamMap['marketplace'] || 0).toLocaleString();
+      this.setTabCount(document.getElementById('count-marketplace'), (streamMap['marketplace'] || 0));
       const setCount = (id, value) => {
         const el = document.getElementById(id);
         if (el) el.textContent = (value || 0).toLocaleString();
@@ -2225,8 +2233,8 @@ const app = {
       state.streamCounts['_expired30']  = data.expired30  || 0;
       state.streamCounts['_expired60']  = data.expired60  || 0;
       state.streamCounts['_expired90']  = data.expired90  || 0;
-      document.getElementById('count-saved-view').textContent = data.saved.toLocaleString();
-      document.getElementById('count-unseen-view').textContent = data.unseen.toLocaleString();
+      this.setTabCount(document.getElementById('count-saved-view'), data.saved);
+      this.setTabCount(document.getElementById('count-unseen-view'), data.unseen);
 
       // Last run
       if (data.lastRun && data.lastRun.length > 0) {

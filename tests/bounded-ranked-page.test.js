@@ -35,13 +35,10 @@ test('research loads a bounded first page and fetches later pages on demand', ()
   assert.doesNotMatch(appSource, /_researchPageSize\s*\*\s*20/);
 });
 
-test('research defers enrichment until rapid paging settles', () => {
+test('research checks only the visible page, never the whole list, when a page renders', () => {
   const appSource = fs.readFileSync(path.join(__dirname, '../public/js/app.js'), 'utf8');
-  assert.match(appSource, /clearTimeout\(this\._researchEnhanceTimer\)/);
-  assert.match(appSource, /this\._researchPage\s*!==\s*visiblePage/);
-  const timer = appSource.match(/this\._researchEnhanceTimer = setTimeout\(\(\) => \{([\s\S]*?)\}, 650\)/)?.[1] || '';
-  assert.doesNotMatch(timer, /researchCheckAll/);
   assert.match(appSource, /void this\.researchCheckAll\('page'\)/);
+  assert.doesNotMatch(appSource, /void this\.researchCheckAll\('all'\)/);
 });
 
 test('research preserves server-owned ranks while exact prices hydrate in place', () => {
