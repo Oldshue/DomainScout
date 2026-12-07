@@ -47,7 +47,7 @@ const { Worker, isMainThread, parentPort, workerData } = require('node:worker_th
 const { lexicalParse, FUNCTION_WORDS } = require('./keyword-language');
 const { signalWeight, SUFFIX_WEIGHTS } = require('./domain-signal-policy');
 
-const INDEX_VERSION = 1;
+const INDEX_VERSION = 2;
 const WINDOWS = [1, 3, 7, 14];
 const SCOPES = ['all', 'com'];
 const BASELINE_DAYS = 28;
@@ -91,7 +91,13 @@ function loadDictionary() {
   return dictionaryCache;
 }
 
-/** The terms one name uses: complete words, adjacent word pairs, and the runs of letters no word covers. */
+/**
+ * The terms one name uses: complete words, adjacent word pairs, and the runs of letters no word covers.
+ * Words and pairs count only where the words account for the whole part apart from one run of
+ * other letters (a brand or surname element). Two or more leftover runs mean the "words" are
+ * letters that happen to spell one inside something else: dians in a long transliterated
+ * title, wart in a surname.
+ */
 function termsOfLabel(label, dictionary) {
   const words = new Set();
   const phrases = new Set();
@@ -99,13 +105,18 @@ function termsOfLabel(label, dictionary) {
   for (const part of String(label).split(/[^a-z]+/)) {
     if (part.length < 3 || part.length > 40) continue;
     const { spans, positions } = lexicalParse(part, dictionary);
+    let leftoverRuns = 0;
+    let covered = 0;
+    for (const [start, end] of positions) { if (start > covered) leftoverRuns += 1; covered = end; }
+    if (covered < part.length) leftoverRuns += 1;
+    const wordsHold = leftoverRuns <= 1;
     let cursor = 0;
     for (let i = 0; i < spans.length; i++) {
       const [start, end] = positions[i];
       if (start - cursor >= 3) coins.add(part.slice(cursor, start));
       cursor = end;
       const word = spans[i];
-      if (FUNCTION_WORDS.has(word)) continue;
+      if (!wordsHold || FUNCTION_WORDS.has(word)) continue;
       words.add(word);
       if (i > 0 && positions[i - 1][1] === start && !FUNCTION_WORDS.has(spans[i - 1])) phrases.add(spans[i - 1] + word);
     }
@@ -418,6 +429,10 @@ async function build(universeDir, { log = () => {}, now = Date.now() } = {}) {
   rankings.sources = tapeDays;
   await writeAtomic(rankingsPath(universeDir), JSON.stringify(rankings));
   await writeAtomic(statePath(universeDir), JSON.stringify({ version: INDEX_VERSION, rankVersion: RANK_VERSION, builtAt: rankings.builtAt, latestDay: rankings.latestDay, sources: tapeDays }));
+  // Earlier index versions are no longer read once this one is in place.
+  for (let version = 1; version < INDEX_VERSION; version++) {
+    await fsp.rm(path.join(universeDir, 'keywords', `v${version}`), { recursive: true, force: true });
+  }
   return { ok: true, days: days.length, built, latestDay: rankings.latestDay };
 }
 
@@ -489,12 +504,17 @@ function createEmergentKeywords(options = {}) {
   const lookupCache = new Map();
 
   async function loadRankings() {
-    let stat;
-    try { stat = await fsp.stat(rankingsPath(universeDir)); }
-    catch (error) { if (error.code === 'ENOENT') return null; throw error; }
-    if (rankingsCache && rankingsCache.mtimeMs === stat.mtimeMs) return rankingsCache.value;
-    const value = JSON.parse(await fsp.readFile(rankingsPath(universeDir), 'utf8'));
-    rankingsCache = { mtimeMs: stat.mtimeMs, value };
+    // While a new index version is being built for the first time, the previous version's rankings keep serving.
+    let stat = null;
+    let file = null;
+    for (const candidate of [rankingsPath(universeDir), path.join(universeDir, 'keywords', `v${INDEX_VERSION - 1}`, 'rankings.json')]) {
+      try { stat = await fsp.stat(candidate); file = candidate; break; }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }
+    if (!file) return null;
+    if (rankingsCache && rankingsCache.file === file && rankingsCache.mtimeMs === stat.mtimeMs) return rankingsCache.value;
+    const value = JSON.parse(await fsp.readFile(file, 'utf8'));
+    rankingsCache = { file, mtimeMs: stat.mtimeMs, value };
     lookupCache.clear();
     return value;
   }
@@ -700,7 +720,7 @@ function registerEmergentKeywordRoutes(app, engine) {
 
 module.exports = {
   createEmergentKeywords, registerEmergentKeywordRoutes,
-  termsOfLabel, labelUsesTerm, indexDayText, rankDays, build, lookupTerm, listTapeDays,
+  termsOfLabel, labelUsesTerm, loadDictionary, indexDayText, rankDays, build, lookupTerm, listTapeDays,
   INDEX_VERSION, WINDOWS, SCOPES, BASELINE_DAYS, MIN_NAMES,
 };
 
