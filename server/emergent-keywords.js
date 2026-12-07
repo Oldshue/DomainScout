@@ -38,6 +38,7 @@
 
 const fs = require('node:fs');
 const fsp = fs.promises;
+const readline = require('node:readline');
 const os = require('node:os');
 const path = require('node:path');
 const zlib = require('node:zlib');
@@ -52,15 +53,18 @@ const WINDOWS = [1, 3, 7, 14];
 const SCOPES = ['all', 'com'];
 const BASELINE_DAYS = 28;
 const SERIES_DAYS = 21;
-const INDEX_DAYS = Math.max(...WINDOWS) + BASELINE_DAYS;
+// Enough for the widest window with its baseline, and for two 28-day spans (see HELD_DAYS).
+const INDEX_DAYS = Math.max(Math.max(...WINDOWS) + BASELINE_DAYS, 56);
 const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const KINDS = { words: 'word', phrases: 'phrase', coins: 'coined' };
 // Fewest names in the window before a term is ranked at all.
 const MIN_NAMES = { all: { 1: 5, 3: 8, 7: 12, 14: 18 }, com: { 1: 4, 3: 6, 7: 8, 14: 12 } };
 const LIST_KEEP = 1500;
+// Most-used terms kept per list, so an established word can always be found by search.
+const USED_KEEP = 5000;
 const RISING_TIMES_USUAL = 2;
 // Rankings are recomputed from the day indexes when this changes; the day indexes are kept.
-const RANK_VERSION = 2;
+const RANK_VERSION = 3;
 // Gaining: an established term sitting above its own normal range.
 //   established  = registered on at least three of every four baseline days,
 //                  averaging at least GAIN_MIN_DAILY names a day
@@ -71,9 +75,31 @@ const RANK_VERSION = 2;
 const GAIN_MIN_BASELINE_DAYS = 14;
 const GAIN_ACTIVE_SHARE = 0.75;
 const GAIN_MIN_DAILY = { all: 2, com: 1 };
-const GAIN_MIN_SCORE = 2.5;
-const GAIN_MIN_LIFT = 1.15;
+const GAIN_MIN_SCORE = 2;
+const GAIN_MIN_LIFT = 1.1;
 const GAIN_DAYS_ABOVE_SHARE = 0.6;
+// Holding: the last HELD_DAYS against the HELD_DAYS before them, by the same measure.
+// Keeps a term in view after it climbs and then stays at the higher level.
+const HELD_DAYS = 28;
+/**
+ * Where names come from. Every source is a daily file of "label<TAB>extension", read the same way.
+ *   reg      every name added to a zone file (the registration universe)
+ *   ai       .ai names first seen with a live certificate (.ai publishes no zone file)
+ *   built    names whose site was observed that day as a built site: not parked, for sale,
+ *            a placeholder, spam or one of a template kit
+ *   aibuilt  the .ai names among those
+ * The last three are written from the live-sites records (<day>/sites) by deriveLiveTapes().
+ */
+const SERIES = {
+  reg: { minNames: null, gainMinDaily: GAIN_MIN_DAILY },
+  ai: { minNames: { all: { 1: 4, 3: 6, 7: 8, 14: 12 }, com: { 1: 4, 3: 6, 7: 8, 14: 12 } }, gainMinDaily: { all: 1, com: 1 } },
+  built: { minNames: { all: { 1: 4, 3: 6, 7: 8, 14: 12 }, com: { 1: 3, 3: 4, 7: 6, 14: 9 } }, gainMinDaily: { all: 1, com: 0.5 } },
+  aibuilt: { minNames: { all: { 1: 3, 3: 4, 7: 5, 14: 7 }, com: { 1: 3, 3: 4, 7: 5, 14: 7 } }, gainMinDaily: { all: 0.5, com: 0.5 } },
+};
+const LIVE_SERIES = ['ai', 'built', 'aibuilt'];
+const SITE_FILES = ['ct-launches.jsonl', 'observations.jsonl'];
+// Site records for the current day keep growing; their counts are refreshed at most this often.
+const LIVE_REFRESH_MS = 60 * 60_000;
 // A tape still being written is left for the next pass.
 const SETTLE_MS = 120_000;
 
@@ -224,10 +250,11 @@ function indexDayText(text, dictionary) {
 }
 
 const keywordsDir = universeDir => path.join(universeDir, 'keywords', `v${INDEX_VERSION}`);
-const dayIndexPath = (universeDir, day) => path.join(keywordsDir(universeDir), 'days', `${day}.json.gz`);
+const dayIndexPath = (universeDir, day, series = 'reg') => series === 'reg' ? path.join(keywordsDir(universeDir), 'days', `${day}.json.gz`) : path.join(keywordsDir(universeDir), 'series', series, `${day}.json.gz`);
 const rankingsPath = universeDir => path.join(keywordsDir(universeDir), 'rankings.json');
 const statePath = universeDir => path.join(keywordsDir(universeDir), 'state.json');
-const tapePath = (universeDir, day) => path.join(universeDir, day, 'tape', 'adds.tsv');
+const liveDir = (universeDir, day) => path.join(universeDir, 'keywords', 'live', day);
+const tapePath = (universeDir, day, series = 'reg') => series === 'reg' ? path.join(universeDir, day, 'tape', 'adds.tsv') : path.join(liveDir(universeDir, day), `${series}.tsv`);
 
 async function writeAtomic(file, body) {
   await fsp.mkdir(path.dirname(file), { recursive: true });
@@ -237,25 +264,26 @@ async function writeAtomic(file, body) {
 }
 
 /** Days that have a settled tape, oldest first, with the tape's size and time. */
-async function listTapeDays(universeDir, now = Date.now()) {
+async function listTapeDays(universeDir, now = Date.now(), series = 'reg') {
   let entries;
-  try { entries = await fsp.readdir(universeDir, { withFileTypes: true }); }
+  try { entries = await fsp.readdir(series === 'reg' ? universeDir : path.join(universeDir, 'keywords', 'live'), { withFileTypes: true }); }
   catch (error) { if (error.code === 'ENOENT') return []; throw error; }
   const days = [];
   for (const entry of entries) {
     if (!entry.isDirectory() || !DAY_PATTERN.test(entry.name)) continue;
     try {
-      const stat = await fsp.stat(tapePath(universeDir, entry.name));
-      if (now - stat.mtimeMs < SETTLE_MS) continue;
+      const stat = await fsp.stat(tapePath(universeDir, entry.name, series));
+      // Derived files are written whole; only a zone tape can be caught mid-write.
+      if (series === 'reg' && now - stat.mtimeMs < SETTLE_MS) continue;
       days.push({ day: entry.name, size: stat.size, mtimeMs: Math.round(stat.mtimeMs) });
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
   }
   return days.sort((left, right) => left.day.localeCompare(right.day));
 }
 
-async function readDayIndex(universeDir, source) {
+async function readDayIndex(universeDir, source, series = 'reg') {
   try {
-    const parsed = JSON.parse(zlib.gunzipSync(await fsp.readFile(dayIndexPath(universeDir, source.day))).toString('utf8'));
+    const parsed = JSON.parse(zlib.gunzipSync(await fsp.readFile(dayIndexPath(universeDir, source.day, series))).toString('utf8'));
     if (parsed.version !== INDEX_VERSION || parsed.source?.size !== source.size || parsed.source?.mtimeMs !== source.mtimeMs) return null;
     return parsed;
   } catch { return null; }
@@ -269,13 +297,15 @@ function pronounceable(term) {
  * Scores every term of the indexed days for each window and scope.
  * `days` are day indexes, oldest first. Returns the rankings document.
  */
-function rankDays(days) {
+function rankDays(days, options = {}) {
+  const minNames = options.minNames || MIN_NAMES;
+  const gainMinDaily = options.gainMinDaily || GAIN_MIN_DAILY;
   const count = days.length;
   const seriesDays = days.slice(-SERIES_DAYS).map(day => day.day);
   const widest = Math.min(count, Math.max(...WINDOWS));
   // Candidates: terms with enough names somewhere in the widest window.
   const candidates = new Map();
-  const floor = Math.min(...Object.values(MIN_NAMES.com));
+  const floor = Math.min(...Object.values(minNames.com));
   for (const kindKey of Object.keys(KINDS)) {
     const sums = new Map();
     for (const day of days.slice(count - widest)) {
@@ -319,6 +349,35 @@ function rankDays(days) {
       for (let index = windowStart; index < count; index++) windowTotal += totals[index][column];
       for (let index = baselineStart; index < windowStart; index++) baselineTotal += totals[index][column];
       const rows = [];
+      // Holding: the last HELD_DAYS against the HELD_DAYS before, when both are indexed.
+      const heldStart = count - HELD_DAYS;
+      const priorStart = heldStart - HELD_DAYS;
+      let heldTotal = 0, priorTotal = 0;
+      if (priorStart >= 0) {
+        for (let index = heldStart; index < count; index++) heldTotal += totals[index][column];
+        for (let index = priorStart; index < heldStart; index++) priorTotal += totals[index][column];
+      }
+      const heldOf = candidate => {
+        if (priorStart < 0 || !heldTotal || !priorTotal) return [0, 0];
+        let recent = 0, prior = 0, priorNames = 0, active = 0, sum = 0, sumSquares = 0;
+        for (let index = heldStart; index < count; index++) recent += candidate.shapes[index * 2 + column];
+        for (let index = priorStart; index < heldStart; index++) {
+          const uses = candidate.shapes[index * 2 + column];
+          prior += uses;
+          priorNames += candidate.names[index * 2 + column];
+          if (candidate.names[index * 2 + column]) active += 1;
+          const share = totals[index][column] ? uses / totals[index][column] : 0;
+          sum += share;
+          sumSquares += share * share;
+        }
+        if (priorNames < gainMinDaily[scope] * HELD_DAYS || active < GAIN_ACTIVE_SHARE * HELD_DAYS) return [0, 0];
+        const usual = (prior / priorTotal) * heldTotal;
+        if (recent <= usual) return [0, 0];
+        const mean = sum / HELD_DAYS;
+        const spreadPerDay = Math.sqrt(Math.max(0, sumSquares / HELD_DAYS - mean * mean));
+        const noise = Math.max(spreadPerDay * heldTotal / Math.sqrt(HELD_DAYS), Math.sqrt(usual + 1));
+        return [(recent - usual) / noise, Math.round((recent / usual - 1) * 100)];
+      };
       for (const [key, candidate] of candidates) {
         let names = 0, shapes = 0, largestDay = 0, baselineNames = 0, baselineShapes = 0, activeDays = 0;
         for (let index = windowStart; index < count; index++) {
@@ -329,7 +388,7 @@ function rankDays(days) {
           if (uses > largestDay) largestDay = uses;
           if (value) activeDays += 1;
         }
-        if (names < MIN_NAMES[scope][window]) continue;
+        if (names < minNames[scope][window]) continue;
         for (let index = baselineStart; index < windowStart; index++) {
           baselineNames += candidate.names[index * 2 + column];
           baselineShapes += candidate.shapes[index * 2 + column];
@@ -340,7 +399,7 @@ function rankDays(days) {
         const expected = baselineTotal ? (baselineShapes / baselineTotal) * windowTotal : 0;
         const score = (shapes - expected) / Math.sqrt(expected + 1);
         let gain = 0, daysAbove = 0;
-        if (baselineDays >= GAIN_MIN_BASELINE_DAYS && baselineNames >= GAIN_MIN_DAILY[scope] * baselineDays && shapes > expected) {
+        if (baselineDays >= GAIN_MIN_BASELINE_DAYS && baselineNames >= gainMinDaily[scope] * baselineDays && shapes > expected) {
           let active = 0, sum = 0, sumSquares = 0;
           for (let index = baselineStart; index < windowStart; index++) {
             if (candidate.names[index * 2 + column]) active += 1;
@@ -359,7 +418,8 @@ function rankDays(days) {
             gain = (shapes - expected) / noise;
           }
         }
-        rows.push({ key, kind: candidate.kind, names, shapes, baselineNames, expected, score, activeDays, gain, daysAbove });
+        const [held, heldPercent] = heldOf(candidate);
+        rows.push({ key, kind: candidate.kind, names, shapes, baselineNames, expected, score, activeDays, gain, daysAbove, held, heldPercent });
       }
       const pick = (filter, order) => rows.filter(filter).sort(order).slice(0, LIST_KEEP);
       const byScore = (left, right) => right.score - left.score || right.names - left.names || left.key.localeCompare(right.key);
@@ -370,12 +430,13 @@ function rankDays(days) {
         ...pick(row => row.kind !== 'coined' && row.score > 0 && spread(row), byScore),
         ...pick(row => row.kind === 'coined' && row.score > 0 && spread(row), byScore),
         ...pick(row => row.baselineNames === 0 && row.score > 0 && spread(row), byScore),
-        ...pick(row => row.kind !== 'coined', byNames),
+        ...rows.filter(row => row.kind !== 'coined').sort(byNames).slice(0, USED_KEEP),
         ...pick(row => row.kind !== 'coined' && row.gain > 0, (left, right) => right.gain - left.gain || left.key.localeCompare(right.key)),
+        ...pick(row => row.kind !== 'coined' && row.held > 0, (left, right) => right.held - left.held || left.key.localeCompare(right.key)),
       ]) chosen.set(row.key, row);
       lists[`${window}:${scope}`] = {
         window, scope, baselineDays, windowTotal, baselineTotal,
-        rows: [...chosen.values()].map(row => { kept.add(row.key); return [row.key, row.names, row.shapes, row.baselineNames, Number(row.expected.toFixed(2)), Number(row.score.toFixed(2)), row.activeDays, Number(row.gain.toFixed(2)), row.daysAbove]; }),
+        rows: [...chosen.values()].map(row => { kept.add(row.key); return [row.key, row.names, row.shapes, row.baselineNames, Number(row.expected.toFixed(2)), Number(row.score.toFixed(2)), row.activeDays, Number(row.gain.toFixed(2)), row.daysAbove, Number(row.held.toFixed(2)), row.heldPercent]; }),
       };
     }
   }
@@ -403,37 +464,114 @@ function rankDays(days) {
   };
 }
 
+/** The size and time of a day's site records, or null when it has none. */
+async function siteSignature(universeDir, day) {
+  const parts = [];
+  for (const file of SITE_FILES) {
+    try { const stat = await fsp.stat(path.join(universeDir, day, 'sites', file)); parts.push(`${stat.size}:${Math.round(stat.mtimeMs)}`); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; parts.push('-'); }
+  }
+  return parts.every(part => part === '-') ? null : parts.join('|');
+}
+
+async function listSiteDays(universeDir) {
+  let entries;
+  try { entries = await fsp.readdir(universeDir, { withFileTypes: true }); }
+  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+  const days = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !DAY_PATTERN.test(entry.name)) continue;
+    const signature = await siteSignature(universeDir, entry.name);
+    if (signature) days.push({ day: entry.name, signature });
+  }
+  return days.sort((left, right) => left.day.localeCompare(right.day)).slice(-INDEX_DAYS);
+}
+
+/**
+ * Writes each day's ai / built / aibuilt name files from its site records (see SERIES).
+ * A day is rewritten only when its records changed. Returns { day: signature }.
+ */
+async function deriveLiveTapes(universeDir, { log = () => {} } = {}) {
+  const signatures = {};
+  for (const { day, signature } of await listSiteDays(universeDir)) {
+    signatures[day] = signature;
+    const receipt = path.join(liveDir(universeDir, day), 'source.json');
+    try { if (JSON.parse(await fsp.readFile(receipt, 'utf8')).signature === signature) continue; } catch { /* not written yet */ }
+    const started = Date.now();
+    const ai = new Set();
+    const aiBuilt = new Set();
+    const built = new Set();
+    for (const file of SITE_FILES) {
+      const full = path.join(universeDir, day, 'sites', file);
+      try { await fsp.access(full); } catch { continue; }
+      const lines = readline.createInterface({ input: fs.createReadStream(full), crlfDelay: Infinity });
+      for await (const line of lines) {
+        if (!line) continue;
+        let row;
+        try { row = JSON.parse(line); } catch { continue; } // a line still being written
+        const zone = String(row.zone || '').toLowerCase();
+        const domain = String(row.domain || '').toLowerCase();
+        if (!zone || !domain.endsWith(`.${zone}`)) continue;
+        const label = domain.slice(0, -(zone.length + 1));
+        if (!label || label.includes('.') || label.startsWith('xn--')) continue;
+        const isBuilt = row.class === 'built' && row.spam !== true && !row.kit;
+        if (zone === 'ai') { ai.add(label); if (isBuilt) aiBuilt.add(label); }
+        if (isBuilt) built.add(`${label}\t${zone}`);
+      }
+    }
+    const body = (names, zone) => [...names].sort().map(name => `${name}${zone ? `\t${zone}` : ''}\t${day}`).join('\n') + '\n';
+    await writeAtomic(tapePath(universeDir, day, 'ai'), body(ai, 'ai'));
+    await writeAtomic(tapePath(universeDir, day, 'aibuilt'), body(aiBuilt, 'ai'));
+    await writeAtomic(tapePath(universeDir, day, 'built'), body(built, ''));
+    await writeAtomic(receipt, JSON.stringify({ signature, ai: ai.size, built: built.size, aibuilt: aiBuilt.size }));
+    log(`[EmergentKeywords] site names for ${day}: ${ai.size} .ai, ${built.size} built, in ${Date.now() - started} ms`);
+  }
+  return signatures;
+}
+
 /** Brings the day indexes and rankings up to the newest settled tape. Runs in the child process. */
 async function build(universeDir, { log = () => {}, now = Date.now() } = {}) {
   const tapeDays = (await listTapeDays(universeDir, now)).slice(-INDEX_DAYS);
   if (!tapeDays.length) return { ok: true, days: 0, built: 0, latestDay: null };
   const dictionary = loadDictionary();
+  const liveSources = await deriveLiveTapes(universeDir, { log });
   let built = 0;
-  // Newest first: if the pass is cut short the most recent days are already indexed.
-  for (const source of [...tapeDays].reverse()) {
-    if (await readDayIndex(universeDir, source)) continue;
-    const started = Date.now();
-    const index = indexDayText(await fsp.readFile(tapePath(universeDir, source.day), 'utf8'), dictionary);
-    await writeAtomic(dayIndexPath(universeDir, source.day), zlib.gzipSync(JSON.stringify({ version: INDEX_VERSION, day: source.day, source: { size: source.size, mtimeMs: source.mtimeMs }, ...index })));
-    built += 1;
-    log(`[EmergentKeywords] indexed ${source.day}: ${index.total} names in ${Date.now() - started} ms`);
+  const rankSeries = async series => {
+    const sources = series === 'reg' ? tapeDays : (await listTapeDays(universeDir, now, series)).slice(-INDEX_DAYS);
+    if (!sources.length) return null;
+    // Newest first: if the pass is cut short the most recent days are already indexed.
+    for (const source of [...sources].reverse()) {
+      if (await readDayIndex(universeDir, source, series)) continue;
+      const started = Date.now();
+      const index = indexDayText(await fsp.readFile(tapePath(universeDir, source.day, series), 'utf8'), dictionary);
+      await writeAtomic(dayIndexPath(universeDir, source.day, series), zlib.gzipSync(JSON.stringify({ version: INDEX_VERSION, day: source.day, source: { size: source.size, mtimeMs: source.mtimeMs }, ...index })));
+      built += 1;
+      if (series === 'reg') log(`[EmergentKeywords] indexed ${source.day}: ${index.total} names in ${Date.now() - started} ms`);
+    }
+    const days = [];
+    for (const source of sources) {
+      const index = await readDayIndex(universeDir, source, series);
+      if (!index) throw new Error(`${series} day index for ${source.day} is missing after the build`);
+      days.push(index);
+    }
+    const ranked = rankDays(days, SERIES[series]);
+    ranked.sources = sources;
+    return ranked;
+  };
+  const rankings = await rankSeries('reg');
+  rankings.series = {};
+  for (const series of LIVE_SERIES) {
+    const ranked = await rankSeries(series);
+    if (ranked) rankings.series[series] = ranked;
   }
-  const days = [];
-  for (const source of tapeDays) {
-    const index = await readDayIndex(universeDir, source);
-    if (!index) throw new Error(`day index for ${source.day} is missing after the build`);
-    days.push(index);
-  }
-  const rankings = rankDays(days);
   rankings.builtAt = new Date().toISOString();
-  rankings.sources = tapeDays;
   await writeAtomic(rankingsPath(universeDir), JSON.stringify(rankings));
-  await writeAtomic(statePath(universeDir), JSON.stringify({ version: INDEX_VERSION, rankVersion: RANK_VERSION, builtAt: rankings.builtAt, latestDay: rankings.latestDay, sources: tapeDays }));
+  await writeAtomic(statePath(universeDir), JSON.stringify({ version: INDEX_VERSION, rankVersion: RANK_VERSION, builtAt: rankings.builtAt, latestDay: rankings.latestDay, sources: tapeDays, liveSources }));
   // Earlier index versions are no longer read once this one is in place.
   for (let version = 1; version < INDEX_VERSION; version++) {
     await fsp.rm(path.join(universeDir, 'keywords', `v${version}`), { recursive: true, force: true });
   }
-  return { ok: true, days: days.length, built, latestDay: rankings.latestDay };
+  return { ok: true, days: tapeDays.length, built, latestDay: rankings.latestDay };
 }
 
 /**
@@ -441,7 +579,7 @@ async function build(universeDir, { log = () => {}, now = Date.now() } = {}) {
  * tapes; `kind` (word/phrase/coined) makes the result match a ranked row
  * exactly. mode=contains returns every name containing the letters instead.
  */
-async function lookupTerm(universeDir, { term, kind = '', mode = 'word', scope = 'all', days, maxNames = 5000 }) {
+async function lookupTerm(universeDir, { term, kind = '', mode = 'word', scope = 'all', series = 'reg', days, maxNames = 5000 }) {
   const dictionary = mode === 'contains' ? null : loadDictionary();
   const needle = Buffer.from(term, 'latin1');
   const perDay = [];
@@ -449,7 +587,7 @@ async function lookupTerm(universeDir, { term, kind = '', mode = 'word', scope =
   let total = 0;
   for (const day of [...days].sort().reverse()) {
     let buffer;
-    try { buffer = await fsp.readFile(tapePath(universeDir, day)); }
+    try { buffer = await fsp.readFile(tapePath(universeDir, day, series)); }
     catch (error) { if (error.code === 'ENOENT') continue; throw error; }
     const labels = new Map();
     let position = 0;
@@ -479,7 +617,7 @@ async function lookupTerm(universeDir, { term, kind = '', mode = 'word', scope =
     perDay.push({ day, names: matched.length });
     total += matched.length;
   }
-  return { term, kind: kind || null, mode, scope, total, days: perDay.reverse(), names, truncated: total > names.length };
+  return { term, kind: kind || null, mode, scope, series, total, days: perDay.reverse(), names, truncated: total > names.length };
 }
 
 // ── web process side ─────────────────────────────────────────────────────────
@@ -525,7 +663,10 @@ function createEmergentKeywords(options = {}) {
     if (!tapeDays.length) return false;
     let state = null;
     try { state = JSON.parse(await fsp.readFile(statePath(universeDir), 'utf8')); } catch { /* never built */ }
-    return !state || state.version !== INDEX_VERSION || state.rankVersion !== RANK_VERSION || JSON.stringify(state.sources) !== JSON.stringify(tapeDays);
+    if (!state || state.version !== INDEX_VERSION || state.rankVersion !== RANK_VERSION || JSON.stringify(state.sources) !== JSON.stringify(tapeDays)) return true;
+    // Site records changed since the last build: picked up at most once per LIVE_REFRESH_MS.
+    if (Date.now() - Date.parse(state.builtAt) < LIVE_REFRESH_MS) return false;
+    return (await listSiteDays(universeDir)).some(({ day, signature }) => state.liveSources?.[day] !== signature);
   }
 
   function runBuild() {
@@ -568,17 +709,29 @@ function createEmergentKeywords(options = {}) {
       current: Boolean(rankings && rankings.latestDay === latestTapeDay),
       builtAt: rankings?.builtAt || null,
       indexedDays: rankings?.indexedDays?.length || 0,
+      // Latest day counted for each site-based source (see SERIES).
+      siteSources: Object.fromEntries(LIVE_SERIES.map(series => [series, rankings?.series?.[series]?.latestDay || null])),
       building: Boolean(building),
       lastBuild,
       lastError,
     };
   }
 
+  /** scope (all | com | ai) and sites (any | built) pick the source and its column. */
+  function resolveSource(query) {
+    const scope = String(query.scope || 'all');
+    if (!['all', 'com', 'ai'].includes(scope)) throw requestError('scope must be "all", "com" or "ai"');
+    const sites = String(query.sites || 'any');
+    if (!['any', 'built'].includes(sites)) throw requestError('sites must be "any" or "built"');
+    const series = scope === 'ai' ? (sites === 'built' ? 'aibuilt' : 'ai') : (sites === 'built' ? 'built' : 'reg');
+    return { scope, sites, series, column: scope === 'com' ? 'com' : 'all' };
+  }
+
   function listRows(rankings, { window, scope, view, q, limit, offset }) {
     const list = rankings.lists[`${window}:${scope}`];
     if (!list) return { list: null, total: 0, rows: [] };
     const seriesKey = scope === 'com' ? 'com' : 'all';
-    let rows = list.rows.map(([key, names, shapes, baselineNames, expected, score, activeDays, gain = 0, daysAbove = 0]) => {
+    let rows = list.rows.map(([key, names, shapes, baselineNames, expected, score, activeDays, gain = 0, daysAbove = 0, held = 0, heldPercent = 0]) => {
       const term = rankings.terms[key];
       return {
         term: term.term, kind: term.kind, names, shapes, baselineNames, expected, score, activeDays,
@@ -587,6 +740,8 @@ function createEmergentKeywords(options = {}) {
         timesUsual: baselineNames === 0 ? null : Number((shapes / Math.max(expected, 0.5)).toFixed(1)),
         // Gaining: spreads above the term's own normal range, and the independent uses beyond usual.
         gain, daysAbove,
+        // Holding: the last 28 days against the 28 before, by the same measure.
+        held, heldPercent,
         extra: Math.max(0, Math.round(shapes - expected)),
         percentOver: expected > 0 ? Math.round((shapes / expected - 1) * 100) : null,
         series: term[seriesKey], examples: term.examples,
@@ -597,10 +752,17 @@ function createEmergentKeywords(options = {}) {
     const byNames = (left, right) => right.names - left.names || left.term.localeCompare(right.term);
     // Rising: at least twice the usual. Anything less is ordinary day-to-day movement.
     const risen = row => row.score > 0 && spread(row) && (row.isNew || row.timesUsual >= RISING_TIMES_USUAL);
-    const byGain = (left, right) => right.gain - left.gain || right.names - left.names || left.term.localeCompare(right.term);
-    const gaining = row => row.kind !== 'coined' && row.gain >= GAIN_MIN_SCORE && row.expected > 0 && row.shapes >= GAIN_MIN_LIFT * row.expected
+    const gainingNow = row => row.gain >= GAIN_MIN_SCORE && row.expected > 0 && row.shapes >= GAIN_MIN_LIFT * row.expected
       && row.daysAbove >= Math.ceil(GAIN_DAYS_ABOVE_SHARE * window);
-    if (view === 'gaining') rows = rows.filter(gaining).sort(byGain);
+    const holding = row => row.held >= GAIN_MIN_SCORE && row.heldPercent >= (GAIN_MIN_LIFT - 1) * 100;
+    if (view === 'gaining') {
+      const strength = row => Math.max(row.gainingNow ? row.gain : 0, row.holding ? row.held : 0);
+      rows = rows.filter(row => row.kind !== 'coined').map(row => ({ ...row, gainingNow: gainingNow(row), holding: holding(row) }));
+      const qualifying = rows.filter(row => row.gainingNow || row.holding)
+        .sort((left, right) => strength(right) - strength(left) || right.names - left.names || left.term.localeCompare(right.term));
+      // A search also shows established terms inside their normal range, after the ones gaining.
+      rows = q ? [...qualifying, ...rows.filter(row => !row.gainingNow && !row.holding && row.baselineNames > 0).sort(byNames)] : qualifying;
+    }
     else if (view === 'rising') rows = rows.filter(row => row.kind !== 'coined' && risen(row)).sort(byScore);
     else if (view === 'coined') rows = rows.filter(row => row.kind === 'coined' && risen(row)).sort(byScore);
     else if (view === 'new') rows = rows.filter(row => row.isNew && row.score > 0 && spread(row)).sort(byScore);
@@ -612,8 +774,7 @@ function createEmergentKeywords(options = {}) {
   async function list(query = {}) {
     const window = Number(query.window || 3);
     if (!WINDOWS.includes(window)) throw requestError(`window must be one of ${WINDOWS.join(', ')}`);
-    const scope = String(query.scope || 'all');
-    if (!SCOPES.includes(scope)) throw requestError('scope must be "all" or "com"');
+    const { scope, sites, series, column } = resolveSource(query);
     const view = String(query.view || 'gaining');
     if (!['gaining', 'rising', 'new', 'top', 'coined'].includes(view)) throw requestError('view must be gaining, rising, new, top or coined');
     const q = String(query.q || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
@@ -624,16 +785,21 @@ function createEmergentKeywords(options = {}) {
       void ensureCurrent();
       return { status: 'building', building: true, rows: [], total: 0, lastError };
     }
-    const { list: chosen, total, rows } = listRows(rankings, { window, scope, view, q, limit, offset });
-    const windowDays = rankings.indexedDays.slice(-window);
+    const source = series === 'reg' ? rankings : rankings.series?.[series];
+    if (!source) {
+      // The site-based sources are counted after the registrations; until then this view has nothing to show.
+      void ensureCurrent();
+      return { status: 'building', building: true, scope, sites, source: series, rows: [], total: 0, lastError };
+    }
+    const { list: chosen, total, rows } = listRows(source, { window, scope: column, view, q, limit, offset });
     return {
       status: 'ok',
-      window, scope, view, q,
-      latestDay: rankings.latestDay,
-      windowDays,
+      window, scope, sites, source: series, view, q,
+      latestDay: source.latestDay,
+      windowDays: source.indexedDays.slice(-window),
       baselineDays: chosen?.baselineDays || 0,
       windowTotal: chosen?.windowTotal || 0,
-      seriesDays: rankings.seriesDays,
+      seriesDays: source.seriesDays,
       excludedExtensions: rankings.excludedExtensions,
       builtAt: rankings.builtAt,
       building: Boolean(building),
@@ -667,8 +833,7 @@ function createEmergentKeywords(options = {}) {
     const term = String(query.term || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
     if (term.length < 2) throw requestError('term must have at least two letters or digits');
     if (term.length > 40) throw requestError('term is too long');
-    const scope = String(query.scope || 'all');
-    if (!SCOPES.includes(scope)) throw requestError('scope must be "all" or "com"');
+    const { scope, sites, series, column } = resolveSource(query);
     const mode = String(query.mode || 'word');
     if (!['word', 'contains'].includes(mode)) throw requestError('mode must be "word" or "contains"');
     const kind = String(query.kind || '');
@@ -676,9 +841,9 @@ function createEmergentKeywords(options = {}) {
     const span = Math.max(1, Math.min(90, Math.trunc(Number(query.days) || 30)));
     const limit = Math.max(1, Math.min(1000, Math.trunc(Number(query.limit) || 200)));
     const offset = Math.max(0, Math.trunc(Number(query.offset) || 0));
-    const tapeDays = (await listTapeDays(universeDir)).slice(-span).map(day => day.day);
-    if (!tapeDays.length) throw requestError('No registration days are available', 503);
-    const cacheKey = JSON.stringify([term, kind, mode, scope, tapeDays[0], tapeDays.at(-1), tapeDays.length]);
+    const tapeDays = (await listTapeDays(universeDir, Date.now(), series)).slice(-span).map(day => day.day);
+    if (!tapeDays.length) throw requestError('No days are available for this source yet', 503);
+    const cacheKey = JSON.stringify([term, kind, mode, series, column, tapeDays[0], tapeDays.at(-1), tapeDays.length, series === 'reg' ? '' : rankingsCache?.mtimeMs]);
     let result = lookupCache.get(cacheKey);
     if (!result) {
       result = new Promise((resolve, reject) => {
@@ -686,7 +851,7 @@ function createEmergentKeywords(options = {}) {
         pending.set(id, { resolve, reject });
         const lookupWorker = ensureWorker();
         lookupWorker.ref();
-        lookupWorker.postMessage({ id, term, kind, mode, scope, days: tapeDays });
+        lookupWorker.postMessage({ id, term, kind, mode, scope: column, series, days: tapeDays });
       });
       lookupCache.set(cacheKey, result);
       result.catch(() => lookupCache.delete(cacheKey));
@@ -694,7 +859,7 @@ function createEmergentKeywords(options = {}) {
     }
     const found = await result;
     return {
-      term, kind: found.kind, mode, scope,
+      term, kind: found.kind, mode, scope, sites, source: series,
       total: found.total,
       latestDay: tapeDays.at(-1), oldestDay: tapeDays[0],
       days: found.days,
@@ -720,7 +885,7 @@ function registerEmergentKeywordRoutes(app, engine) {
 
 module.exports = {
   createEmergentKeywords, registerEmergentKeywordRoutes,
-  termsOfLabel, labelUsesTerm, loadDictionary, indexDayText, rankDays, build, lookupTerm, listTapeDays,
+  termsOfLabel, labelUsesTerm, loadDictionary, indexDayText, rankDays, build, lookupTerm, listTapeDays, deriveLiveTapes,
   INDEX_VERSION, WINDOWS, SCOPES, BASELINE_DAYS, MIN_NAMES,
 };
 

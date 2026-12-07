@@ -198,6 +198,66 @@ test('Gaining lists an established word running above its own range, and leaves 
   assert.ok(rising.rows.some(row => row.term === 'pebble'));
 });
 
+test('.ai only and Developed sites read the site records: parked, kit and spam sites are not developed', async () => {
+  const universeDir = await writeUniverse(() => [], 20);
+  const days = (await fs.readdir(universeDir)).filter(name => /^\d{4}-/.test(name)).sort();
+  for (const [index, day] of days.entries()) {
+    const recent = index >= days.length - 3;
+    const rows = [];
+    const site = (domain, zone, extra = {}) => rows.push(JSON.stringify({ domain, zone, day, class: 'built', spam: false, kit: null, ...extra }));
+    // harbor in .ai: two built sites a day, then six; plus parked, kit and spam harbor names that are never "developed"
+    for (let i = 0; i < (recent ? 10 : 2); i++) site(`harbor${FILLER[(index * 3 + i) % FILLER.length]}.ai`, 'ai');
+    site(`harbor${FILLER[(index + 9) % FILLER.length]}parked.ai`, 'ai', { class: 'parked' });
+    site(`harbor${FILLER[(index + 11) % FILLER.length]}kit.ai`, 'ai', { kit: { id: 'k1' } });
+    site(`harbor${FILLER[(index + 13) % FILLER.length]}spam.ai`, 'ai', { spam: true });
+    // lantern: steady, built, in .com and .ai
+    for (let i = 0; i < 2; i++) { site(`lantern${FILLER[(index * 5 + i) % FILLER.length]}.com`, 'com'); site(`lantern${FILLER[(index * 7 + i) % FILLER.length]}.ai`, 'ai'); }
+    rows.push('{"domain":"cut-off'); // a line still being written
+    await fs.mkdir(path.join(universeDir, day, 'sites'), { recursive: true });
+    await fs.writeFile(path.join(universeDir, day, 'sites', 'ct-launches.jsonl'), rows.join('\n') + '\n');
+  }
+  assert.equal((await keywords.build(universeDir)).ok, true);
+  const engine = keywords.createEmergentKeywords({ universeDir, log: { error() {} } });
+
+  const ai = await engine.list({ window: 3, scope: 'ai', view: 'top' });
+  assert.equal(ai.status, 'ok');
+  assert.equal(ai.source, 'ai');
+  const harborAi = ai.rows.find(row => row.term === 'harbor');
+  assert.equal(harborAi.names, 3 * (10 + 3), 'every .ai name counts toward .ai only, built or not');
+
+  const developed = await engine.list({ window: 3, scope: 'ai', sites: 'built', view: 'top' });
+  assert.equal(developed.source, 'aibuilt');
+  assert.equal(developed.rows.find(row => row.term === 'harbor').names, 30, 'only built sites that are not parked, kit or spam');
+
+  const gaining = await engine.list({ window: 3, scope: 'ai', sites: 'built' });
+  assert.ok(gaining.rows.some(row => row.term === 'harbor' && row.gainingNow));
+  assert.ok(!gaining.rows.some(row => row.term === 'lantern'));
+
+  const builtCom = await engine.list({ window: 3, scope: 'com', sites: 'built', view: 'top' });
+  assert.equal(builtCom.rows.find(row => row.term === 'lantern').names, 6);
+  assert.ok(!builtCom.rows.some(row => row.term === 'harbor'), '.ai names are not .com names');
+
+  const names = await engine.detail({ term: 'harbor', kind: 'word', scope: 'ai', sites: 'built', days: 3 });
+  assert.equal(names.total, 30);
+  assert.ok(names.names.every(name => name.extensions.join() === 'ai' && !/parked|kit|spam/.test(name.label)));
+  await assert.rejects(engine.list({ scope: 'io' }), /scope must be/);
+  await assert.rejects(engine.list({ sites: 'maybe' }), /sites must be/);
+});
+
+test('a Gaining search also shows an established word that is inside its usual range', async () => {
+  const universeDir = await writeUniverse(index => {
+    const rows = [];
+    for (let i = 0; i < 3; i++) rows.push([`lantern${FILLER[(index * 5 + i) % FILLER.length]}`, 'com']);
+    return rows;
+  }, 26);
+  assert.equal((await keywords.build(universeDir)).ok, true);
+  const engine = keywords.createEmergentKeywords({ universeDir, log: { error() {} } });
+  assert.ok(!(await engine.list({ window: 3 })).rows.some(row => row.term === 'lantern'));
+  const found = (await engine.list({ window: 3, q: 'lantern' })).rows.find(row => row.term === 'lantern');
+  assert.equal(found.gainingNow, false);
+  assert.equal(found.names, 9);
+});
+
 test('search finds any term, ranked or not, and "anywhere" is separate from "as a word"', async () => {
   const universeDir = await writeUniverse((index, count) => (index === count - 1 ? [['sportharbor', 'com'], ['transportharbor', 'com'], ['passportdesk', 'net']] : []), 3);
   const engine = keywords.createEmergentKeywords({ universeDir, log: { error() {} } });

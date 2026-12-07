@@ -7,7 +7,7 @@
   const fmt = n => Number(n || 0).toLocaleString();
   const shortDay = day => new Date(`${day}T12:00:00Z`).toLocaleDateString(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
 
-  const kw = { window: 3, scope: 'all', view: 'gaining', q: '', offset: 0, rows: [], total: 0, term: '', kind: '', mode: 'word', names: [], namesTotal: 0, request: 0, retry: null };
+  const kw = { window: 3, scope: 'all', sites: 'any', view: 'gaining', q: '', offset: 0, rows: [], total: 0, term: '', kind: '', mode: 'word', names: [], namesTotal: 0, request: 0, retry: null };
   const PAGE = 100;
   const NAME_PAGE = 200;
   const VIEW_NOTE = {
@@ -29,7 +29,24 @@
     return `<svg class="kw-spark" viewBox="0 0 ${series.length * (width + gap)} ${height}" width="${series.length * (width + gap)}" height="${height}" aria-hidden="true">${rects}</svg>`;
   }
 
+  // What is being counted, by the chosen extensions and the Developed sites switch.
+  function sourceWords() {
+    const built = kw.sites === 'built';
+    if (kw.scope === 'ai') return built
+      ? { eyebrow: '.ai names with a built site', names: '.ai names with a built site', foot: 'Counts .ai names whose site was seen as a built site that day: not parked, for sale, a placeholder or one of a template kit.' }
+      : { eyebrow: '.ai names going live', names: '.ai names first seen live', foot: '.ai publishes no list of registrations, so this counts each .ai name the first time it is seen with a live certificate. Sites that were already live before late October can still appear until late January.' };
+    if (built) return { eyebrow: 'Names with a built site', names: `names with a built site${kw.scope === 'com' ? ' in .com' : ''}`, foot: 'Counts names whose site was seen as a built site that day: not parked, for sale, a placeholder or one of a template kit.' };
+    return { eyebrow: 'New registrations, every zone', names: `new names${kw.scope === 'com' ? ' in .com' : ''}`, foot: '' };
+  }
+
   function usualLabel(row) {
+    if (kw.view === 'gaining' && row.percentOver != null && !row.gainingNow && row.holding) {
+      return `<span class="kw-up" title="The last 28 days against the 28 days before">holding +${row.heldPercent}% on the month before</span>`;
+    }
+    if (kw.view === 'gaining' && row.percentOver != null && row.gainingNow === false) {
+      const sign = row.percentOver > 0 ? '+' : '';
+      return `<span class="kw-flat" title="${fmt(row.shapes)} independent uses against a usual ${fmt(Math.round(row.expected))}">within its usual range · ${sign}${row.percentOver}%</span>`;
+    }
     if (kw.view === 'gaining' && row.percentOver != null) {
       const over = row.percentOver >= 1000 ? `${Math.round(row.percentOver / 100 + 1)}× usual` : `+${row.percentOver}%`;
       return `<span class="kw-up" title="${fmt(row.shapes)} independent uses against a usual ${fmt(Math.round(row.expected))}">${over} · ${fmt(row.extra)} over usual</span>`;
@@ -60,7 +77,9 @@
     const request = ++kw.request;
     clearTimeout(kw.retry);
     if (!append) { kw.offset = 0; el('kw-status').textContent = 'Loading…'; }
-    const params = new URLSearchParams({ window: kw.window, scope: kw.scope, view: kw.view, limit: PAGE, offset: kw.offset });
+    const params = new URLSearchParams({ window: kw.window, scope: kw.scope, sites: kw.sites, view: kw.view, limit: PAGE, offset: kw.offset });
+    const words = sourceWords();
+    el('kw-eyebrow').textContent = words.eyebrow;
     if (kw.q) params.set('q', kw.q);
     let data;
     try {
@@ -75,7 +94,7 @@
     }
     if (request !== kw.request) return;
     if (data.status === 'building') {
-      el('kw-status').textContent = 'Counting the last six weeks of registrations for the first time. This page fills in by itself in a few minutes.';
+      el('kw-status').textContent = kw.scope === 'ai' || kw.sites === 'built' ? 'Counting site records for the first time. This page fills in by itself in a few minutes.' : 'Counting the last eight weeks of registrations for the first time. This page fills in by itself in a few minutes.';
       el('kw-list').innerHTML = '';
       el('kw-more').hidden = true;
       kw.retry = setTimeout(() => loadList(false), 15000);
@@ -85,8 +104,8 @@
     kw.total = data.total;
     const days = data.windowDays || [];
     const range = days.length > 1 ? `${shortDay(days[0])} to ${shortDay(days.at(-1))}` : days.length ? shortDay(days[0]) : '';
-    el('kw-status').innerHTML = `${esc(VIEW_NOTE[kw.view])} · ${esc(range)} · ${fmt(data.windowTotal)} new names${kw.scope === 'com' ? ' in .com' : ''} · compared with the ${data.baselineDays} days before`;
-    el('kw-foot').textContent = `Every name added to a zone file, through ${shortDay(data.latestDay)}. Counts leave out ${data.excludedExtensions.map(zone => '.' + zone).join(', ')}. A keyword counts only where the name uses it as a word.`;
+    el('kw-status').innerHTML = `${esc(VIEW_NOTE[kw.view])} · ${esc(range)} · ${fmt(data.windowTotal)} ${esc(words.names)} · compared with the ${data.baselineDays} days before`;
+    el('kw-foot').textContent = words.foot ? `${words.foot} Through ${shortDay(data.latestDay)}. A keyword counts only where the name uses it as a word.` : `Every name added to a zone file, through ${shortDay(data.latestDay)}. Counts leave out ${data.excludedExtensions.map(zone => '.' + zone).join(', ')}. A keyword counts only where the name uses it as a word.`;
     const html = data.rows.map(rowHtml).join('');
     if (append) el('kw-list').insertAdjacentHTML('beforeend', html); else el('kw-list').innerHTML = html;
     if (!kw.rows.length) {
@@ -112,8 +131,8 @@
   async function loadDetail(append) {
     const request = ++kw.request;
     clearTimeout(kw.retry);
-    if (!append) { kw.names = []; el('kw-detail-status').textContent = 'Reading the last 30 days of registrations…'; el('kw-names').innerHTML = ''; el('kw-chart').innerHTML = ''; el('kw-names-more').hidden = true; }
-    const params = new URLSearchParams({ term: kw.term, scope: kw.scope, mode: kw.mode, days: 30, limit: NAME_PAGE, offset: kw.names.length });
+    if (!append) { kw.names = []; el('kw-detail-status').textContent = 'Reading the last 30 days…'; el('kw-names').innerHTML = ''; el('kw-chart').innerHTML = ''; el('kw-names-more').hidden = true; }
+    const params = new URLSearchParams({ term: kw.term, scope: kw.scope, sites: kw.sites, mode: kw.mode, days: 30, limit: NAME_PAGE, offset: kw.names.length });
     if (kw.kind && kw.mode === 'word') params.set('kind', kw.kind);
     let data;
     try {
@@ -128,9 +147,8 @@
     if (request !== kw.request) return;
     kw.names = kw.names.concat(data.names);
     kw.namesTotal = data.listed;
-    const scope = kw.scope === 'com' ? ' in .com' : '';
     const how = kw.mode === 'contains' ? `containing “${esc(kw.term)}” anywhere` : `using “${esc(kw.term)}” as a word`;
-    el('kw-detail-status').innerHTML = `<strong>${fmt(data.total)}</strong> new names ${how}${scope}, ${esc(shortDay(data.oldestDay))} to ${esc(shortDay(data.latestDay))}`;
+    el('kw-detail-status').innerHTML = `<strong>${fmt(data.total)}</strong> ${esc(sourceWords().names)} ${how}, ${esc(shortDay(data.oldestDay))} to ${esc(shortDay(data.latestDay))}`;
     if (!append) {
       const max = Math.max(1, ...data.days.map(day => day.names));
       el('kw-chart').innerHTML = data.days.map(day => `<div class="kw-chart-col" title="${esc(shortDay(day.day))}: ${fmt(day.names)}"><span class="kw-chart-n">${day.names ? fmt(day.names) : ''}</span><i style="height:${Math.max(day.names ? 2 : 0, (day.names / max) * 100).toFixed(1)}%"></i><b>${esc(shortDay(day.day).replace(/^\D+/, ''))}</b></div>`).join('');
@@ -167,7 +185,8 @@
     panel.addEventListener('click', event => {
       const target = event.target.closest('button');
       if (!target) return;
-      if (target.dataset.window) { kw.window = Number(target.dataset.window); setActive('window', kw.window); loadList(false); }
+      if (target.id === 'kw-sites') { kw.sites = kw.sites === 'built' ? 'any' : 'built'; target.classList.toggle('active', kw.sites === 'built'); target.setAttribute('aria-pressed', String(kw.sites === 'built')); if (kw.term) loadDetail(false); else loadList(false); }
+      else if (target.dataset.window) { kw.window = Number(target.dataset.window); setActive('window', kw.window); loadList(false); }
       else if (target.dataset.scope) { kw.scope = target.dataset.scope; setActive('scope', kw.scope); if (kw.term) loadDetail(false); else loadList(false); }
       else if (target.dataset.view) { kw.view = target.dataset.view; setActive('view', kw.view); loadList(false); }
       else if (target.dataset.mode) { kw.mode = target.dataset.mode; setActive('mode', kw.mode); loadDetail(false); }
