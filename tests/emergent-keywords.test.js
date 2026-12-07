@@ -244,6 +244,29 @@ test('.ai only and Developed sites read the site records: parked, kit and spam s
   await assert.rejects(engine.list({ sites: 'maybe' }), /sites must be/);
 });
 
+test('a word that climbed and stayed up is listed as holding, after the words gaining now', async () => {
+  const universeDir = await writeUniverse((index, count) => {
+    const rows = [];
+    // harbor: three a day for the first half, six a day for the whole second half (climbed, then held)
+    for (let i = 0; i < (index >= count - 30 ? 6 : 3); i++) rows.push([`harbor${FILLER[(index * 3 + i) % FILLER.length]}`, 'com']);
+    // summit: three a day, then eight a day in the last three days (gaining now)
+    for (let i = 0; i < (index >= count - 3 ? 8 : 3); i++) rows.push([`${FILLER[(index * 5 + i) % 20]}summit`, 'com']);
+    // copper: three a day, except one day of forty a week ago (one big day is not a higher level)
+    for (let i = 0; i < (index === count - 8 ? 20 : 3); i++) rows.push([`${FILLER[(index * 7 + i) % 20]}copper`, 'com']);
+    return rows;
+  }, 60);
+  assert.equal((await keywords.build(universeDir)).ok, true);
+  const engine = keywords.createEmergentKeywords({ universeDir, log: { error() {} } });
+  const rows = (await engine.list({ window: 3 })).rows;
+  const terms = rows.map(row => row.term);
+  const harbor = rows.find(row => row.term === 'harbor');
+  assert.ok(harbor && harbor.holding && !harbor.gainingNow);
+  assert.ok(harbor.heldPercent >= 50);
+  assert.ok(rows.find(row => row.term === 'summit').gainingNow);
+  assert.ok(terms.indexOf('summit') < terms.indexOf('harbor'), 'gaining now comes before holding');
+  assert.ok(!rows.some(row => row.term === 'copper' && row.holding));
+});
+
 test('a Gaining search also shows an established word that is inside its usual range', async () => {
   const universeDir = await writeUniverse(index => {
     const rows = [];
