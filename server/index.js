@@ -9553,6 +9553,16 @@ const universeThemeEngine = createUniverseThemeEngine({
 });
 registerUniverseThemeRoutes(app, universeThemeEngine);
 
+// ── Keywords: terms rising in newly registered names (server/emergent-keywords.js) ──
+// Counts every name in the lane's daily tapes. The day index and rankings are
+// built in a child process and the per-keyword name lookup runs on a worker
+// thread, so nothing here holds this process's main thread. The builder checks
+// every 10 minutes and rebuilds whenever a new day's tape has landed.
+const emergentKeywordsModule = require('./emergent-keywords');
+const emergentKeywords = emergentKeywordsModule.createEmergentKeywords({ universeDir: universeLane.directory, log: console });
+emergentKeywordsModule.registerEmergentKeywordRoutes(app, emergentKeywords);
+if (process.env.DOMAINSCOUT_EMERGENT_KEYWORDS_ENABLED !== '0' && process.env.NODE_ENV !== 'test') emergentKeywords.start();
+
 // ── Live-sites observation stage + public feed ─────────────────────────────
 // After each day's movement tape lands, every went-live name's homepage is
 // observed in a separate child process (server/live-sites-worker.js) and the

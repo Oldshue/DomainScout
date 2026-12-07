@@ -116,6 +116,10 @@
         🌐 Lookup
       </div>
 
+      <div class="stream-tab" data-stream="_keywords" onclick="app.setStream('_keywords')">
+        🌱 Keywords
+      </div>
+
       <div class="stream-tab" data-stream="_trending" onclick="app.setStream('_trending')">
         🔥 Trending
       </div>
@@ -601,6 +605,58 @@
         </div>
       </div>
       <!-- ── DomainLab Panel ── -->
+      <!-- ── Keywords: terms rising in new registrations (public/js/keywords.js) ── -->
+      <section id="keywords-panel" class="zi-panel kw-panel" style="display:none" aria-labelledby="kw-title">
+        <div class="kw-head">
+          <div>
+            <p class="zi-eyebrow">New registrations, every zone</p>
+            <h2 id="kw-title">Keywords</h2>
+          </div>
+          <div class="kw-seg" role="group" aria-label="Extensions">
+            <button data-scope="all" class="active">All extensions</button>
+            <button data-scope="com">.com only</button>
+          </div>
+        </div>
+        <div id="kw-browse">
+          <input id="kw-search" class="kw-search" type="search" inputmode="search" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Search a keyword, then press Enter for every name" aria-label="Search keywords">
+          <div class="kw-controls">
+            <div class="kw-seg" role="group" aria-label="Period">
+              <button data-window="1">Latest day</button>
+              <button data-window="3" class="active">3 days</button>
+              <button data-window="7">7 days</button>
+              <button data-window="14">14 days</button>
+            </div>
+            <div class="kw-seg" role="group" aria-label="List">
+              <button data-view="rising" class="active">Rising</button>
+              <button data-view="new">New</button>
+              <button data-view="coined">Coined</button>
+              <button data-view="top">Most used</button>
+            </div>
+          </div>
+          <div id="kw-status" class="kw-status"></div>
+          <button id="kw-lookup" class="kw-lookup" hidden></button>
+          <div id="kw-list" class="kw-list"></div>
+          <button id="kw-more" class="btn kw-more" hidden>Show more</button>
+          <p id="kw-foot" class="kw-foot"></p>
+        </div>
+        <div id="kw-detail" hidden>
+          <div class="kw-detail-head">
+            <button id="kw-back" class="btn btn-ghost">← Keywords</button>
+            <h3 id="kw-detail-title"></h3>
+            <button id="kw-research" class="btn btn-ghost">Research</button>
+          </div>
+          <div class="kw-seg" role="group" aria-label="Match">
+            <button data-mode="word" class="active">As a word</button>
+            <button data-mode="contains">Anywhere in the name</button>
+          </div>
+          <div id="kw-detail-status" class="kw-status"></div>
+          <div id="kw-chart" class="kw-chart" aria-hidden="true"></div>
+          <div id="kw-names" class="kw-names"></div>
+          <button id="kw-names-more" class="btn kw-more" hidden>Show more names</button>
+          <p id="kw-names-cap" class="kw-foot" hidden>Showing the 5,000 most recent names. The count above covers all of them.</p>
+        </div>
+      </section>
+
       <section id="domainlab-panel" class="zi-panel" style="display:none" aria-labelledby="dl-title">
         <header class="zi-header">
           <div>
@@ -865,6 +921,7 @@
   <script src="/js/zone-intelligence.js"></script>
   <script src="/js/domainlab.js"></script>
   <script src="/js/domainlab-daily.js"></script>
+  <script src="/js/keywords.js"></script>
   <script src="/js/navigation-history.js"></script>
 </body>
 </html>

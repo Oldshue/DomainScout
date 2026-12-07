@@ -52,8 +52,10 @@ function credibleSpan(word, dictionary) {
   if (word.length < 4) return commonWords.has(word);
   return lexicalForm(word, dictionary);
 }
-function createKeywordMatcher(label, dictionary) {
-  const parts=label.split(/[^a-z]+/).filter(Boolean).map(part=>{
+// The one lexical parse of a name part: the complete words it is made of and
+// where they sit. Shared by keyword matching and by the keyword counts
+// (server/emergent-keywords.js) so a count and its matches cannot disagree.
+function lexicalParse(part, dictionary) {
     // Prefer the parse covering the most letters, then longer complete words.
     // A suffix-only greedy parse mistook protein+box and win+box for inbox.
     const best = Array(part.length + 1).fill(null);
@@ -76,7 +78,9 @@ function createKeywordMatcher(label, dictionary) {
       }
     }
     return {part,spans:best[part.length].spans,positions:best[part.length].positions};
-  });
+}
+function createKeywordMatcher(label, dictionary) {
+  const parts=label.split(/[^a-z]+/).filter(Boolean).map(part=>lexicalParse(part,dictionary));
   return token=>{
   for(const {part,spans,positions} of parts){
     for (let spanIndex=0;spanIndex<spans.length;spanIndex++) {
@@ -134,3 +138,5 @@ function createKeywordMatcher(label, dictionary) {
 function keywordUse(label,token,dictionary){return createKeywordMatcher(label,dictionary)(token);}
 module.exports.keywordUse=keywordUse;
 module.exports.createKeywordMatcher=createKeywordMatcher;
+module.exports.lexicalParse=lexicalParse;
+module.exports.FUNCTION_WORDS=FUNCTION_WORDS;
