@@ -1410,6 +1410,12 @@ button.sale-watch-chip { background: none; font-family: inherit; cursor: pointer
 /* ── Keywords panel (public/js/keywords.js) ── */
 .kw-panel { max-width: 980px; }
 .kw-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
+.kw-source { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.kw-toggle { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); color: var(--muted); padding: 7px 11px; font: 11px var(--font-mono); cursor: pointer; white-space: nowrap; }
+.kw-toggle:hover { color: var(--text); }
+.kw-toggle.active { color: var(--bg); background: var(--accent); border-color: var(--accent); font-weight: 700; }
+.kw-toggle::before { content: '○ '; }
+.kw-toggle.active::before { content: '● '; }
 .kw-head h2 { margin: 2px 0 0; font-size: 20px; }
 .kw-seg { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; background: var(--surface); }
 .kw-seg button { border: 0; border-right: 1px solid var(--border); background: none; color: var(--muted); padding: 7px 11px; font: 11px var(--font-mono); cursor: pointer; white-space: nowrap; }
@@ -1468,6 +1474,8 @@ a.kw-ext:hover, a.kw-ext:focus-visible { color: var(--text); border-color: var(-
 .kw-ext-com { color: var(--accent); border-color: rgba(212, 241, 78, .4); }
 .kw-name-day { color: var(--muted); font-size: 10px; text-align: right; white-space: nowrap; }
 @media (max-width: 640px) {
+  .kw-source { width: 100%; }
+  .kw-toggle { width: 100%; min-height: 44px; }
   .kw-seg { display: flex; width: 100%; }
   .kw-seg button { flex: 1 1 0; min-height: 44px; padding: 7px 4px; }
   .kw-controls .kw-seg { width: 100%; }

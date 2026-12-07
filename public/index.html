@@ -610,12 +610,16 @@
       <section id="keywords-panel" class="zi-panel kw-panel" style="display:none" aria-labelledby="kw-title">
         <div class="kw-head">
           <div>
-            <p class="zi-eyebrow">New registrations, every zone</p>
+            <p class="zi-eyebrow" id="kw-eyebrow">New registrations, every zone</p>
             <h2 id="kw-title">Keywords</h2>
           </div>
-          <div class="kw-seg" role="group" aria-label="Extensions">
-            <button data-scope="all" class="active">All extensions</button>
-            <button data-scope="com">.com only</button>
+          <div class="kw-source">
+            <div class="kw-seg" role="group" aria-label="Extensions">
+              <button data-scope="all" class="active">All extensions</button>
+              <button data-scope="com">.com only</button>
+              <button data-scope="ai">.ai only</button>
+            </div>
+            <button id="kw-sites" class="kw-toggle" aria-pressed="false" title="Count only names with a built site: not parked, for sale, a placeholder or a template kit">Developed sites only</button>
           </div>
         </div>
         <div id="kw-browse">
