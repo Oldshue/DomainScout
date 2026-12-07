@@ -588,6 +588,8 @@ function createEmergentKeywords(options = {}) {
       const waiter = pending.get(id);
       if (!waiter) return;
       pending.delete(id);
+      // An idle lookup worker must not hold the process open; one with work owed must.
+      if (!pending.size) worker?.unref();
       if (error) waiter.reject(new Error(error)); else waiter.resolve(result);
     });
     worker.on('error', fail);
@@ -617,7 +619,9 @@ function createEmergentKeywords(options = {}) {
       result = new Promise((resolve, reject) => {
         const id = nextRequest++;
         pending.set(id, { resolve, reject });
-        ensureWorker().postMessage({ id, term, kind, mode, scope, days: tapeDays });
+        const lookupWorker = ensureWorker();
+        lookupWorker.ref();
+        lookupWorker.postMessage({ id, term, kind, mode, scope, days: tapeDays });
       });
       lookupCache.set(cacheKey, result);
       result.catch(() => lookupCache.delete(cacheKey));
