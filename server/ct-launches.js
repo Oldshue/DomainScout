@@ -611,19 +611,23 @@ async function matchLateAdds({ store, universeDir, days = 8, sliceRows = 1000, z
   const tapeDays = entries.filter(e => e.isDirectory() && DAY_PATTERN.test(e.name) && e.name >= floor && e.name <= today).map(e => e.name).sort().reverse();
   const first = new Set(zonesFirst);
   const total = { files: 0, rows: 0, matched: 0 };
-  // Four walks of each tape, every day's before the next kind of walk:
-  // names with a certificate sighting (first zones, then the rest), then every
-  // name not looked at yet (first zones, then the rest). The certificate
+  // Four walks of each tape. The first zones of a day are finished (names
+  // with a certificate sighting, then every name not looked at yet) before
+  // the same zones of the day before, so the newest day is whole soonest;
+  // the other zones follow in the same order. The certificate
   // reader follows a handful of logs and skips when it falls behind, so a
   // sighting only says which names to look at first; every new name is
   // looked at. Each walk is recorded (`<file>#<walk>`), so a restart repeats none.
   const walks = [];
-  for (const sweep of everyName ? [false, true] : [false]) {
-    for (const zones of first.size ? ['first', 'rest'] : ['all']) walks.push({ sweep, zones, mark: `${sweep ? 'every' : 'sighted'}:${zones}` });
-  }
-  const last = walks[walks.length - 1].mark;
-  for (const walk of walks) {
+  for (const zones of first.size ? ['first', 'rest'] : ['all']) {
     for (const day of tapeDays) {
+      for (const sweep of everyName ? [false, true] : [false]) walks.push({ day, sweep, zones, mark: `${sweep ? 'every' : 'sighted'}:${zones}` });
+    }
+  }
+  const last = `${everyName ? 'every' : 'sighted'}:${first.size ? 'rest' : 'all'}`;
+  for (const walk of walks) {
+    {
+      const day = walk.day;
       const file = path.join(universeDir, day, 'tape', 'adds.tsv');
       let stat;
       try { stat = await fsp.stat(file); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
