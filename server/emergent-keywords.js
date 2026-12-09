@@ -98,6 +98,11 @@ const SERIES = {
 };
 const LIVE_SERIES = ['ai', 'built', 'aibuilt'];
 const SITE_FILES = ['ct-launches.jsonl', 'observations.jsonl'];
+// A built site here is exactly a site the live feed publishes (isPublishable), so a keyword's
+// developed-site list and /live?q=<keyword>&in=name name the same sites. Part of each day's
+// signature: changing the rule re-derives every day.
+const BUILT_RULE = 'publishable-1';
+const { isPublishable } = require('./live-sites-public-projection');
 // Site records for the current day keep growing; their counts are refreshed at most this often.
 const LIVE_REFRESH_MS = 60 * 60_000;
 // A tape still being written is left for the next pass.
@@ -481,7 +486,7 @@ async function siteSignature(universeDir, day) {
     try { const stat = await fsp.stat(path.join(universeDir, day, 'sites', file)); parts.push(`${stat.size}:${Math.round(stat.mtimeMs)}`); }
     catch (error) { if (error.code !== 'ENOENT') throw error; parts.push('-'); }
   }
-  return parts.every(part => part === '-') ? null : parts.join('|');
+  return parts.every(part => part === '-') ? null : `${BUILT_RULE}|${parts.join('|')}`;
 }
 
 async function listSiteDays(universeDir) {
@@ -524,7 +529,7 @@ async function deriveLiveTapes(universeDir, { log = () => {} } = {}) {
         if (!zone || !domain.endsWith(`.${zone}`)) continue;
         const label = domain.slice(0, -(zone.length + 1));
         if (!label || label.includes('.') || label.startsWith('xn--')) continue;
-        const isBuilt = row.class === 'built' && row.spam !== true && !row.kit;
+        const isBuilt = isPublishable(row);
         if (zone === 'ai') { ai.add(label); if (isBuilt) aiBuilt.add(label); }
         if (isBuilt) built.add(`${label}\t${zone}`);
       }

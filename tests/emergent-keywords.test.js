@@ -204,12 +204,14 @@ test('.ai only and Developed sites read the site records: parked, kit and spam s
   for (const [index, day] of days.entries()) {
     const recent = index >= days.length - 3;
     const rows = [];
-    const site = (domain, zone, extra = {}) => rows.push(JSON.stringify({ domain, zone, day, class: 'built', spam: false, kit: null, ...extra }));
+    const site = (domain, zone, extra = {}) => rows.push(JSON.stringify({ domain, zone, day, class: 'built', spam: false, kit: null, title: `${domain.split('.')[0]} warehouse systems`, titleReal: true, ...extra }));
     // harbor in .ai: two built sites a day, then six; plus parked, kit and spam harbor names that are never "developed"
     for (let i = 0; i < (recent ? 10 : 2); i++) site(`harbor${FILLER[(index * 3 + i) % FILLER.length]}.ai`, 'ai');
     site(`harbor${FILLER[(index + 9) % FILLER.length]}parked.ai`, 'ai', { class: 'parked' });
     site(`harbor${FILLER[(index + 11) % FILLER.length]}kit.ai`, 'ai', { kit: { id: 'k1' } });
     site(`harbor${FILLER[(index + 13) % FILLER.length]}spam.ai`, 'ai', { spam: true });
+    // a host's default page: built by class, but not a site the live feed would publish
+    site(`harbor${FILLER[(index + 15) % FILLER.length]}default.ai`, 'ai', { title: 'Welcome to nginx!', titleReal: false });
     // lantern: steady, built, in .com and .ai
     for (let i = 0; i < 2; i++) { site(`lantern${FILLER[(index * 5 + i) % FILLER.length]}.com`, 'com'); site(`lantern${FILLER[(index * 7 + i) % FILLER.length]}.ai`, 'ai'); }
     rows.push('{"domain":"cut-off'); // a line still being written
@@ -223,7 +225,7 @@ test('.ai only and Developed sites read the site records: parked, kit and spam s
   assert.equal(ai.status, 'ok');
   assert.equal(ai.source, 'ai');
   const harborAi = ai.rows.find(row => row.term === 'harbor');
-  assert.equal(harborAi.names, 3 * (10 + 3), 'every .ai name counts toward .ai only, built or not');
+  assert.equal(harborAi.names, 3 * (10 + 4), 'every .ai name counts toward .ai only, built or not');
 
   const developed = await engine.list({ window: 3, scope: 'ai', sites: 'built', view: 'top' });
   assert.equal(developed.source, 'aibuilt');
