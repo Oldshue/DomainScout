@@ -434,6 +434,14 @@ test('a certificate read before the zone tape says the name is new still becomes
   const day = ct.utcDay(now);
   await fs.mkdir(path.join(universeDir, day, 'tape'), { recursive: true });
   await fs.writeFile(path.join(universeDir, day, 'tape', 'adds.tsv'), `earlybird\tcom\t${day}\noldtimer\tcom\t${day}\nnocert\tcom\t${day}\n`);
+  // A tape is in zone order; the zones named first are walked first.
+  const order = [];
+  const fake = { isImported: () => true, isLateMatched: () => false, markLateMatched() {} };
+  await fs.mkdir(path.join(universeDir, '2026-10-26', 'tape'), { recursive: true });
+  await fs.writeFile(path.join(universeDir, '2026-10-26', 'tape', 'adds.tsv'), 'a\txyz\nb\tcom\nc\ttop\nd\tcom\n');
+  const walked = await ct.matchLateAdds({ store: fake, universeDir, days: 3, sliceRows: 1, zonesFirst: ['com'], now: NOW, onNames: async rows => { order.push(rows[0][0]); return 0; } });
+  assert.deepEqual([order, walked.rows], [['b.com', 'd.com', 'a.xyz', 'c.top'], 4]);
+  await fs.rm(path.join(universeDir, '2026-10-26'), { recursive: true });
   // Not before the index has taken the tape in.
   assert.equal((await d.runLateMatch()).matched, 0);
   await d.refreshIndex();
