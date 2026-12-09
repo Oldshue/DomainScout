@@ -18,7 +18,7 @@
 // An unreachable site is a failure, never a pass. Missing secrets fail loudly.
 //
 // Only a real connection failure or an HTTP 5xx without the contract counts as
-// unreachable, and a restart needs RESTART_UNREACHABLE_AFTER_MS of consecutive
+// unreachable, and a restart needs RESTART_UNREACHABLE_AFTER_MS (one run's bounded wait) of consecutive
 // unreachable observations (state.unreachableSince; any reachable reply resets
 // it). A reachable site whose route answers 404 or anything outside the
 // contract is a build with NO freshness contract: reported loudly (::error::,
@@ -55,8 +55,9 @@ const RESTART_CONFIRM_POLL_MS = 15000;
 const WAVE_REQUEST_COOLDOWN_MS = 30 * 60000;
 /** Waves are stuck when a requested wave has had longer than one wave ceiling (55 min) and no clean wave followed. */
 const WAVE_STUCK_AFTER_REQUEST_MS = 75 * 60000;
-/** The route must have been failing at least this long before an unreachable site is restarted (no restart on one blip). */
-const RESTART_UNREACHABLE_AFTER_MS = 10 * 60000;
+/** The route must have been failing at least this long before an unreachable site is restarted (no restart on one blip).
+ * 2026-12-09: the whole container froze (no exit, no logs) and at 10 min the restart waited for a second run: 35+ min down. */
+const RESTART_UNREACHABLE_AFTER_MS = 4 * 60000; // = UNREACHABLE_WAIT_MS: the run that sees the outage restarts it, not the next one 15+ min later
 const RESTART_COOLDOWN_MS = 2 * 60 * 60000;
 const MAX_RESTARTS_PER_DAY = 3;
 const DAY_MS = 24 * 60 * 60000;
