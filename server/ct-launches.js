@@ -251,7 +251,8 @@ function openSqlite(file, { readonly = false } = {}) {
 function openLaunchStore(file) {
   if (file !== ':memory:') fs.mkdirSync(path.dirname(file), { recursive: true });
   const { db, driver } = openSqlite(file);
-  for (const pragma of ['journal_mode = WAL', 'synchronous = NORMAL', 'busy_timeout = 5000', 'cache_size = -64000', 'wal_autocheckpoint = 2000']) {
+  // busy_timeout: a checkpoint of this store has taken 5.9 s in production; at 5 s a write gave up as "database is locked".
+  for (const pragma of ['journal_mode = WAL', 'synchronous = NORMAL', 'busy_timeout = 30000', 'cache_size = -64000', 'wal_autocheckpoint = 2000']) {
     try { db.exec(`PRAGMA ${pragma}`); } catch { /* best effort (e.g. WAL on :memory:) */ }
   }
   db.exec(`
@@ -458,6 +459,8 @@ function openLaunchStore(file) {
       return added;
     },
     seenAnyCount: () => seenAnyRows,
+    /** Time of the oldest sighting held (null when empty): one step along the `at` index. */
+    seenAnyOldest: () => { const row = db.prepare('SELECT at FROM seen_any ORDER BY at LIMIT 1').get(); return row && Number.isFinite(Number(row.at)) ? Number(row.at) : null; },
     seenAnyCapacity: (minimumFreeBytes = 0, statfs = fs.statfsSync) => {
       if (file === ':memory:' || typeof statfs !== 'function') return { ok: true, known: false };
       try {
@@ -1013,6 +1016,25 @@ function createCtLaunchDetector(options = {}) {
     : seenAnyTrimmedThrough !== null
       ? Math.min(seenAnyTailedMs, Math.max(0, (Number.isFinite(savedUpdatedAt) ? savedUpdatedAt : seenAnyTrimmedThrough) - seenAnyTrimmedThrough))
       : seenAnyTailedMs;
+  // A trim removes every sighting up to its point. If sightings older than
+  // the recorded point are still held, nothing was trimmed there: the point
+  // was written by a pause (until 2026-12-09 a momentary "database is locked"
+  // was taken for lost evidence and zeroed 42 days of history, with every
+  // sighting intact). The history is then what the store holds.
+  let seenAnyHistoryRestored = null;
+  if (seenAnyTrimmedThrough !== null && seenAnyRetainedTailedMs < seenAnyTailedMs && typeof store.seenAnyOldest === 'function') {
+    let oldest = null;
+    try { oldest = store.seenAnyOldest(); } catch { oldest = null; }
+    if (oldest !== null && oldest < seenAnyTrimmedThrough - DAY_MS) {
+      const held = Math.min(seenAnyTailedMs, Math.max(0, clock() - oldest));
+      if (held > seenAnyRetainedTailedMs) {
+        seenAnyHistoryRestored = { from: seenAnyRetainedTailedMs, to: held, oldestAt: new Date(oldest).toISOString(), at: new Date(clock()).toISOString() };
+        seenAnyRetainedTailedMs = held;
+        seenAnyTrimmedThrough = oldest;
+        log.warn?.(`[CtLaunches] first-seen history restored from the store: ${(held / DAY_MS).toFixed(1)} days (oldest sighting ${seenAnyHistoryRestored.oldestAt})`);
+      }
+    }
+  }
   let seenAnyRecording = true;
   let seenAnyPauseReason = null;
   let seenAnyCapacity = null;
@@ -1098,7 +1120,7 @@ function createCtLaunchDetector(options = {}) {
       rule: LAUNCH_SOURCES.firstSeen, historyDays: config.firstSeenHistoryDays, active: remainingMs === 0,
       historyMs, coveredDays: Number((historyMs / DAY_MS).toFixed(2)), remainingMs, daysRemaining: Math.ceil(remainingMs / DAY_MS),
       rows, max: config.seenAnyMax || null, retentionDays: config.firstSeenHistoryDays + 1,
-      recording: seenAnyRecording, pauseReason: seenAnyPauseReason,
+      recording: seenAnyRecording, pauseReason: seenAnyPauseReason, restored: seenAnyHistoryRestored,
       capacity: seenAnyCapacity ? {
         ok: seenAnyCapacity.ok, known: seenAnyCapacity.known,
         freeBytes: seenAnyCapacity.freeBytes ?? null, reusableBytes: seenAnyCapacity.reusableBytes ?? null,
@@ -1137,7 +1159,10 @@ function createCtLaunchDetector(options = {}) {
           recentOf: applying?.recent ? name => (applying.recent.has(name) ? applying.recent.get(name) : store.recentOf(name)) : null,
         });
       } catch (error) {
-        pauseSeenAny(`evidence write failed: ${error.code || error.message || error}`);
+        // A lock that outlasted the wait is not lost evidence: the batch is
+        // rolled back and read again from the same position.
+        const busy = /SQLITE_BUSY|SQLITE_LOCKED|database is locked/i.test(`${error?.code || ''} ${error?.message || ''}`);
+        if (!busy) pauseSeenAny(`evidence write failed: ${error.code || error.message || error}`);
         throw error;
       }
       if (!verdict.launch) { counters.reasons[verdict.reason] = (counters.reasons[verdict.reason] || 0) + 1; continue; }

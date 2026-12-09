@@ -174,3 +174,50 @@ test('a history write failure invalidates coverage and bounded maintenance resum
   assert.equal(store.markSeenAny('recording-again.example', now), false);
   await detector.stop();
 });
+
+test('a momentary lock is not lost evidence: recording and history stay as they were', async t => {
+  const { dataDir, universeDir } = await tmp(t);
+  const store = ct.openLaunchStore(path.join(dataDir, 'locked.db'));
+  t.after(() => store.close());
+  let now = START;
+  const detector = ct.createCtLaunchDetector({ statfs: roomyDisk,
+    dataDir, universeDir, store, clock: () => now, log: quiet, siteFetchImpl: siteFetch,
+    logList: { operators: [] }, indexLoader: async () => ({ days: 0, files: 0, rows: 0, pruned: 0 }),
+    config: { healthEveryMs: 3600000, indexRefreshMs: 3600000, logListRefreshMs: 3600000 },
+  });
+  await detector.start();
+  now += 5 * DAY_MS;
+  detector.processDomains([{ domain: 'before-lock.example', zone: 'example' }]);
+  const realMark = store.markSeenAny;
+  store.markSeenAny = () => { const error = new Error('database is locked'); error.code = 'SQLITE_BUSY'; throw error; };
+  assert.throws(() => detector.processDomains([{ domain: 'during-lock.example', zone: 'example' }]), /locked/);
+  store.markSeenAny = realMark;
+  const health = detector.health().firstSeen;
+  assert.deepEqual([health.recording, health.coveredDays], [true, 5]);
+  await detector.stop();
+});
+
+test('a history zeroed by a pause is restored from the sightings the store still holds; a real trim is not', async t => {
+  const { dataDir, universeDir } = await tmp(t);
+  const paths = ct.ctPaths(dataDir);
+  await fs.mkdir(paths.dir, { recursive: true });
+  const now = START + 50 * DAY_MS;
+  const state = { firstStartedAt: new Date(START).toISOString(), tailedMs: 43 * DAY_MS, seenAnyTailedMs: 43 * DAY_MS, seenAnyRetainedTailedMs: 600000, seenAnyTrimmedThrough: now - 600000, updatedAt: new Date(now).toISOString() };
+  const make = async sightings => {
+    await fs.writeFile(paths.state, JSON.stringify(state));
+    const store = ct.openLaunchStore(':memory:');
+    for (const [name, at] of sightings) store.markSeenAny(name, at);
+    const detector = ct.createCtLaunchDetector({ statfs: roomyDisk, dataDir, universeDir, store, clock: () => now, log: quiet, siteFetchImpl: siteFetch, logList: { operators: [] } });
+    const health = detector.health().firstSeen;
+    await detector.stop();
+    store.close();
+    return health;
+  };
+  // Sightings from 43+ days back are still held: nothing was trimmed at the recorded point.
+  const restored = await make([['old.example', START], ['new.example', now - 1000]]);
+  assert.equal(restored.coveredDays, 43);
+  assert.equal(restored.restored.oldestAt, new Date(START).toISOString());
+  // After a real trim only sightings newer than the point remain: the short history stands.
+  const trimmed = await make([['new.example', now - 1000]]);
+  assert.deepEqual([trimmed.coveredDays <= 0.01, trimmed.restored], [true, null]);
+});
