@@ -286,19 +286,21 @@ test('a running day drops titles repeated 8+ times among its rows so far (kit) a
   assert.deepEqual(body.items.map(i => i.domain), ['realshop.com']);
 });
 
-test('window picks the N newest days with observations (default 2d) and total counts the same filtered rows', async t => {
+test('a window reads today plus N whole days with observations (default 2d) and total counts the same filtered rows', async t => {
   const feed = await fixture(t);
   const d2 = await feed.query({});
-  assert.deepEqual(d2.items.map(i => i.day), ['2026-10-21', '2026-10-20', '2026-10-20', '2026-10-20']);
-  assert.equal(d2.total, 4);
+  assert.deepEqual(d2.items.map(i => i.day), ['2026-10-21', '2026-10-20', '2026-10-20', '2026-10-20', '2026-10-18', '2026-10-18']);
+  assert.equal(d2.total, 6);
+  // Past day: the day still filling and the whole day before it, never today alone.
   const d1 = await feed.query({ window: '1d' });
-  assert.deepEqual(d1.items.map(i => i.domain), ['running.com']);
-  assert.equal(d1.total, 1);
+  assert.deepEqual(d1.items.map(i => i.day), ['2026-10-21', '2026-10-20', '2026-10-20', '2026-10-20']);
+  assert.equal(d1.items[0].domain, 'running.com');
+  assert.equal(d1.total, 4);
   const d7 = await feed.query({ window: '7d' });
   assert.equal(d7.total, 6);
   assert.equal(d7.items.length, 6);
   assert.equal((await feed.query({ window: '7d', q: 'old' })).total, 2);
-  assert.equal((await feed.query({ window: '2d', q: 'old' })).total, 0);
+  assert.equal((await feed.query({ window: '1d', q: 'old' })).total, 0);
   assert.equal((await feed.query({ window: '7d', zone: 'io' })).total, 2);
   const paged = await feed.query({ window: '7d', limit: '2' });
   assert.equal(paged.items.length, 2);
@@ -431,17 +433,17 @@ test('concurrent cold readers share one journal load per day', async t => {
 test('the public feed retains no more day caches than its largest supported window', async t => {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'domainscout-live-feed-window-cache-'));
   t.after(() => fs.rm(directory, { recursive: true, force: true }));
-  for (let day = 1; day <= 8; day += 1) {
+  for (let day = 1; day <= 9; day += 1) {
     const date = `2026-11-${String(day).padStart(2, '0')}`;
     await writeDay(directory, date, [rec(date, `site${day}.com`)]);
   }
   const feed = createLiveSitesFeed({ universeDir: directory });
   await feed.query({ window: '7d' });
-  assert.equal(feed.cacheStats().days, 7);
-  const next = '2026-11-09';
+  assert.equal(feed.cacheStats().days, 8);
+  const next = '2026-11-10';
   await writeDay(directory, next, [rec(next, 'newest.com')]);
   await feed.query({ window: '7d' });
-  assert.equal(feed.cacheStats().days, 7, 'a new day evicts the day that left the supported window');
+  assert.equal(feed.cacheStats().days, 8, 'a new day evicts the day that left the supported window');
 });
 
 test('growing journals read only new bytes, finish torn UTF-8 rows, and invalidate replaced files', async t => {
@@ -529,8 +531,8 @@ test('cross-day CT/daily duplicates keep the newest identity in totals, zones, q
   assert.equal((await feed.query({ window: '2d', q: 'former unrelated' })).total, 0);
   assert.equal((await feed.query({ window: '2d', q: 'current business' })).total, 1);
   assert.equal((await feed.query({ window: '2d', zone: 'com' })).total, 2);
-  // A shorter source window still exposes the same newest identity.
-  assert.equal((await feed.query({ window: '1d' })).total, 2);
+  // The shortest window reads both days too: one identity a domain.
+  assert.equal((await feed.query({ window: '1d' })).total, 3);
 });
 
 

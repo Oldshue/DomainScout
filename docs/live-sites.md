@@ -56,6 +56,14 @@ Within a requested source-day window, a domain is counted and returned once. Its
 
 The public reader rechecks retained title/description metadata with the same text-only content-quality rule used by fresh observations. This excludes explicit multilingual gambling promotions even when a stored observation has an older `spam: false` flag, without refetching or rewriting the observation journals. Ordinary sports pages, manufacturers and appointment slots remain eligible.
 
+## Windows
+
+`window=1d|2d|7d` reads today's source day (UTC, still filling) plus that many whole days before it: 2, 3 and 8 source days. Read as today alone, "Past day" held only the hours since 00:00 UTC and was nearly empty every evening US time; it now always holds at least the last 24 hours.
+
+## Site watch (old names going live)
+
+The zone tapes and the certificate reader only see new names and new certificates. A name registered years ago that keeps its nameservers and its certificate and then gets a site is seen by neither. `server/live-site-watch.js` covers it: the universe summary build writes `<universeDir>/<day>/tape/watch.tsv` (`label<TAB>zone,zone`) with every registered name, in every zone, containing one of `DOMAINSCOUT_LIVE_WATCH_KEYWORDS` (comma-separated, 3+ characters each); the launch worker looks at every name on the newest list once a list, through the same observer, and keeps one row a name in the launch store (`watch`: `built`, `none` or `unknown`). A name's first definitive look is its baseline and publishes nothing; a look that could not tell (timeout, 403, 5xx) changes nothing; `none` to `built` is journaled as `rule: site-watch`, `launchSource: site-watch` under the day of the look, unless the name was built within the last 30 days (a site that was down did not go live). `DOMAINSCOUT_LIVE_SITE_WATCH=0` turns the looks off. Health: `siteWatch` (`day`, `names`, `looked`, `published`, `running`, `error`) and `counters.siteWatch`.
+
 ## Public endpoint contract
 
 ```
