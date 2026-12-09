@@ -444,22 +444,25 @@ test('a certificate read before the zone tape says the name is new still becomes
   }
   const walk = () => ct.matchLateAdds({ store: fake, universeDir, days: 3, sliceRows: 1, zonesFirst: ['com'], now: NOW, onNames: async rows => { order.push(rows[0][0]); return 0; } });
   // Every day's first zones, newest day first, before the rest of any day.
-  assert.deepEqual([(await walk()).rows, order, marks.size], [4, ['b.com', 'd.com', 'a.xyz', 'c.top'], 4]);
+  assert.deepEqual([(await walk()).rows, order, marks.size], [8, ['b.com', 'd.com', 'a.xyz', 'c.top', 'b.com', 'd.com', 'a.xyz', 'c.top'], 8]);
   assert.equal((await walk()).rows, 0);
   for (const old of ['2026-10-26', '2026-10-25']) await fs.rm(path.join(universeDir, old), { recursive: true });
   // Not before the index has taken the tape in.
   assert.equal((await d.runLateMatch()).matched, 0);
   await d.refreshIndex();
   const result = await d.runLateMatch();
-  assert.deepEqual([result.files, result.rows, result.matched, result.error], [1, 3, 1, null]);
+  // earlybird by its sighting; oldtimer and nocert by the sweep of every name not looked at yet.
+  assert.deepEqual([result.files, result.rows, result.matched, result.error], [1, 6, 3, null]);
   await d.observer.idle();
   // Filed under the day its certificate was seen, not the day the tape caught up.
   const journal = (await fs.readFile(path.join(universeDir, DAY, 'sites', ct.JOURNAL_FILE), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
   assert.deepEqual(journal.map(r => [r.domain, r.day, r.rule, r.launchSource, r.addedDay, r.class]), [['earlybird.com', DAY, 'recent-add', 'ct-recent-registration', day, 'built']]);
-  assert.equal(d.health().counters.lateMatches, 1);
+  // The swept names have no sighting: they are filed under the day their tape listed them.
+  const swept = (await fs.readFile(path.join(universeDir, day, 'sites', ct.JOURNAL_FILE), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(swept.map(r => [r.domain, r.day, r.rule, r.launchSource, r.class]).sort(), [['nocert.com', day, 'tape-sweep', 'zone-diff', 'built'], ['oldtimer.com', day, 'tape-sweep', 'zone-diff', 'built']]);
+  assert.deepEqual([d.health().counters.lateMatches, d.health().counters.tapeSweeps], [1, 2]);
   // A tape is matched once, and the same certificate seen again is a duplicate.
   assert.equal((await d.runLateMatch()).files, 1);
   assert.deepEqual(d.processDomains([{ domain: 'earlybird.com', zone: 'com' }]), []);
-  // A later certificate for a name the tape listed launches through the usual rule.
-  assert.deepEqual(d.processDomains([{ domain: 'nocert.com', zone: 'com' }]).map(j => j.rule), ['recent-add']);
+  assert.deepEqual(d.processDomains([{ domain: 'nocert.com', zone: 'com' }]), []);
 });
