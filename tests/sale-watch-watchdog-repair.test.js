@@ -129,18 +129,18 @@ test('step 2: waves still stale 75 min after the first request escalate to a Rai
   assert.equal(state.lastVerdict, 'current');
 });
 
-test('an unreachable route counts as a failure; one blip never restarts, a sustained outage does', async () => {
+test('an unreachable route: one blip never restarts, an outage that lasts the whole bounded wait is restarted by the same run', async () => {
+  const blip = harness({ freshness: ['down', CURRENT] });
+  const b = await blip.run(null);
+  assert.equal(blip.calls.restart, 0, 'one failed read followed by an answer is not an outage');
+  assert.equal(b.verdict, 'current');
+  assert.equal(b.state.unreachableSince, null);
   const h = harness({ freshness: ['down'], restartAfter: [CURRENT] });
   const first = await h.run(null);
-  assert.equal(first.verdict, 'unreachable');
-  assert.equal(first.exitCode, 1);
-  assert.equal(h.calls.restart, 0, 'no restart on the first failing run');
-  assert.equal(h.calls.freshness, w.OBSERVE_ATTEMPTS + w.UNREACHABLE_WAIT_MS / w.POLL_INTERVAL_MS, 'retried, then asked for the bounded wait, before declaring it unreachable');
-  h.advance(15 * 60000);
-  const second = await h.run(first.state);
-  assert.equal(h.calls.restart, 1);
-  assert.equal(second.verdict, 'current');
-  assert.equal(second.exitCode, 0);
+  assert.ok(h.calls.freshness >= w.OBSERVE_ATTEMPTS + w.UNREACHABLE_WAIT_MS / w.POLL_INTERVAL_MS, 'retried, then asked for the bounded wait, before declaring it unreachable');
+  assert.equal(h.calls.restart, 1, 'the run that saw the outage restarts it; it does not wait for the next scheduled run');
+  assert.equal(first.verdict, 'current');
+  assert.equal(first.exitCode, 0);
 });
 
 test('the restart bound: cooldown and the daily cap withhold restarts and open one issue instead', async () => {
@@ -293,25 +293,16 @@ test('a reachable site whose route answers 404 has no freshness contract: report
   }
 });
 
-test('5xx without the contract is unreachable: restarted only after 10 consecutive minutes; a reachable reply in between resets the window', async () => {
+test('5xx without the contract is unreachable: a sustained 5xx is restarted; a reachable reply resets the window', async () => {
   const BAD_GATEWAY = { http: 502, raw: { status: 'error', message: 'Application failed to respond' } };
-  const h = harness({ freshness: [BAD_GATEWAY], restartAfter: [CURRENT] });
-  const first = await h.run(null);
-  assert.equal(first.verdict, 'unreachable');
-  assert.equal(h.calls.freshness, w.OBSERVE_ATTEMPTS + w.UNREACHABLE_WAIT_MS / w.POLL_INTERVAL_MS, '5xx is retried like a connection failure');
-  assert.equal(h.calls.restart, 0);
-  assert.ok(first.state.unreachableSince);
-  // A 404 interlude: the site is reachable, the window resets.
-  h.advance(8 * 60000);
-  h.setFreshness([{ http: 404, raw: { error: 'not_found' } }]);
-  const mid = await h.run(first.state);
+  // A 404 after an unreachable reading: the site is reachable, the window resets, nothing restarts.
+  const r = harness({ freshness: [{ http: 404, raw: { error: 'not_found' } }] });
+  const mid = await r.run({ schema: w.STATE_SCHEMA, failingSince: iso(T0 - 3 * 60000), unreachableSince: iso(T0 - 3 * 60000) });
   assert.equal(mid.state.unreachableSince, null);
-  h.advance(7 * 60000);
-  h.setFreshness([BAD_GATEWAY]);
-  const again = await h.run(mid.state);
-  assert.equal(h.calls.restart, 0, 'the window restarted at the 404; 15 min of mixed failures is not 10 min unreachable');
-  h.advance(15 * 60000);
-  const sustained = await h.run(again.state);
+  assert.equal(r.calls.restart, 0);
+  const h = harness({ freshness: [BAD_GATEWAY], restartAfter: [CURRENT] });
+  const sustained = await h.run(null);
+  assert.ok(h.calls.freshness >= w.OBSERVE_ATTEMPTS + w.UNREACHABLE_WAIT_MS / w.POLL_INTERVAL_MS, '5xx is retried like a connection failure');
   assert.equal(h.calls.restart, 1, 'sustained 5xx restarts');
   assert.equal(sustained.verdict, 'current');
   assert.equal(sustained.state.lastRestart.confirmed, true);
