@@ -443,8 +443,8 @@ test('a certificate read before the zone tape says the name is new still becomes
     await fs.writeFile(path.join(universeDir, old, 'tape', 'adds.tsv'), body);
   }
   const walk = () => ct.matchLateAdds({ store: fake, universeDir, days: 3, sliceRows: 1, zonesFirst: ['com'], now: NOW, onNames: async rows => { order.push(rows[0][0]); return 0; } });
-  // Every day's first zones, newest day first, before the rest of any day.
-  assert.deepEqual([(await walk()).rows, order, marks.size], [8, ['b.com', 'd.com', 'a.xyz', 'c.top', 'b.com', 'd.com', 'a.xyz', 'c.top'], 8]);
+  // The newest day's first zones (sighted, then every name), then the day before's, then the other zones.
+  assert.deepEqual([(await walk()).rows, order, marks.size], [8, ['b.com', 'b.com', 'd.com', 'd.com', 'a.xyz', 'a.xyz', 'c.top', 'c.top'], 8]);
   assert.equal((await walk()).rows, 0);
   for (const old of ['2026-10-26', '2026-10-25']) await fs.rm(path.join(universeDir, old), { recursive: true });
   // Not before the index has taken the tape in.
