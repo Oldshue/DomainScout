@@ -164,6 +164,12 @@ function resolveCtConfig(env = process.env) {
     emittedRetentionDays: Math.trunc(num(env, 'DOMAINSCOUT_CT_EMITTED_RETENTION_DAYS', 30, 1, 3650)),
     concurrency: Math.trunc(num(env, 'DOMAINSCOUT_CT_OBSERVE_CONCURRENCY', 16, 1, 64)),
     maxQueue: Math.trunc(num(env, 'DOMAINSCOUT_CT_MAX_QUEUE', 20000, 1, 1e6)),
+    // A certificate often comes before the zone tape that says the name is
+    // new. Tapes of this many recent days are matched against certificates
+    // already seen (0 turns it off); a sighting counts when it is no older
+    // than lateMatchSightingDays before the tape's day.
+    lateMatchDays: Math.trunc(num(env, 'DOMAINSCOUT_CT_LATE_MATCH_DAYS', 3, 0, 14)),
+    lateMatchSightingDays: num(env, 'DOMAINSCOUT_CT_LATE_MATCH_SIGHTING_DAYS', 2, 0, 30),
     recheckMs: num(env, 'DOMAINSCOUT_CT_RECHECK_MS', 20 * 60000, 0, DAY_MS),
     maxRechecks: Math.trunc(num(env, 'DOMAINSCOUT_CT_MAX_RECHECKS', 5000, 0, 1e6)),
     indexRefreshMs: num(env, 'DOMAINSCOUT_CT_INDEX_REFRESH_MS', 10 * 60000, 100, DAY_MS),
@@ -265,6 +271,8 @@ function openLaunchStore(file) {
     DROP INDEX IF EXISTS emitted_pending_at;
     CREATE TABLE IF NOT EXISTS deferred (id INTEGER PRIMARY KEY, domain TEXT NOT NULL, zone TEXT, log TEXT, seen_at, at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
+    -- Zone tapes whose new names have been matched against certificates seen before the tape arrived.
+    CREATE TABLE IF NOT EXISTS late_matched (file TEXT PRIMARY KEY, day TEXT NOT NULL, size INTEGER, mtime REAL, rows INTEGER, matched INTEGER, at TEXT) WITHOUT ROWID;
   `);
   const q = {
     recent: db.prepare('SELECT day, kind FROM recent WHERE domain = ?'),
@@ -276,6 +284,9 @@ function openLaunchStore(file) {
     markImported: db.prepare('INSERT OR REPLACE INTO imported (file, day, size, mtime, rows, at) VALUES (?, ?, ?, ?, ?, ?)'),
     pruneRecent: db.prepare('DELETE FROM recent WHERE day < ?'),
     pruneImported: db.prepare('DELETE FROM imported WHERE day < ?'),
+    lateMatched: db.prepare('SELECT size, mtime FROM late_matched WHERE file = ?'),
+    markLateMatched: db.prepare('INSERT OR REPLACE INTO late_matched (file, day, size, mtime, rows, matched, at) VALUES (?, ?, ?, ?, ?, ?, ?)'),
+    pruneLateMatched: db.prepare('DELETE FROM late_matched WHERE day < ?'),
     firstSeen: db.prepare('INSERT OR IGNORE INTO first_seen (domain, at) VALUES (?, ?)'),
     firstSeenCount: db.prepare('SELECT COUNT(*) AS n FROM first_seen'),
     firstSeenTrim: db.prepare('DELETE FROM first_seen WHERE domain IN (SELECT domain FROM first_seen ORDER BY at LIMIT ?)'),
@@ -317,6 +328,7 @@ function openLaunchStore(file) {
   const filterMightHave = domain => { for (const slot of filterSlots(domain)) if (!(filter.bits[slot >>> 3] & (1 << (slot & 7)))) return false; return true; };
   const recentPage = db.prepare('SELECT domain FROM recent WHERE domain > ? ORDER BY domain LIMIT ?');
   const recentIn = new Map();
+  const seenIn = new Map();
   const insertMany = (rows, day) => {
     db.exec('BEGIN');
     try {
@@ -407,7 +419,23 @@ function openLaunchStore(file) {
     isImported: (file, size, mtime) => { const row = q.imported.get(file); return !!row && row.size === size && row.mtime === mtime; },
     insertRecent: (rows, day) => insertMany(rows, day),
     markImported: (file, day, size, mtime, rows, at) => q.markImported.run(file, day, size, mtime, rows, at),
-    pruneRecent: floorDay => { const r = q.pruneRecent.run(floorDay).changes; q.pruneImported.run(floorDay); return r; },
+    pruneRecent: floorDay => { const r = q.pruneRecent.run(floorDay).changes; q.pruneImported.run(floorDay); q.pruneLateMatched.run(floorDay); return r; },
+    isLateMatched: (file, size, mtime) => { const row = q.lateMatched.get(file); return !!row && row.size === size && row.mtime === mtime; },
+    markLateMatched: (file, day, size, mtime, rows, matched, at) => q.markLateMatched.run(file, day, size, mtime, rows, matched, at),
+    /** Of these names, the ones with a certificate sighting at or after sinceMs: [{ domain, at }]. One statement per 400 names. */
+    seenAnySince: (domains, sinceMs) => {
+      const out = [];
+      const byHash = new Map();
+      for (const domain of domains) byHash.set(domainHash(domain), domain);
+      const hashes = [...byHash.keys()];
+      for (let i = 0; i < hashes.length; i += 400) {
+        const part = hashes.slice(i, i + 400);
+        let stmt = seenIn.get(part.length);
+        if (!stmt) { stmt = db.prepare(`SELECT h, at FROM seen_any WHERE h IN (${part.map(() => '?').join(',')}) AND at >= ?`); if (part.length === 400) seenIn.set(400, stmt); }
+        for (const row of stmt.all(...part, sinceMs)) out.push({ domain: byHash.get(Number(row.h)), at: Number(row.at) });
+      }
+      return out;
+    },
     /** True when this call recorded the first sighting. */
     markFirstSeen: (domain, at) => q.firstSeen.run(domain, at).changes === 1,
     // `known` is the row count from the off-thread counter; without it the
@@ -558,6 +586,57 @@ async function refreshRecentIndex({ store, universeDir, windowDays = 14, now = D
   return { days: days.length, files, rows, pruned, floor };
 }
 
+/**
+ * Matches the new names of recent zone tapes against certificates seen before
+ * the tape arrived. A site usually gets its certificate within hours of
+ * registration, a day or more before the zone diff that says the name is new:
+ * when that certificate was read the name was not yet "recently added", and
+ * the log is not read again. So each tape is walked once (newest day first)
+ * and its names handed to onNames(rows, day) -> launches claimed, which waits
+ * for room in the observer between slices. A tape is marked done only after
+ * its last slice, so a restart walks an unfinished tape again (claims dedupe).
+ */
+async function matchLateAdds({ store, universeDir, days = 3, sliceRows = 1000, now = Date.now(), onNames, aborted = () => false }) {
+  if (!(days > 0) || typeof onNames !== 'function' || typeof store.isLateMatched !== 'function') return { files: 0, rows: 0, matched: 0 };
+  const today = utcDay(now);
+  const floor = shiftDay(today, -days);
+  let entries = [];
+  try { entries = await fsp.readdir(universeDir, { withFileTypes: true }); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const tapeDays = entries.filter(e => e.isDirectory() && DAY_PATTERN.test(e.name) && e.name >= floor && e.name <= today).map(e => e.name).sort().reverse();
+  let files = 0;
+  let rows = 0;
+  let matched = 0;
+  for (const day of tapeDays) {
+    const file = path.join(universeDir, day, 'tape', 'adds.tsv');
+    let stat;
+    try { stat = await fsp.stat(file); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+    // Only a tape the index has taken in: its names are then "recently added" for certificates still to come.
+    if (!store.isImported(file, stat.size, stat.mtimeMs) || store.isLateMatched(file, stat.size, stat.mtimeMs)) continue;
+    let fileRows = 0;
+    let fileMatched = 0;
+    let slice = [];
+    const lines = readline.createInterface({ input: fs.createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
+    for await (const line of lines) {
+      if (!line) continue;
+      const [label, rawZone] = line.split('\t');
+      const zone = String(rawZone || '').toLowerCase().replace(/^\.+|\.+$/g, '');
+      const name = `${String(label || '').toLowerCase()}.${zone}`;
+      if (!label || !zone || !/^[a-z0-9.-]+$/.test(name)) continue;
+      slice.push([name, zone]);
+      fileRows += 1;
+      if (slice.length >= sliceRows) { fileMatched += await onNames(slice.splice(0), day); if (aborted()) return { files, rows: rows + fileRows, matched: matched + fileMatched, stopped: true }; }
+    }
+    if (slice.length) fileMatched += await onNames(slice, day);
+    if (aborted()) return { files, rows: rows + fileRows, matched: matched + fileMatched, stopped: true };
+    store.markLateMatched(file, day, stat.size, stat.mtimeMs, fileRows, fileMatched, new Date(now).toISOString());
+    files += 1;
+    rows += fileRows;
+    matched += fileMatched;
+  }
+  return { files, rows, matched };
+}
+
 // ── Launch rule ─────────────────────────────────────────────────────────────
 
 /**
@@ -665,7 +744,7 @@ function createLaunchObserver({ universeDir, store, config, siteConfig, fetchImp
     const { fetched, classified } = await observeOne(job.domain);
     stats.observed += 1;
     // CT often precedes the site: a non-built first look is retried once later.
-    if (classified.class !== 'built' && job.attempt === 0 && config.recheckMs > 0 && rechecks.length < config.maxRechecks && !stopped) {
+    if (classified.class !== 'built' && job.attempt === 0 && !job.noRecheck && config.recheckMs > 0 && rechecks.length < config.maxRechecks && !stopped) {
       stats.rechecked += 1;
       rechecks.push({ ...job, attempt: 1, due: clock() + config.recheckMs });
       return;
@@ -726,6 +805,7 @@ function createLaunchObserver({ universeDir, store, config, siteConfig, fetchImp
 
   return {
     enqueue, snapshot,
+    queued: () => queue.length,
     idle: () => new Promise(resolve => { if (!queue.length && !inflight) resolve(); else waiters.push(resolve); }).then(() => appendChain),
     flushRechecks: () => { while (rechecks.length) queue.push(rechecks.shift()); pump(); },
     async stop() { stopped = true; clearInterval(timer); await appendChain; },
@@ -908,7 +988,7 @@ function createCtLaunchDetector(options = {}) {
   let running = false;
   const controller = new AbortController();
   const errors = [];
-  const counters = { entries: 0, parseErrors: 0, domains: 0, candidates: 0, duplicates: 0, deferred: 0, drained: 0, reasons: {} };
+  const counters = { entries: 0, parseErrors: 0, domains: 0, candidates: 0, duplicates: 0, deferred: 0, drained: 0, lateMatches: 0, reasons: {} };
   // Where the reading time goes, in wall-clock ms since start: waiting on the
   // logs, parsing certificates, and applying them to the store. Published in
   // health so a slow detector names its own limit.
@@ -1651,6 +1731,59 @@ function createCtLaunchDetector(options = {}) {
     return indexRun;
   }
 
+  // Names a zone tape just called new, whose certificate was read before the
+  // tape arrived (matchLateAdds). Runs after each index refresh, one at a time,
+  // apart from it: the index is ready without waiting for this.
+  let lateRun = null;
+  let lateMatch = { lastRunAt: null, files: 0, rows: 0, matched: 0, running: false, error: null };
+  async function claimLateAdds(rows, day) {
+    const since = Date.parse(`${day}T00:00:00Z`) - config.lateMatchSightingDays * DAY_MS;
+    const zones = new Map(rows);
+    const seen = store.seenAnySince(rows.map(row => row[0]), since);
+    let claimed = 0;
+    if (seen.length) {
+      // Room first: the observer drops what does not fit, and live launches keep their place in line.
+      const room = Math.max(1, Math.min(2000, Math.floor(config.maxQueue / 4)));
+      while (!controller.signal.aborted && observer.queued() + seen.length > Math.max(room, seen.length)) await sleep(Math.min(500, config.pollMs || 500), controller.signal).catch(() => {});
+      if (controller.signal.aborted) return 0;
+      applyBatch(() => {
+        const nowMs = clock();
+        for (const { domain, at } of seen) {
+          if (store.isEmitted(domain)) continue;
+          // No second look: the certificate is hours old by now, and the recheck slots are for sites still coming up.
+          const job = { domain, zone: zones.get(domain) || lastLabel(domain), rule: 'recent-add', source: LAUNCH_SOURCES.recentRegistration, addedDay: day, ctLog: null, ctSeenAt: new Date(at).toISOString(), lateMatch: true, noRecheck: true };
+          if (!store.claim(domain, nowMs, job)) continue;
+          claimed += 1;
+          counters.candidates += 1;
+          counters.lateMatches += 1;
+          ruleCounts[job.rule] = (ruleCounts[job.rule] || 0) + 1;
+          sourceCounts[job.source] = (sourceCounts[job.source] || 0) + 1;
+          applying.jobs.push(job);
+        }
+      });
+    }
+    await yieldLoop();
+    return claimed;
+  }
+  function runLateMatch() {
+    if (lateRun || !config.lateMatchDays || typeof store.seenAnySince !== 'function') return lateRun || Promise.resolve(lateMatch);
+    lateMatch = { ...lateMatch, running: true };
+    lateRun = (async () => {
+      try {
+        const result = await matchLateAdds({ store, universeDir, days: config.lateMatchDays, now: clock(), onNames: claimLateAdds, aborted: () => controller.signal.aborted });
+        lateMatch = {
+          lastRunAt: new Date(clock()).toISOString(), running: false, error: null,
+          files: lateMatch.files + result.files, rows: lateMatch.rows + result.rows, matched: lateMatch.matched + result.matched,
+        };
+      } catch (error) {
+        lateMatch = { ...lateMatch, running: false, error: String(error.message || error), lastErrorAt: new Date(clock()).toISOString() };
+        recordError('late match', error);
+      }
+      return lateMatch;
+    })().finally(() => { lateRun = null; });
+    return lateRun;
+  }
+
   function catchingUp() {
     return !indexReady || store.deferredRows() > 0 || [...tails.values()].some(tail => !tail.retired && tail.catchingUp);
   }
@@ -1688,7 +1821,7 @@ function createCtLaunchDetector(options = {}) {
         storeThreads: storeThreads ? { ...storeThreads.stats(), autoCheckpoint: autoCheckpointOff ? 'checkpointer thread' : 'on commit' } : null,
       },
       ...obs,
-      index, store: storeCounts,
+      index, lateMatch: { ...lateMatch, days: config.lateMatchDays }, store: storeCounts,
       memory: { rssMb: Math.round(process.memoryUsage().rss / 1048576), heapUsedMb: Math.round(process.memoryUsage().heapUsed / 1048576), memo: memo.size },
       errors: errors.slice(),
     };
@@ -1761,14 +1894,14 @@ function createCtLaunchDetector(options = {}) {
         onError: error => recordError('store threads', error),
       });
     }
-    refreshIndex().then(() => drainDeferred()).catch(error => recordError('zone index', error));
+    refreshIndex().then(() => { runLateMatch(); return drainDeferred(); }).catch(error => recordError('zone index', error));
     Promise.resolve(store.buildRecentFilter?.()).catch(error => recordError('recent filter', error));
     const synced = syncLogs().catch(error => recordError('log list', error));
     if (!resumed) await synced;
     replayLoop = runReplay().catch(error => recordError('replay', error));
     await writeHealth();
     every(config.healthEveryMs, () => { writeHealth(); });
-    every(config.indexRefreshMs, () => { refreshIndex(); });
+    every(config.indexRefreshMs, () => { refreshIndex().then(() => runLateMatch()); });
     every(config.logListRefreshMs, () => { syncLogs().catch(error => recordError('log list', error)); });
     return health();
   }
@@ -1793,7 +1926,7 @@ function createCtLaunchDetector(options = {}) {
     if (!options.store) store.close();
   }
 
-  return { start, stop, health, writeHealth, refreshIndex, drainDeferred, processEntries, processDomains, stepTail, stepReplay, nextReplay, newTail, syncLogs, tails, observer, store, config, paths, persistPositions, queueHole, readAhead, isIndexReady: () => indexReady };
+  return { start, stop, health, writeHealth, refreshIndex, runLateMatch, drainDeferred, processEntries, processDomains, stepTail, stepReplay, nextReplay, newTail, syncLogs, tails, observer, store, config, paths, persistPositions, queueHole, readAhead, isIndexReady: () => indexReady };
 }
 
 // ── Server side: health read, public line, supervisor ──────────────────────
@@ -1924,7 +2057,7 @@ function createCtLaunchSupervisor({ dataDir, universeDir, env = process.env, spa
 
 module.exports = {
   JOURNAL_FILE, SOURCE, LAUNCH_SOURCES, launchSourceOf, domainHash, HEALTH_SCHEMA, ctEnabled, resolveCtConfig, ctPaths, openSqlite, openLaunchStore,
-  refreshRecentIndex, evaluateLaunch, createLaunchObserver, createCtLaunchDetector,
+  refreshRecentIndex, matchLateAdds, evaluateLaunch, createLaunchObserver, createCtLaunchDetector,
   readCtHealth, publicLiveLine, createCtLaunchSupervisor, utcDay, shiftDay,
   REPLAY_SCHEMA, requestCtReplay, readCtReplay, registerCtReplayRoutes,
 };

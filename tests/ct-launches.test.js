@@ -419,3 +419,33 @@ test('a log that cannot be caught up moves to the head with the gap queued for r
   assert.equal(fast.position, 991_000);
   await d.stop();
 });
+
+test('a certificate read before the zone tape says the name is new still becomes a launch once the tape arrives', async t => {
+  const { dataDir, universeDir } = await tmp(t);
+  let now = NOW;
+  const d = ct.createCtLaunchDetector({ statfs: roomyDisk, dataDir, universeDir, env: {}, clock: () => now, log: quiet, siteFetchImpl: siteFetch, config: { recheckMs: 0 } });
+  t.after(() => d.stop());
+  await d.refreshIndex();
+  // The certificates arrive first: no tape lists these names yet, so none is a launch.
+  assert.deepEqual(d.processDomains([{ domain: 'earlybird.com', zone: 'com' }, { domain: 'oldtimer.com', zone: 'com' }]), []);
+  // oldtimer's certificate was last seen weeks ago: a name registered again, not a site launched today.
+  d.store.db.prepare('UPDATE seen_any SET at = ? WHERE h = ?').run(NOW - 20 * 86400000, ct.domainHash('oldtimer.com'));
+  now = NOW + 86400000;
+  const day = ct.utcDay(now);
+  await fs.mkdir(path.join(universeDir, day, 'tape'), { recursive: true });
+  await fs.writeFile(path.join(universeDir, day, 'tape', 'adds.tsv'), `earlybird\tcom\t${day}\noldtimer\tcom\t${day}\nnocert\tcom\t${day}\n`);
+  // Not before the index has taken the tape in.
+  assert.equal((await d.runLateMatch()).matched, 0);
+  await d.refreshIndex();
+  const result = await d.runLateMatch();
+  assert.deepEqual([result.files, result.rows, result.matched, result.error], [1, 3, 1, null]);
+  await d.observer.idle();
+  const journal = (await fs.readFile(path.join(universeDir, day, 'sites', ct.JOURNAL_FILE), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(journal.map(r => [r.domain, r.rule, r.launchSource, r.addedDay, r.class]), [['earlybird.com', 'recent-add', 'ct-recent-registration', day, 'built']]);
+  assert.equal(d.health().counters.lateMatches, 1);
+  // A tape is matched once, and the same certificate seen again is a duplicate.
+  assert.equal((await d.runLateMatch()).files, 1);
+  assert.deepEqual(d.processDomains([{ domain: 'earlybird.com', zone: 'com' }]), []);
+  // A later certificate for a name the tape listed launches through the usual rule.
+  assert.deepEqual(d.processDomains([{ domain: 'nocert.com', zone: 'com' }]).map(j => j.rule), ['recent-add']);
+});
