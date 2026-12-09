@@ -46,7 +46,7 @@ const JOURNAL_FILE = 'ct-launches.jsonl';
 const HEALTH_SCHEMA = 'domainscout.ct-launches-health/v1';
 const SOURCE = 'ct';
 // Launch source tags: daily stage rows are 'zone-diff'; CT launches carry one of these.
-const LAUNCH_SOURCES = Object.freeze({ zoneDiff: 'zone-diff', recentRegistration: 'ct-recent-registration', firstSeen: 'ct-first-seen' });
+const LAUNCH_SOURCES = Object.freeze({ zoneDiff: 'zone-diff', recentRegistration: 'ct-recent-registration', firstSeen: 'ct-first-seen', siteWatch: 'site-watch' });
 
 function launchSourceOf(rule) {
   if (rule === 'recent-add' || rule === 'went-live') return LAUNCH_SOURCES.recentRegistration;
@@ -174,6 +174,8 @@ function resolveCtConfig(env = process.env) {
     // zone order, and a day's match takes hours of observer time).
     // Also look at every new name with no sighting (0 leaves those to the certificate reader alone).
     lateMatchEveryName: String(env.DOMAINSCOUT_CT_LATE_MATCH_EVERY_NAME ?? '1') !== '0',
+    // Daily look at every registered name on the day's watch list (0 turns it off).
+    siteWatch: String(env.DOMAINSCOUT_LIVE_SITE_WATCH ?? '1') !== '0',
     lateMatchZonesFirst: String(env.DOMAINSCOUT_CT_LATE_MATCH_ZONES_FIRST ?? 'com').split(',').map(z => z.trim().toLowerCase().replace(/^\.+/, '')).filter(Boolean),
     recheckMs: num(env, 'DOMAINSCOUT_CT_RECHECK_MS', 20 * 60000, 0, DAY_MS),
     maxRechecks: Math.trunc(num(env, 'DOMAINSCOUT_CT_MAX_RECHECKS', 5000, 0, 1e6)),
@@ -777,6 +779,8 @@ function createLaunchObserver({ universeDir, store, config, siteConfig, fetchImp
       rechecks.push({ ...job, attempt: 1, due: clock() + config.recheckMs });
       return;
     }
+    // A watch look (live-site-watch.js) is journaled only when it says the site went live.
+    if (typeof job.onLook === 'function' && !job.onLook(classified)) return;
     await emit(job, fetched, classified);
   }
 
@@ -1044,7 +1048,7 @@ function createCtLaunchDetector(options = {}) {
   let running = false;
   const controller = new AbortController();
   const errors = [];
-  const counters = { entries: 0, parseErrors: 0, domains: 0, candidates: 0, duplicates: 0, deferred: 0, drained: 0, lateMatches: 0, tapeSweeps: 0, reasons: {} };
+  const counters = { entries: 0, parseErrors: 0, domains: 0, candidates: 0, duplicates: 0, deferred: 0, drained: 0, lateMatches: 0, tapeSweeps: 0, siteWatch: 0, reasons: {} };
   // Where the reading time goes, in wall-clock ms since start: waiting on the
   // logs, parsing certificates, and applying them to the store. Published in
   // health so a slow detector names its own limit.
@@ -1852,6 +1856,64 @@ function createCtLaunchDetector(options = {}) {
     return lateRun;
   }
 
+  // Site watch (server/live-site-watch.js): the day's list of every registered
+  // name containing a watched keyword, looked at once a list, through the same
+  // observer. Runs apart from the index and the tape walk.
+  const siteWatch = require('./live-site-watch');
+  let watchStore = null;
+  let watchRun = null;
+  let watch = { day: null, names: 0, looked: 0, published: 0, running: false, lastRunAt: null, error: null };
+  function runSiteWatch() {
+    if (watchRun || !config.siteWatch || !store.db || typeof store.isLateMatched !== 'function') return watchRun || Promise.resolve(watch);
+    watchRun = (async () => {
+      try {
+        const list = await siteWatch.latestWatchList(universeDir);
+        const key = list ? `${list.file}#watch` : null;
+        if (!list || store.isLateMatched(key, list.stat.size, list.stat.mtimeMs)) return watch;
+        if (!watchStore) watchStore = siteWatch.openWatchStore(store.db);
+        watch = { ...watch, day: list.day, names: 0, looked: 0, published: 0, running: true, error: null };
+        const startedAt = Math.min(clock(), list.stat.mtimeMs);
+        const room = Math.max(1, Math.min(2000, Math.floor(config.maxQueue / 4)));
+        const pending = new Set();
+        for await (const { domain, zone } of siteWatch.watchNames(list.file)) {
+          if (controller.signal.aborted) return watch;
+          watch.names += 1;
+          // Already looked at for this list (a pass cut short by a restart goes on from here).
+          const last = watchStore.checkedAt(domain);
+          if (last !== null && last >= startedAt) continue;
+          while (!controller.signal.aborted && observer.queued() >= room) await sleep(Math.min(500, config.pollMs || 500), controller.signal).catch(() => {});
+          if (controller.signal.aborted) return watch;
+          const job = { domain, zone, rule: 'site-watch', source: LAUNCH_SOURCES.siteWatch, addedDay: null, ctLog: null, ctSeenAt: null, noRecheck: true };
+          let settle;
+          const done = new Promise(resolve => { settle = resolve; });
+          pending.add(done);
+          done.then(() => pending.delete(done));
+          job.onLook = classified => {
+            let publish = false;
+            try {
+              publish = watchStore.record(domain, siteWatch.watchState(classified), clock());
+              watch.looked += 1;
+              if (publish) { watch.published += 1; counters.siteWatch += 1; sourceCounts[job.source] = (sourceCounts[job.source] || 0) + 1; }
+            } catch (error) { recordError('site watch', error); }
+            settle();
+            return publish;
+          };
+          if (!observer.enqueue(job)) settle();
+          if (watch.names % 200 === 0) await yieldLoop();
+        }
+        await Promise.all([...pending]);
+        if (controller.signal.aborted) return watch;
+        store.markLateMatched(key, list.day, list.stat.size, list.stat.mtimeMs, watch.names, watch.published, new Date(clock()).toISOString());
+        watch = { ...watch, running: false, lastRunAt: new Date(clock()).toISOString() };
+      } catch (error) {
+        watch = { ...watch, running: false, error: String(error.message || error), lastErrorAt: new Date(clock()).toISOString() };
+        recordError('site watch', error);
+      }
+      return watch;
+    })().finally(() => { watchRun = null; if (watch.running && controller.signal.aborted) watch = { ...watch, running: false }; });
+    return watchRun;
+  }
+
   function catchingUp() {
     return !indexReady || store.deferredRows() > 0 || [...tails.values()].some(tail => !tail.retired && tail.catchingUp);
   }
@@ -1889,7 +1951,7 @@ function createCtLaunchDetector(options = {}) {
         storeThreads: storeThreads ? { ...storeThreads.stats(), autoCheckpoint: autoCheckpointOff ? 'checkpointer thread' : 'on commit' } : null,
       },
       ...obs,
-      index, lateMatch: { ...lateMatch, days: config.lateMatchDays }, store: storeCounts,
+      index, lateMatch: { ...lateMatch, days: config.lateMatchDays }, siteWatch: { ...watch, enabled: !!config.siteWatch }, store: storeCounts,
       memory: { rssMb: Math.round(process.memoryUsage().rss / 1048576), heapUsedMb: Math.round(process.memoryUsage().heapUsed / 1048576), memo: memo.size },
       errors: errors.slice(),
     };
@@ -1962,14 +2024,14 @@ function createCtLaunchDetector(options = {}) {
         onError: error => recordError('store threads', error),
       });
     }
-    refreshIndex().then(() => { runLateMatch(); return drainDeferred(); }).catch(error => recordError('zone index', error));
+    refreshIndex().then(() => { runLateMatch(); runSiteWatch(); return drainDeferred(); }).catch(error => recordError('zone index', error));
     Promise.resolve(store.buildRecentFilter?.()).catch(error => recordError('recent filter', error));
     const synced = syncLogs().catch(error => recordError('log list', error));
     if (!resumed) await synced;
     replayLoop = runReplay().catch(error => recordError('replay', error));
     await writeHealth();
     every(config.healthEveryMs, () => { writeHealth(); });
-    every(config.indexRefreshMs, () => { refreshIndex().then(() => runLateMatch()); });
+    every(config.indexRefreshMs, () => { refreshIndex().then(() => { runLateMatch(); runSiteWatch(); }); });
     every(config.logListRefreshMs, () => { syncLogs().catch(error => recordError('log list', error)); });
     return health();
   }
@@ -1994,7 +2056,7 @@ function createCtLaunchDetector(options = {}) {
     if (!options.store) store.close();
   }
 
-  return { start, stop, health, writeHealth, refreshIndex, runLateMatch, drainDeferred, processEntries, processDomains, stepTail, stepReplay, nextReplay, newTail, syncLogs, tails, observer, store, config, paths, persistPositions, queueHole, readAhead, isIndexReady: () => indexReady };
+  return { start, stop, health, writeHealth, refreshIndex, runLateMatch, runSiteWatch, drainDeferred, processEntries, processDomains, stepTail, stepReplay, nextReplay, newTail, syncLogs, tails, observer, store, config, paths, persistPositions, queueHole, readAhead, isIndexReady: () => indexReady };
 }
 
 // ── Server side: health read, public line, supervisor ──────────────────────

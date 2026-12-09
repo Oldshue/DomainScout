@@ -93,7 +93,10 @@ function compareKeys(a, b) {
 
 function itemKey(item) { return { o: observedMs(item), k: item.domain }; }
 
-const WINDOWS = { '1d': 1, '2d': 2, '7d': 7 };
+// Source days read for each window: today's (UTC, still filling) plus N whole
+// days before it, so "past day" always holds at least the last 24 hours. Read
+// as today alone it was empty every evening US time, just after 00:00 UTC.
+const WINDOWS = { '1d': 2, '2d': 3, '7d': 8 };
 const DEFAULT_WINDOW = '2d';
 
 const SEARCH_IN = ['all', 'name'];

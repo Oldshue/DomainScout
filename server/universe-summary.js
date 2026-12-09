@@ -248,7 +248,20 @@ class MinHeap {
   }
 }
 
-async function buildUniverseSummaryTape({ namesDir, day, outDir, minZones = 2, singleZone, singleZoneAnchors, log = console, signal }) {
+function normalizeWatchKeywords(value) {
+  const list = Array.isArray(value) ? value : String(value == null ? '' : value).split(',');
+  return [...new Set(list.map(word => String(word || '').trim().toLowerCase()).filter(word => /^[a-z0-9-]{3,40}$/.test(word)))].sort();
+}
+
+// watchKeywords / watchPath: every registered name containing one of the
+// keywords, with the zones it is registered in (`label<TAB>zone,zone`), written
+// while the labels of all zones pass through here in order. This is the only
+// point where every name of every zone, anchor zones included, is in hand; the
+// site watch (server/live-site-watch.js) re-checks that list daily.
+async function buildUniverseSummaryTape({ namesDir, day, outDir, minZones = 2, singleZone, singleZoneAnchors, watchKeywords, watchPath, log = console, signal }) {
+  const watchWords = watchPath ? normalizeWatchKeywords(watchKeywords) : [];
+  const watchLines = [];
+  let watchNames = 0;
   const singleZoneEnabled = minZones === 2 && (singleZone === undefined ? singleZoneMembershipEnabled() : Boolean(singleZone));
   const anchors = normalizeAnchorZones(singleZoneAnchors === undefined ? configuredSingleZoneAnchors() : singleZoneAnchors);
   const anchorSet = new Set(anchors);
@@ -302,6 +315,10 @@ async function buildUniverseSummaryTape({ namesDir, day, outDir, minZones = 2, s
 
     if (isValidLabel(label)) {
       namesTotal += 1;
+      if (watchWords.length && watchWords.some(word => label.includes(word))) {
+        watchNames += group.length;
+        watchLines.push(`${label}\t${group.map(s => s.tld).sort().join(',')}\n`);
+      }
       for (const s of group) zoneLabelCounts[s.tld] += 1;
       if (group.length >= minZones) {
         namesMulti += 1;
@@ -337,12 +354,18 @@ async function buildUniverseSummaryTape({ namesDir, day, outDir, minZones = 2, s
       counts: singleZoneCounts,
     },
     builtAt: new Date().toISOString(),
+    watch: { keywords: watchWords, names: watchNames },
   };
   // The tape describes itself: a trailer line carries the meta so an importer
   // that only receives the tape (HTTP import, S3 copy) still learns every zone.
   await writeLine(`${META_TRAILER_PREFIX}${JSON.stringify(meta)}\n`);
   gzip.end();
   await output;
+  if (watchPath && watchWords.length) {
+    await fs.promises.mkdir(path.dirname(watchPath), { recursive: true });
+    await fs.promises.writeFile(`${watchPath}.part`, `#keywords\t${watchWords.join(',')}\n${watchLines.join('')}`);
+    await fs.promises.rename(`${watchPath}.part`, watchPath);
+  }
   await fs.promises.writeFile(metaPath, JSON.stringify(meta, null, 2));
 
   if (log && typeof log.log === 'function') {
@@ -834,4 +857,5 @@ module.exports = {
   configuredSingleZoneAnchors,
   normalizeAnchorZones,
   singleZoneMembershipEnabled,
+  normalizeWatchKeywords,
 };

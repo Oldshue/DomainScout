@@ -598,6 +598,9 @@ function createUniversePuller(options = {}) {
         namesDir: path.join(scratch, "names"),
         day,
         outDir: path.join(scratch, "summary"),
+        // Published with the day's tape: <universeDir>/<day>/tape/watch.tsv.
+        watchKeywords: env.DOMAINSCOUT_LIVE_WATCH_KEYWORDS,
+        watchPath: path.join(tapeStage, "watch.tsv"),
         signal: captureAbort.signal,
         log,
       });
