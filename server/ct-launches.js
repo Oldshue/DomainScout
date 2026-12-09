@@ -170,6 +170,9 @@ function resolveCtConfig(env = process.env) {
     // than lateMatchSightingDays before the tape's day.
     lateMatchDays: Math.trunc(num(env, 'DOMAINSCOUT_CT_LATE_MATCH_DAYS', 3, 0, 14)),
     lateMatchSightingDays: num(env, 'DOMAINSCOUT_CT_LATE_MATCH_SIGHTING_DAYS', 2, 0, 30),
+    // Zones whose names are matched before the rest of a tape (a tape is in
+    // zone order, and a day's match takes hours of observer time).
+    lateMatchZonesFirst: String(env.DOMAINSCOUT_CT_LATE_MATCH_ZONES_FIRST ?? 'com').split(',').map(z => z.trim().toLowerCase().replace(/^\.+/, '')).filter(Boolean),
     recheckMs: num(env, 'DOMAINSCOUT_CT_RECHECK_MS', 20 * 60000, 0, DAY_MS),
     maxRechecks: Math.trunc(num(env, 'DOMAINSCOUT_CT_MAX_RECHECKS', 5000, 0, 1e6)),
     indexRefreshMs: num(env, 'DOMAINSCOUT_CT_INDEX_REFRESH_MS', 10 * 60000, 100, DAY_MS),
@@ -596,7 +599,7 @@ async function refreshRecentIndex({ store, universeDir, windowDays = 14, now = D
  * for room in the observer between slices. A tape is marked done only after
  * its last slice, so a restart walks an unfinished tape again (claims dedupe).
  */
-async function matchLateAdds({ store, universeDir, days = 3, sliceRows = 1000, now = Date.now(), onNames, aborted = () => false }) {
+async function matchLateAdds({ store, universeDir, days = 3, sliceRows = 1000, zonesFirst = [], now = Date.now(), onNames, aborted = () => false }) {
   if (!(days > 0) || typeof onNames !== 'function' || typeof store.isLateMatched !== 'function') return { files: 0, rows: 0, matched: 0 };
   const today = utcDay(now);
   const floor = shiftDay(today, -days);
@@ -616,16 +619,23 @@ async function matchLateAdds({ store, universeDir, days = 3, sliceRows = 1000, n
     let fileRows = 0;
     let fileMatched = 0;
     let slice = [];
-    const lines = readline.createInterface({ input: fs.createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
-    for await (const line of lines) {
-      if (!line) continue;
-      const [label, rawZone] = line.split('\t');
-      const zone = String(rawZone || '').toLowerCase().replace(/^\.+|\.+$/g, '');
-      const name = `${String(label || '').toLowerCase()}.${zone}`;
-      if (!label || !zone || !/^[a-z0-9.-]+$/.test(name)) continue;
-      slice.push([name, zone]);
-      fileRows += 1;
-      if (slice.length >= sliceRows) { fileMatched += await onNames(slice.splice(0), day); if (aborted()) return { files, rows: rows + fileRows, matched: matched + fileMatched, stopped: true }; }
+    // Two walks of the tape when some zones go first: those zones, then the rest.
+    const first = new Set(zonesFirst);
+    for (const pass of first.size ? ['first', 'rest'] : ['all']) {
+      const lines = readline.createInterface({ input: fs.createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
+      for await (const line of lines) {
+        if (!line) continue;
+        const [label, rawZone] = line.split('\t');
+        const zone = String(rawZone || '').toLowerCase().replace(/^\.+|\.+$/g, '');
+        if (pass !== 'all' && first.has(zone) !== (pass === 'first')) continue;
+        const name = `${String(label || '').toLowerCase()}.${zone}`;
+        if (!label || !zone || !/^[a-z0-9.-]+$/.test(name)) continue;
+        slice.push([name, zone]);
+        fileRows += 1;
+        if (slice.length >= sliceRows) { fileMatched += await onNames(slice.splice(0), day); if (aborted()) return { files, rows: rows + fileRows, matched: matched + fileMatched, stopped: true }; }
+      }
+      if (slice.length) fileMatched += await onNames(slice.splice(0), day);
+      if (aborted()) return { files, rows: rows + fileRows, matched: matched + fileMatched, stopped: true };
     }
     if (slice.length) fileMatched += await onNames(slice, day);
     if (aborted()) return { files, rows: rows + fileRows, matched: matched + fileMatched, stopped: true };
@@ -1741,6 +1751,7 @@ function createCtLaunchDetector(options = {}) {
     const zones = new Map(rows);
     const seen = store.seenAnySince(rows.map(row => row[0]), since);
     let claimed = 0;
+    lateMatch = { ...lateMatch, walked: (lateMatch.walked || 0) + rows.length, walkingDay: day };
     if (seen.length) {
       // Room first: the observer drops what does not fit, and live launches keep their place in line.
       const room = Math.max(1, Math.min(2000, Math.floor(config.maxQueue / 4)));
@@ -1770,7 +1781,7 @@ function createCtLaunchDetector(options = {}) {
     lateMatch = { ...lateMatch, running: true };
     lateRun = (async () => {
       try {
-        const result = await matchLateAdds({ store, universeDir, days: config.lateMatchDays, now: clock(), onNames: claimLateAdds, aborted: () => controller.signal.aborted });
+        const result = await matchLateAdds({ store, universeDir, days: config.lateMatchDays, zonesFirst: config.lateMatchZonesFirst, now: clock(), onNames: claimLateAdds, aborted: () => controller.signal.aborted });
         lateMatch = {
           lastRunAt: new Date(clock()).toISOString(), running: false, error: null,
           files: lateMatch.files + result.files, rows: lateMatch.rows + result.rows, matched: lateMatch.matched + result.matched,
