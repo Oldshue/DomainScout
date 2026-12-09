@@ -168,7 +168,7 @@ function resolveCtConfig(env = process.env) {
     // new. Tapes of this many recent days are matched against certificates
     // already seen (0 turns it off); a sighting counts when it is no older
     // than lateMatchSightingDays before the tape's day.
-    lateMatchDays: Math.trunc(num(env, 'DOMAINSCOUT_CT_LATE_MATCH_DAYS', 3, 0, 14)),
+    lateMatchDays: Math.trunc(num(env, 'DOMAINSCOUT_CT_LATE_MATCH_DAYS', 8, 0, 14)),
     lateMatchSightingDays: num(env, 'DOMAINSCOUT_CT_LATE_MATCH_SIGHTING_DAYS', 2, 0, 30),
     // Zones whose names are matched before the rest of a tape (a tape is in
     // zone order, and a day's match takes hours of observer time).
@@ -599,7 +599,7 @@ async function refreshRecentIndex({ store, universeDir, windowDays = 14, now = D
  * for room in the observer between slices. A tape is marked done only after
  * its last slice, so a restart walks an unfinished tape again (claims dedupe).
  */
-async function matchLateAdds({ store, universeDir, days = 3, sliceRows = 1000, zonesFirst = [], now = Date.now(), onNames, aborted = () => false }) {
+async function matchLateAdds({ store, universeDir, days = 8, sliceRows = 1000, zonesFirst = [], now = Date.now(), onNames, aborted = () => false }) {
   if (!(days > 0) || typeof onNames !== 'function' || typeof store.isLateMatched !== 'function') return { files: 0, rows: 0, matched: 0 };
   const today = utcDay(now);
   const floor = shiftDay(today, -days);
@@ -607,21 +607,24 @@ async function matchLateAdds({ store, universeDir, days = 3, sliceRows = 1000, z
   try { entries = await fsp.readdir(universeDir, { withFileTypes: true }); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
   const tapeDays = entries.filter(e => e.isDirectory() && DAY_PATTERN.test(e.name) && e.name >= floor && e.name <= today).map(e => e.name).sort().reverse();
-  let files = 0;
-  let rows = 0;
-  let matched = 0;
-  for (const day of tapeDays) {
-    const file = path.join(universeDir, day, 'tape', 'adds.tsv');
-    let stat;
-    try { stat = await fsp.stat(file); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
-    // Only a tape the index has taken in: its names are then "recently added" for certificates still to come.
-    if (!store.isImported(file, stat.size, stat.mtimeMs) || store.isLateMatched(file, stat.size, stat.mtimeMs)) continue;
-    let fileRows = 0;
-    let fileMatched = 0;
-    let slice = [];
-    // Two walks of the tape when some zones go first: those zones, then the rest.
-    const first = new Set(zonesFirst);
-    for (const pass of first.size ? ['first', 'rest'] : ['all']) {
+  const first = new Set(zonesFirst);
+  const total = { files: 0, rows: 0, matched: 0 };
+  // The zones that go first are walked for every day before the rest of any
+  // day. Each walk of a tape is recorded on its own (`<file>#first`, then the
+  // file itself once the rest is done), so a restart repeats neither.
+  for (const pass of first.size ? ['first', 'rest'] : ['all']) {
+    for (const day of tapeDays) {
+      const file = path.join(universeDir, day, 'tape', 'adds.tsv');
+      let stat;
+      try { stat = await fsp.stat(file); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+      // Only a tape the index has taken in: its names are then "recently added" for certificates still to come.
+      if (!store.isImported(file, stat.size, stat.mtimeMs) || store.isLateMatched(file, stat.size, stat.mtimeMs)) continue;
+      const key = pass === 'first' ? `${file}#first` : file;
+      if (pass === 'first' && store.isLateMatched(key, stat.size, stat.mtimeMs)) continue;
+      let fileRows = 0;
+      let fileMatched = 0;
+      let slice = [];
+      const stopped = () => ({ files: total.files, rows: total.rows + fileRows, matched: total.matched + fileMatched, stopped: true });
       const lines = readline.createInterface({ input: fs.createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
       for await (const line of lines) {
         if (!line) continue;
@@ -632,19 +635,17 @@ async function matchLateAdds({ store, universeDir, days = 3, sliceRows = 1000, z
         if (!label || !zone || !/^[a-z0-9.-]+$/.test(name)) continue;
         slice.push([name, zone]);
         fileRows += 1;
-        if (slice.length >= sliceRows) { fileMatched += await onNames(slice.splice(0), day); if (aborted()) return { files, rows: rows + fileRows, matched: matched + fileMatched, stopped: true }; }
+        if (slice.length >= sliceRows) { fileMatched += await onNames(slice.splice(0), day); if (aborted()) return stopped(); }
       }
       if (slice.length) fileMatched += await onNames(slice.splice(0), day);
-      if (aborted()) return { files, rows: rows + fileRows, matched: matched + fileMatched, stopped: true };
+      if (aborted()) return stopped();
+      store.markLateMatched(key, day, stat.size, stat.mtimeMs, fileRows, fileMatched, new Date(now).toISOString());
+      if (pass !== 'first') total.files += 1;
+      total.rows += fileRows;
+      total.matched += fileMatched;
     }
-    if (slice.length) fileMatched += await onNames(slice, day);
-    if (aborted()) return { files, rows: rows + fileRows, matched: matched + fileMatched, stopped: true };
-    store.markLateMatched(file, day, stat.size, stat.mtimeMs, fileRows, fileMatched, new Date(now).toISOString());
-    files += 1;
-    rows += fileRows;
-    matched += fileMatched;
   }
-  return { files, rows, matched };
+  return total;
 }
 
 // ── Launch rule ─────────────────────────────────────────────────────────────
@@ -765,7 +766,15 @@ function createLaunchObserver({ universeDir, store, config, siteConfig, fetchImp
   function emit(job, fetched, classified) {
     const nowMs = clock();
     const observedAt = new Date(nowMs).toISOString();
-    const day = utcDay(nowMs);
+    // A name matched after the fact went live when its certificate was seen,
+    // not when this look caught up with it: it is filed under that day (never
+    // earlier than two days before its tape, never in the future).
+    let day = utcDay(nowMs);
+    if (job.lateMatch && job.addedDay && job.ctSeenAt) {
+      const seenDay = utcDay(Date.parse(job.ctSeenAt));
+      const earliest = shiftDay(job.addedDay, -2);
+      if (DAY_PATTERN.test(seenDay)) day = seenDay < earliest ? earliest : seenDay > day ? day : seenDay;
+    }
     const record = {
       domain: job.domain, zone: lastLabel(job.domain), day,
       class: classified.class, reason: classified.reason, status: classified.status ?? null,

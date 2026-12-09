@@ -436,20 +436,26 @@ test('a certificate read before the zone tape says the name is new still becomes
   await fs.writeFile(path.join(universeDir, day, 'tape', 'adds.tsv'), `earlybird\tcom\t${day}\noldtimer\tcom\t${day}\nnocert\tcom\t${day}\n`);
   // A tape is in zone order; the zones named first are walked first.
   const order = [];
-  const fake = { isImported: () => true, isLateMatched: () => false, markLateMatched() {} };
-  await fs.mkdir(path.join(universeDir, '2026-10-26', 'tape'), { recursive: true });
-  await fs.writeFile(path.join(universeDir, '2026-10-26', 'tape', 'adds.tsv'), 'a\txyz\nb\tcom\nc\ttop\nd\tcom\n');
-  const walked = await ct.matchLateAdds({ store: fake, universeDir, days: 3, sliceRows: 1, zonesFirst: ['com'], now: NOW, onNames: async rows => { order.push(rows[0][0]); return 0; } });
-  assert.deepEqual([order, walked.rows], [['b.com', 'd.com', 'a.xyz', 'c.top'], 4]);
-  await fs.rm(path.join(universeDir, '2026-10-26'), { recursive: true });
+  const marks = new Set();
+  const fake = { isImported: () => true, isLateMatched: file => marks.has(file), markLateMatched: file => marks.add(file) };
+  for (const [old, body] of [['2026-10-26', 'a\txyz\nb\tcom\n'], ['2026-10-25', 'c\ttop\nd\tcom\n']]) {
+    await fs.mkdir(path.join(universeDir, old, 'tape'), { recursive: true });
+    await fs.writeFile(path.join(universeDir, old, 'tape', 'adds.tsv'), body);
+  }
+  const walk = () => ct.matchLateAdds({ store: fake, universeDir, days: 3, sliceRows: 1, zonesFirst: ['com'], now: NOW, onNames: async rows => { order.push(rows[0][0]); return 0; } });
+  // Every day's first zones, newest day first, before the rest of any day.
+  assert.deepEqual([(await walk()).rows, order, marks.size], [4, ['b.com', 'd.com', 'a.xyz', 'c.top'], 4]);
+  assert.equal((await walk()).rows, 0);
+  for (const old of ['2026-10-26', '2026-10-25']) await fs.rm(path.join(universeDir, old), { recursive: true });
   // Not before the index has taken the tape in.
   assert.equal((await d.runLateMatch()).matched, 0);
   await d.refreshIndex();
   const result = await d.runLateMatch();
   assert.deepEqual([result.files, result.rows, result.matched, result.error], [1, 3, 1, null]);
   await d.observer.idle();
-  const journal = (await fs.readFile(path.join(universeDir, day, 'sites', ct.JOURNAL_FILE), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-  assert.deepEqual(journal.map(r => [r.domain, r.rule, r.launchSource, r.addedDay, r.class]), [['earlybird.com', 'recent-add', 'ct-recent-registration', day, 'built']]);
+  // Filed under the day its certificate was seen, not the day the tape caught up.
+  const journal = (await fs.readFile(path.join(universeDir, DAY, 'sites', ct.JOURNAL_FILE), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(journal.map(r => [r.domain, r.day, r.rule, r.launchSource, r.addedDay, r.class]), [['earlybird.com', DAY, 'recent-add', 'ct-recent-registration', day, 'built']]);
   assert.equal(d.health().counters.lateMatches, 1);
   // A tape is matched once, and the same certificate seen again is a duplicate.
   assert.equal((await d.runLateMatch()).files, 1);
