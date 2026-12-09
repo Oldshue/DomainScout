@@ -101,7 +101,9 @@ const SITE_FILES = ['ct-launches.jsonl', 'observations.jsonl'];
 // A built site here is exactly a site the live feed publishes (isPublishable), so a keyword's
 // developed-site list and /live?q=<keyword>&in=name name the same sites. Part of each day's
 // signature: changing the rule re-derives every day.
-const BUILT_RULE = 'publishable-1';
+const BUILT_RULE = 'publishable-2';
+// As in the feed (live-sites-public-read-worker.js): a title on this many of a day's sites is a kit.
+const KIT_TITLE_SITES = 8;
 const { isPublishable } = require('./live-sites-public-projection');
 // Site records for the current day keep growing; their counts are refreshed at most this often.
 const LIVE_REFRESH_MS = 60 * 60_000;
@@ -516,7 +518,11 @@ async function deriveLiveTapes(universeDir, { log = () => {} } = {}) {
     const ai = new Set();
     const aiBuilt = new Set();
     const built = new Set();
+    // One publishable row a domain, chosen as the feed chooses it: the daily stage's row
+    // (observations) owns a domain, the certificate journal fills in the rest.
+    const sites = new Map();
     for (const file of SITE_FILES) {
+      const ct = file === 'ct-launches.jsonl';
       const full = path.join(universeDir, day, 'sites', file);
       try { await fsp.access(full); } catch { continue; }
       const lines = readline.createInterface({ input: fs.createReadStream(full), crlfDelay: Infinity });
@@ -529,10 +535,19 @@ async function deriveLiveTapes(universeDir, { log = () => {} } = {}) {
         if (!zone || !domain.endsWith(`.${zone}`)) continue;
         const label = domain.slice(0, -(zone.length + 1));
         if (!label || label.includes('.') || label.startsWith('xn--')) continue;
-        const isBuilt = isPublishable(row);
-        if (zone === 'ai') { ai.add(label); if (isBuilt) aiBuilt.add(label); }
-        if (isBuilt) built.add(`${label}\t${zone}`);
+        if (zone === 'ai') ai.add(label);
+        if (!isPublishable(row)) continue;
+        const existing = sites.get(domain);
+        if (existing && (ct || !existing.ct)) continue;
+        sites.set(domain, { label, zone, ct, title: row.title.trim().toLowerCase() });
       }
+    }
+    const titles = new Map();
+    for (const site of sites.values()) titles.set(site.title, (titles.get(site.title) || 0) + 1);
+    for (const site of sites.values()) {
+      if (titles.get(site.title) >= KIT_TITLE_SITES) continue;
+      built.add(`${site.label}\t${site.zone}`);
+      if (site.zone === 'ai') aiBuilt.add(site.label);
     }
     const body = (names, zone) => [...names].sort().map(name => `${name}${zone ? `\t${zone}` : ''}\t${day}`).join('\n') + '\n';
     await writeAtomic(tapePath(universeDir, day, 'ai'), body(ai, 'ai'));
