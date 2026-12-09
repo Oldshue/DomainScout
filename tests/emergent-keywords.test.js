@@ -212,6 +212,8 @@ test('.ai only and Developed sites read the site records: parked, kit and spam s
     site(`harbor${FILLER[(index + 13) % FILLER.length]}spam.ai`, 'ai', { spam: true });
     // a host's default page: built by class, but not a site the live feed would publish
     site(`harbor${FILLER[(index + 15) % FILLER.length]}default.ai`, 'ai', { title: 'Welcome to nginx!', titleReal: false });
+    // eight sites under one title are a kit, as in the live feed, and are not developed
+    for (let i = 0; i < 8; i++) site(`harborkit${i}x.com`, 'com', { title: 'Same Template Title' });
     // lantern: steady, built, in .com and .ai
     for (let i = 0; i < 2; i++) { site(`lantern${FILLER[(index * 5 + i) % FILLER.length]}.com`, 'com'); site(`lantern${FILLER[(index * 7 + i) % FILLER.length]}.ai`, 'ai'); }
     rows.push('{"domain":"cut-off'); // a line still being written
@@ -224,6 +226,8 @@ test('.ai only and Developed sites read the site records: parked, kit and spam s
   const ai = await engine.list({ window: 3, scope: 'ai', view: 'top' });
   assert.equal(ai.status, 'ok');
   assert.equal(ai.source, 'ai');
+  const kitNames = await engine.detail({ term: 'harborkit', sites: 'built', scope: 'com', mode: 'contains', days: 30 });
+  assert.equal(kitNames.total, 0, 'a title on eight sites in a day is a kit: none of them is developed');
   const harborAi = ai.rows.find(row => row.term === 'harbor');
   assert.equal(harborAi.names, 3 * (10 + 4), 'every .ai name counts toward .ai only, built or not');
 
