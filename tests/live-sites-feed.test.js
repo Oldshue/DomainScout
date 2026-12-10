@@ -676,7 +676,21 @@ test('a cold reader loading a long window is held to its deadline per day, not f
   const reader = feedModule.createPublicStoreReader({ universeDir: directory, deadlineMs: 1800, workerPath });
   t.after(() => reader.close());
   assert.deepEqual(await reader.query({ days, report: true }), { days: 7 });
+  const pid = reader.status().workerPid;
   await assert.rejects(reader.query({ days, report: false }), /exceeded its deadline/);
+  // The late read failed its caller only: the reader, and every day it holds, is still there.
+  assert.equal(reader.status().workerPid, pid, 'a late read does not stop the reader');
+  assert.deepEqual(await reader.query({ days: days.slice(0, 2), report: true }), { days: 2 });
+  assert.equal(reader.status().workerPid, pid);
+  // A reader that says nothing for stuckMs is replaced.
+  const silent = feedModule.createPublicStoreReader({ universeDir: directory, deadlineMs: 300, stuckMs: 200, workerPath });
+  t.after(() => silent.close());
+  const pending = silent.query({ days, report: false });
+  const first = silent.status().workerPid;
+  assert.ok(first);
+  await assert.rejects(pending, /exceeded its deadline/);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  assert.notEqual(silent.status().workerPid, first, 'a silent reader is stopped, and the next read starts a new one');
 });
 
 test('a two-character search stays exact from the index alone, however many distinct terms carry the pair', async t => {
