@@ -812,6 +812,36 @@ test('days are searched and paged from the reader snapshot in memory, and fall b
   assert.equal(reader.status().workerPid, pid, 'one reader process throughout');
 });
 
+test('the reader holds days in memory only while their rows fit the budget; an older day is read from the store with the same result', async t => {
+  const store = require('../server/live-sites-public-store');
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'domainscout-live-feed-row-budget-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const days = ['2026-11-19', '2026-11-20', '2026-11-21'];
+  for (const day of days) {
+    const tag = day.slice(8);
+    await writeDay(directory, day, [
+      rec(day, `budget-${tag}.com`, { title: `Shop ${tag}`, description: null, observedAt: `${day}T12:00:00.000Z` }),
+      rec(day, `budgetdocs${tag}.ai`, { title: `Docs ${tag}`, description: null, text: 'budget notes', observedAt: `${day}T11:00:00.000Z` }),
+    ]);
+    await store.advanceDay({ universeDir: directory, day });
+  }
+  const logs = [], log = console.log;
+  console.log = (...args) => { logs.push(args.join(' ')); };
+  t.after(() => { console.log = log; });
+  // Seven days allowed, but rows for one: only the newest day is held.
+  const reader = feedModule.createPublicStoreReader({ universeDir: directory, memoryDays: 7, memoryRows: 3 });
+  t.after(() => reader.close());
+  const stored = createLiveSitesFeed({ universeDir: directory, publicStore: reader, projectionRepair: () => {} });
+  const direct = createLiveSitesFeed({ universeDir: directory });
+  for (const query of [{ window: '7d', q: 'budget', in: 'name' }, { window: '7d', q: 'budget' }, { window: '7d' }]) {
+    const a = await stored.query(query), b = await direct.query(query);
+    assert.equal(a.total, 6);
+    assert.deepEqual(a.items.map(item => item.domain), b.items.map(item => item.domain));
+  }
+  const held = logs.filter(line => /reader holds/.test(line)).map(line => /holds (\S+)/.exec(line)[1]);
+  assert.deepEqual([...new Set(held)], ['2026-11-21'], 'days past the row budget are never loaded into memory');
+});
+
 test('in=name matches q against the domain name only, on the direct path and through the reader, with its own cursors', async t => {
   const store = require('../server/live-sites-public-store');
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'domainscout-live-feed-name-only-'));

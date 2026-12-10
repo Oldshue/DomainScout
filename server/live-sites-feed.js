@@ -147,7 +147,7 @@ async function readJsonSafe(file) {
 
 const CT_JOURNAL = 'ct-launches.jsonl';
 
-function createPublicStoreReader({ universeDir, deadlineMs = 12_000, maxQueue = 32, workerPath = PUBLIC_STORE_WORKER, memoryDays = null } = {}) {
+function createPublicStoreReader({ universeDir, deadlineMs = 12_000, maxQueue = 32, workerPath = PUBLIC_STORE_WORKER, memoryDays = null, memoryRows = null } = {}) {
   let child = null, nextId = 1, active = null, warmDays = null;
   const queue = [], coalesced = new Map();
   const spawn = () => {
@@ -155,7 +155,8 @@ function createPublicStoreReader({ universeDir, deadlineMs = 12_000, maxQueue = 
     const worker = fork(workerPath, [], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'], execArgv: ['--max-old-space-size=512'],
       // Snippet reads for one page go to the disk side by side.
       env: { ...process.env, UV_THREADPOOL_SIZE: process.env.UV_THREADPOOL_SIZE || '16',
-        ...(memoryDays === null ? {} : { DOMAINSCOUT_LIVE_FEED_MEMORY_DAYS: String(memoryDays) }) } });
+        ...(memoryDays === null ? {} : { DOMAINSCOUT_LIVE_FEED_MEMORY_DAYS: String(memoryDays) }),
+        ...(memoryRows === null ? {} : { DOMAINSCOUT_LIVE_FEED_MEMORY_ROWS: String(memoryRows) }) } });
     child = worker;
     // A replacement reader starts loading the same days at once, before anyone asks.
     if (warmDays) worker.send({ type: 'warm', payload: { universeDir, days: warmDays } });
@@ -171,8 +172,10 @@ function createPublicStoreReader({ universeDir, deadlineMs = 12_000, maxQueue = 
       settle(current, reply.ok ? null : requestError(reply.error || 'public feed reader failed', 503), reply.value);
       dispatch();
     });
-    worker.on('exit', () => {
+    worker.on('exit', (code, signal) => {
       if (child === worker) child = null;
+      // The reader has no stderr; without this line a reader that ran out of heap dies unseen.
+      if (code || signal) console.error(`[LiveSitesFeed] reader exited: code ${code}, signal ${signal}`);
       if (active?.worker === worker) {
         const current = active; active = null; clearTimeout(current.timer); coalesced.delete(current.key);
         settle(current, requestError('public feed reader exited', 503));

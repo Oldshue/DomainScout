@@ -347,7 +347,26 @@ function freshnessFor(value, shortSearchReady) {
 // read per row. A day without one yet is read from the store as above.
 const MEMORY_DAYS = Number.isFinite(Number(process.env.DOMAINSCOUT_LIVE_FEED_MEMORY_DAYS)) && process.env.DOMAINSCOUT_LIVE_FEED_MEMORY_DAYS !== ''
   ? Math.max(0, Math.trunc(Number(process.env.DOMAINSCOUT_LIVE_FEED_MEMORY_DAYS))) : 7;
+// A day's rows cost heap (one entry a row) as well as its text. Days are held
+// newest first until their rows pass this budget; an older day is read from
+// the store. 2026-12-10: seven fixed days grew to ~800k rows, the reader ran
+// out of heap on the seventh, restarted and reloaded in a loop until the
+// service went down. The budget follows the data, whatever a day weighs.
+const MEMORY_ROWS = Number(process.env.DOMAINSCOUT_LIVE_FEED_MEMORY_ROWS) > 0 ? Math.trunc(Number(process.env.DOMAINSCOUT_LIVE_FEED_MEMORY_ROWS)) : 450_000;
 const memoryStates = new Map(), memoryLoads = new Map();
+
+/** The newest of the given days (newest first) that fit in memory: at most MEMORY_DAYS, the newest always, the rest while the rows fit. */
+function memoryDaysOf(universeDir, days) {
+  const held = new Set();
+  let rows = 0;
+  for (const day of days.slice(0, MEMORY_DAYS)) {
+    const manifest = readManifest(snapshotDir(path.dirname(dbPath(universeDir, day))));
+    rows += manifest ? manifest.sources.reduce((sum, source) => sum + (Number(source.rows) || 0), 0) : 0;
+    if (held.size && rows > MEMORY_ROWS) break;
+    held.add(day);
+  }
+  return held;
+}
 const MARK = ['rows', 'index', 'public', 'lower', 'body'];
 
 // Inflating a source briefly holds two copies of its text. Two at a time keeps
@@ -406,7 +425,11 @@ async function advanceMemoryState(day, dir, manifest) {
   state.version = nextVersion++;
   memoryStates.set(day, state);
   // Hold the newest days only; an older day falls back to the store.
-  for (const held of [...memoryStates.keys()].sort().reverse().slice(MEMORY_DAYS + 1)) memoryStates.delete(held);
+  let heldRows = 0;
+  [...memoryStates.keys()].sort().reverse().forEach((held, at) => {
+    heldRows += memoryStates.get(held).all.length;
+    if (at > MEMORY_DAYS || (at > 0 && heldRows > MEMORY_ROWS)) memoryStates.delete(held);
+  });
   if (fresh) {
     releaseOwnFileCache(snapshotFiles(path.dirname(dir))).catch(() => {});
     const megabytes = Math.round(state.segments.reduce((sum, segment) => sum + segment.lower.length, 0) / 1048576);
@@ -489,7 +512,8 @@ async function run({ universeDir, days, q = '', exclude = '', zone = '', cursor 
   const opened = [], stores = [];
   let missing = 0;
   try {
-    const prepared = await Promise.all(days.map((day, at) => prepareDay(universeDir, day, at < MEMORY_DAYS).then(value => {
+    const inMemory = memoryDaysOf(universeDir, days);
+    const prepared = await Promise.all(days.map(day => prepareDay(universeDir, day, inMemory.has(day)).then(value => {
       if (value?.db) stores.push(value.db);
       // A cold reader loads one day at a time, and a new search looks each day
       // up in turn; say so after each, so a first read of a long window is
@@ -539,7 +563,7 @@ async function run({ universeDir, days, q = '', exclude = '', zone = '', cursor 
 
 /** Load the given days ahead of any request for them. Never competes with a query for the reader's turn. */
 async function warm({ universeDir, days = [] }) {
-  await Promise.all(days.slice(0, MEMORY_DAYS).map(async day => {
+  await Promise.all([...memoryDaysOf(universeDir, days)].map(async day => {
     const dir = snapshotDir(path.dirname(dbPath(universeDir, day))), manifest = readManifest(dir);
     if (manifest?.sources.length) await memoryState(day, dir, manifest).catch(() => {});
   }));
