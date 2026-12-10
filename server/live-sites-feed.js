@@ -147,8 +147,8 @@ async function readJsonSafe(file) {
 
 const CT_JOURNAL = 'ct-launches.jsonl';
 
-function createPublicStoreReader({ universeDir, deadlineMs = 12_000, maxQueue = 32, workerPath = PUBLIC_STORE_WORKER, memoryDays = null, memoryRows = null } = {}) {
-  let child = null, nextId = 1, active = null, warmDays = null;
+function createPublicStoreReader({ universeDir, deadlineMs = 12_000, stuckMs = 180_000, maxQueue = 32, workerPath = PUBLIC_STORE_WORKER, memoryDays = null, memoryRows = null } = {}) {
+  let child = null, nextId = 1, active = null, warmDays = null, heardAt = Date.now();
   const queue = [], coalesced = new Map();
   const spawn = () => {
     if (child?.connected) return child;
@@ -158,9 +158,11 @@ function createPublicStoreReader({ universeDir, deadlineMs = 12_000, maxQueue = 
         ...(memoryDays === null ? {} : { DOMAINSCOUT_LIVE_FEED_MEMORY_DAYS: String(memoryDays) }),
         ...(memoryRows === null ? {} : { DOMAINSCOUT_LIVE_FEED_MEMORY_ROWS: String(memoryRows) }) } });
     child = worker;
+    heardAt = Date.now();
     // A replacement reader starts loading the same days at once, before anyone asks.
     if (warmDays) worker.send({ type: 'warm', payload: { universeDir, days: warmDays } });
     worker.on('message', reply => {
+      heardAt = Date.now();
       if (reply?.log) { console.log(`[LiveSitesFeed] ${reply.log}`); return; }
       if (!active || reply?.id !== active.id) return;
       // A cold reader reports each day it loads. The deadline bounds one such
@@ -198,7 +200,14 @@ function createPublicStoreReader({ universeDir, deadlineMs = 12_000, maxQueue = 
       if (active !== entry) return;
       active = null; coalesced.delete(entry.key);
       settle(entry, requestError('public feed read exceeded its deadline', 503));
-      worker.kill('SIGTERM');
+      // A late read fails its caller, but the reader lives: it is usually
+      // loading a day into memory, and stopping it discards every day it
+      // holds and starts the load again. 2026-12-10: days grew until one
+      // took longer than the deadline, so the reader was stopped and
+      // restarted without end and the feed never finished loading. Only a
+      // reader that has said nothing at all for stuckMs is replaced.
+      if (Date.now() - heardAt >= stuckMs) worker.kill('SIGTERM');
+      else dispatch();
     }, deadlineMs);
     entry.timer.unref?.();
   };
