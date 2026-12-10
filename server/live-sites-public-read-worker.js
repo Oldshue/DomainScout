@@ -351,8 +351,12 @@ const MEMORY_DAYS = Number.isFinite(Number(process.env.DOMAINSCOUT_LIVE_FEED_MEM
 // newest first until their rows pass this budget; an older day is read from
 // the store. 2026-12-10: seven fixed days grew to ~800k rows, the reader ran
 // out of heap on the seventh, restarted and reloaded in a loop until the
-// service went down. The budget follows the data, whatever a day weighs.
-const MEMORY_ROWS = Number(process.env.DOMAINSCOUT_LIVE_FEED_MEMORY_ROWS) > 0 ? Math.trunc(Number(process.env.DOMAINSCOUT_LIVE_FEED_MEMORY_ROWS)) : 450_000;
+// service went down. The budget follows the data, whatever a day weighs. A row
+// costs about 2.2 KB of text outside the heap and a few hundred bytes in it,
+// so the default is about 3.5 GB in all; the reader's heap is sized to match.
+// A day past the budget is slow (read from the store), so the default has to
+// hold a full Week view.
+const MEMORY_ROWS = Number(process.env.DOMAINSCOUT_LIVE_FEED_MEMORY_ROWS) > 0 ? Math.trunc(Number(process.env.DOMAINSCOUT_LIVE_FEED_MEMORY_ROWS)) : 1_500_000;
 const memoryStates = new Map(), memoryLoads = new Map();
 
 /** The newest of the given days (newest first) that fit in memory: at most MEMORY_DAYS, the newest always, the rest while the rows fit. */
