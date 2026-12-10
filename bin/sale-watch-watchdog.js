@@ -60,6 +60,8 @@ const WAVE_STUCK_AFTER_REQUEST_MS = 75 * 60000;
 const RESTART_UNREACHABLE_AFTER_MS = 4 * 60000; // = UNREACHABLE_WAIT_MS: the run that sees the outage restarts it, not the next one 15+ min later
 const RESTART_COOLDOWN_MS = 2 * 60 * 60000;
 const MAX_RESTARTS_PER_DAY = 3;
+/** Between restarts of a site that does not answer at all (no daily cap applies to those). */
+const DOWN_RESTART_COOLDOWN_MS = 12 * 60000;
 const DAY_MS = 24 * 60 * 60000;
 /** Not current for this long (repairs included) opens/updates the issue. */
 const ISSUE_AFTER_FAILING_MS = 45 * 60000;
@@ -195,7 +197,15 @@ function restartReason(obs, state, nowMs) {
 }
 
 /** { allowed, reason } for another restart under the cooldown and daily cap. Pure. */
-function restartBudget(state, nowMs) {
+function restartBudget(state, nowMs, obs = null) {
+  // A site that answers nothing cannot be made worse by a restart, and leaving
+  // it down is the worst outcome (2026-12-10: down an hour behind the daily
+  // cap). Only a short cooldown applies, so a boot gets time to finish.
+  if (obs && obs.kind === 'unreachable') {
+    const latest = state.restarts.filter(at => Number.isFinite(Date.parse(at))).sort().pop();
+    if (latest && nowMs - Date.parse(latest) < DOWN_RESTART_COOLDOWN_MS) return { allowed: false, reason: `last restart ${Math.round((nowMs - Date.parse(latest)) / 60000)} min ago (cooldown ${DOWN_RESTART_COOLDOWN_MS / 60000} min while down)` };
+    return { allowed: true, reason: null };
+  }
   const recent = state.restarts.filter(at => nowMs - Date.parse(at) < DAY_MS).sort();
   if (recent.length >= MAX_RESTARTS_PER_DAY) return { allowed: false, reason: `${recent.length} restarts in 24 h (cap ${MAX_RESTARTS_PER_DAY})` };
   const last = recent[recent.length - 1];
@@ -464,7 +474,7 @@ async function runWatchdog({
       // Step 2: restart when waves are stuck or the route does not answer.
       const reason = obs.verdict === 'current' ? null : restartReason(obs, state, now());
       if (reason) {
-        const budget = restartBudget(state, now());
+        const budget = restartBudget(state, now(), obs);
         if (!budget.allowed) { restartBlocked = budget.reason; actions.push(`restart warranted (${reason}) but withheld: ${budget.reason}`); }
         else {
           const requestedAt = now();
@@ -604,7 +614,7 @@ if (require.main === module) {
 module.exports = {
   STATE_SCHEMA, FRESHNESS_ROUTE, WAVE_ROUTE, HEALTH_ROUTE, REQUIRED_SECRETS, REQUIRED_CONFIG, ISSUE_LABEL, ISSUE_TITLE,
   OBSERVE_ATTEMPTS, POLL_INTERVAL_MS, WAVE_RECOVERY_WAIT_MS, RESTART_RECOVERY_WAIT_MS, WAVE_REQUEST_COOLDOWN_MS,
-  BOOT_GRACE_MS, UNREACHABLE_WAIT_MS, WAVE_STUCK_AFTER_REQUEST_MS, RESTART_UNREACHABLE_AFTER_MS, RESTART_COOLDOWN_MS, MAX_RESTARTS_PER_DAY, ISSUE_AFTER_FAILING_MS,
+  BOOT_GRACE_MS, UNREACHABLE_WAIT_MS, WAVE_STUCK_AFTER_REQUEST_MS, RESTART_UNREACHABLE_AFTER_MS, RESTART_COOLDOWN_MS, DOWN_RESTART_COOLDOWN_MS, MAX_RESTARTS_PER_DAY, ISSUE_AFTER_FAILING_MS,
   RESTART_CONFIRM_WAIT_MS, RESTART_CONFIRM_POLL_MS,
   WatchdogConfigError, checkConfig, normalizeState, observeOnce, observe, healthyLongPass, migrationPending, readPending, bootPending, restartReason, restartBudget,
   isTimeoutError, isRestartUnconfirmed, confirmRestart,

@@ -143,21 +143,23 @@ test('an unreachable route: one blip never restarts, an outage that lasts the wh
   assert.equal(first.exitCode, 0);
 });
 
-test('the restart bound: cooldown and the daily cap withhold restarts and open one issue instead', async () => {
-  // Cooldown: a restart 30 min ago.
-  const cool = harness({ freshness: ['down'] });
-  const r1 = await cool.run({ schema: w.STATE_SCHEMA, failingSince: iso(T0 - 60 * 60000), unreachableSince: iso(T0 - 60 * 60000), restarts: [iso(T0 - 30 * 60000)] });
-  assert.equal(cool.calls.restart, 0);
-  // The fake clock advances during observe retries and the bounded wait, so the age is 30-35 min.
-  assert.ok(r1.actions.some(a => /withheld: last restart 3[0-5] min ago \(cooldown 120 min\)/.test(a)), r1.actions.join('|'));
-  assert.equal(r1.issue.action, 'opened');
-  // Daily cap: three restarts in 24 h, the newest past the cooldown.
-  const cap = harness({ freshness: ['down'], openIssue: { number: 41 } });
-  const r2 = await cap.run({ schema: w.STATE_SCHEMA, failingSince: iso(T0 - 20 * 3600000), unreachableSince: iso(T0 - 20 * 3600000), restarts: [iso(T0 - 20 * 3600000), iso(T0 - 12 * 3600000), iso(T0 - 4 * 3600000)] });
-  assert.equal(cap.calls.restart, 0);
-  assert.ok(r2.actions.some(a => /3 restarts in 24 h \(cap 3\)/.test(a)), r2.actions.join('|'));
-  assert.equal(r2.issue.action, 'updated', 'the one open issue is updated, never duplicated');
-  assert.equal(cap.gh.events.filter(e => e[0] === 'create').length, 0);
+test('the restart bound: a site that is down is restarted past the daily cap after a short cooldown; a stale site keeps the cooldown and the cap', async () => {
+  // Down, three restarts in 24 h, the newest 30 min ago: restarted anyway.
+  const down = harness({ freshness: ['down'], restartAfter: [CURRENT] });
+  const d = await down.run({ schema: w.STATE_SCHEMA, failingSince: iso(T0 - 60 * 60000), unreachableSince: iso(T0 - 60 * 60000), restarts: [iso(T0 - 20 * 3600000), iso(T0 - 12 * 3600000), iso(T0 - 30 * 60000)] });
+  assert.equal(down.calls.restart, 1, 'a site that answers nothing is never left down behind the daily cap');
+  assert.equal(d.verdict, 'current');
+  // Down, restarted 3 min ago: the boot gets its time.
+  const boot = harness({ freshness: ['down'] });
+  const b = await boot.run({ schema: w.STATE_SCHEMA, failingSince: iso(T0 - 60 * 60000), unreachableSince: iso(T0 - 60 * 60000), restarts: [iso(T0 - 3 * 60000)] });
+  assert.equal(boot.calls.restart, 0);
+  assert.ok(b.actions.some(a => /cooldown 12 min while down/.test(a)), b.actions.join('|'));
+  // Answering but stale: the two-hour cooldown and the daily cap still hold.
+  const unreachable = { kind: 'unreachable' }, stale = { kind: 'answered' };
+  const three = w.normalizeState({ schema: w.STATE_SCHEMA, restarts: [iso(T0 - 20 * 3600000), iso(T0 - 12 * 3600000), iso(T0 - 4 * 3600000)] });
+  assert.match(w.restartBudget(three, T0, stale).reason, /3 restarts in 24 h \(cap 3\)/);
+  assert.equal(w.restartBudget(three, T0, unreachable).allowed, true);
+  assert.match(w.restartBudget(w.normalizeState({ schema: w.STATE_SCHEMA, restarts: [iso(T0 - 30 * 60000)] }), T0, stale).reason, /cooldown 120 min/);
   // Restarts older than 24 h fall out of the budget.
   assert.equal(w.restartBudget(w.normalizeState({ schema: w.STATE_SCHEMA, restarts: [iso(T0 - 25 * 3600000)] }), T0).allowed, true);
 });
