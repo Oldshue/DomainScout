@@ -152,7 +152,7 @@ function createPublicStoreReader({ universeDir, deadlineMs = 12_000, maxQueue = 
   const queue = [], coalesced = new Map();
   const spawn = () => {
     if (child?.connected) return child;
-    const worker = fork(workerPath, [], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'], execArgv: ['--max-old-space-size=512'],
+    const worker = fork(workerPath, [], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'], execArgv: ['--max-old-space-size=1536'],
       // Snippet reads for one page go to the disk side by side.
       env: { ...process.env, UV_THREADPOOL_SIZE: process.env.UV_THREADPOOL_SIZE || '16',
         ...(memoryDays === null ? {} : { DOMAINSCOUT_LIVE_FEED_MEMORY_DAYS: String(memoryDays) }),
