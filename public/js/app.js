@@ -1228,6 +1228,7 @@ const app = {
     document.getElementById('research-panel').style.display  = 'none';
     document.getElementById('lookup-panel').style.display    = 'none';
     document.getElementById('sale-watch-panel').style.display = 'none';
+    { const filters = document.getElementById('filter-bar'); if (filters && filters.style) filters.style.display = ''; }
     document.getElementById('my-names-panel').style.display = 'none';
     document.getElementById('trending-panel').style.display  = 'none';
     document.getElementById('tldgrowth-panel').style.display = 'none';
@@ -3292,6 +3293,8 @@ const app = {
     document.getElementById('loading-bar').style.display = 'none';
     document.querySelector('.pagination').style.display = 'none';
     document.getElementById('sale-watch-panel').style.display = 'block';
+    // The auction filters (extension, length, digits) do nothing here.
+    const filters = document.getElementById('filter-bar'); if (filters && filters.style) filters.style.display = 'none';
     document.getElementById('sale-watch-title').focus?.();
     this.loadSaleWatchSales();
     if (!this._saleWatchTimer) this._saleWatchTimer = setInterval(() => { if (state.stream === '_salewatch') this.loadSaleWatchSales(false, true); }, 60000);
@@ -3478,7 +3481,7 @@ const app = {
     if (sortable) {
       const dir = sort.dir === 'asc' ? 1 : -1;
       const cmp = sort.by === 'name' ? (a, b) => a.domain.localeCompare(b.domain)
-        : sort.by === 'length' ? (a, b) => label(a.domain).length - label(b.domain).length || a.domain.localeCompare(b.domain)
+        : sort.by === 'from' ? (a, b) => String(a.origin || '~').localeCompare(String(b.origin || '~')) || a.domain.localeCompare(b.domain)
         : (a, b) => String(a.day).localeCompare(String(b.day)) || b.domain.localeCompare(a.domain);
       rows = [...rows].sort((a, b) => dir * cmp(a, b));
     }
@@ -3487,12 +3490,30 @@ const app = {
       const on = sort.by === by;
       return `<button type="button" class="sale-watch-sort" data-sort="${by}" aria-pressed="${on}" onclick="app.sortSaleWatch('${by}')">${text}${on ? (sort.dir === 'asc' ? ' ↑' : ' ↓') : ''}</button>`;
     };
-    const header = `<div class="sale-watch-sales-head" role="row">${head('name', 'Name')}${head('length', 'Length')}${head('day', 'Date')}<span>What happened</span><span></span></div>`;
+    const header = `<div class="sale-watch-sales-head" role="row">${head('name', 'Name')}<span>What it is now</span>${head('from', 'Sold from')}${head('day', 'Sold')}<span></span></div>`;
+    // The searched word is dimmed in each name, so the word it sold with stands out.
+    const nameHtml = domain => {
+      const text = String(domain || '');
+      const cut = text.indexOf('.') < 0 ? text.length : text.indexOf('.');
+      const stem = text.slice(0, cut), marks = new Array(stem.length).fill(false);
+      for (const w of words) { if (w.includes('.')) continue; for (let at = stem.indexOf(w); at >= 0; at = stem.indexOf(w, at + 1)) marks.fill(true, at, at + w.length); }
+      let out = '';
+      for (let i = 0; i < stem.length;) { let j = i; while (j < stem.length && marks[j] === marks[i]) j += 1; out += marks[i] ? `<span class="sale-watch-word">${esc(stem.slice(i, j))}</span>` : esc(stem.slice(i, j)); i = j; }
+      return `${out}<span class="sale-watch-ext">${esc(text.slice(cut))}</span>`;
+    };
+    const nowHtml = row => {
+      if (row.site) {
+        const title = esc(row.site);
+        return /^https?:\/\//i.test(String(row.siteUrl || '')) ? `<a class="sale-watch-site" href="${esc(row.siteUrl)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">${title}</a>` : `<span class="sale-watch-site">${title}</span>`;
+      }
+      if (row.classification === 'listing-closed') return '<span class="sale-watch-nosite">Listing closed, not moved yet</span>';
+      return `<span class="sale-watch-nosite">No site yet${row.dest ? ` · on ${esc(row.dest)}` : ''}</span>`;
+    };
     const list = rows.map(row => {
       const evidence = row.source === 'assessment'
-        ? `<button type="button" class="sale-watch-ledger-evidence" aria-expanded="false" data-domain="${esc(row.domain)}" onclick="app.toggleSaleWatchLedgerEvidence(this)">Evidence ▾</button><div class="sale-watch-evidence" hidden></div>`
+        ? `<button type="button" class="sale-watch-ledger-evidence" aria-expanded="false" data-domain="${esc(row.domain)}" aria-label="Evidence for ${esc(row.domain)}" title="Evidence" onclick="app.toggleSaleWatchLedgerEvidence(this)">▾</button><div class="sale-watch-evidence" hidden></div>`
         : '<span></span>';
-      return `<div class="sale-watch-ledger-row sale-watch-sale" role="row" data-domain="${esc(row.domain)}" data-verdict="${esc(row.verdict)}"><span class="sale-watch-sale-name"><a class="sale-watch-name" href="https://${esc(row.domain)}/" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">${esc(row.domain)}</a></span><span class="sale-watch-sale-length">${label(row.domain).length}</span><span class="sale-watch-sale-date" title="${esc(row.day)}">${esc(this._saleWatchDate(row.day))}</span><span class="sale-watch-ledger-why">${esc(this._saleWatchWhy(row))}</span>${evidence}</div>`;
+      return `<div class="sale-watch-ledger-row sale-watch-sale" role="row" data-domain="${esc(row.domain)}" data-verdict="${esc(row.verdict)}"><span class="sale-watch-sale-name"><a class="sale-watch-name" href="https://${esc(row.domain)}/" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" aria-label="${esc(row.domain)}">${nameHtml(row.domain)}</a></span><span class="sale-watch-sale-now">${nowHtml(row)}</span><span class="sale-watch-sale-from" title="${esc(this._saleWatchWhy(row))}">${esc(row.origin || 'A seller')}</span><span class="sale-watch-sale-date" title="${esc(row.day)}">${esc(this._saleWatchDate(row.day))}</span>${evidence}</div>`;
     }).join('');
     const empty = rows.length ? '' : `<div class="sale-watch-empty">${words.length ? `No name with ${esc(wordList)} ${kind} in the past ${winDays} days.${winDays < 90 ? ' Try 90 days.' : ''}` : `No name ${kind} in the past ${winDays} days yet.`}</div>`;
     const note = (data.capped ? '<p class="sale-watch-sales-note">A word matched more than 5,000 names; the newest 5,000 are listed.</p>' : '')

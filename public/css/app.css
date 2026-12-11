@@ -1337,26 +1337,46 @@ button.sale-watch-chip { background: none; font-family: inherit; cursor: pointer
   .sale-watch-ledger-row button.sale-watch-ledger-evidence { min-height: 40px; margin-top: -6px; margin-bottom: -6px; }
 }
 
-/* Sale Watch: one list of sales. Name, length, date, what happened, evidence. */
+/* Sale Watch: one list of sales. Name, what it is now, where it sold from, when, evidence. */
 .sale-watch-toolbar .sale-watch-windows { padding: 0; }
-.sale-watch-sales-head, .sale-watch-ledger-row.sale-watch-sale { display: grid; grid-template-columns: minmax(0, 2.2fr) 64px 72px minmax(0, 3fr) 92px; align-items: baseline; gap: 2px 12px; padding: 8px 14px; }
+#sale-watch-panel { padding-top: clamp(16px, 2.2vw, 28px); --sw-pad-top: clamp(16px, 2.2vw, 28px); }
+#sale-watch-panel .sale-watch-hero h2 { font: 600 24px/1.1 var(--font-mono); letter-spacing: -.03em; }
+#sale-watch-panel .sale-watch-subtitle { margin-top: 4px; font-size: 14px; color: var(--text); opacity: .78; }
+#sale-watch-panel .sale-watch-toolbar { margin: 14px 0 6px; max-width: 1100px; }
+#sale-watch-panel .sale-watch-toolbar input { min-height: 40px; font-size: 15px; padding-left: 12px; }
+#sale-watch-panel .sale-watch-windows .btn { min-height: 40px; }
+#sale-watch-panel .sale-watch-daily { max-width: 1100px; }
+.sale-watch-sales-head, .sale-watch-ledger-row.sale-watch-sale { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 2.6fr) 150px 64px 28px; align-items: center; gap: 2px 16px; padding: 9px 12px; }
 .sale-watch-sales-head { position: sticky; top: 0; z-index: 2; background: var(--bg); border-bottom: 1px solid var(--border); color: var(--muted); font: 600 11px var(--font-sans); letter-spacing: .06em; text-transform: uppercase; }
 .sale-watch-sort { background: none; border: 0; padding: 0; color: inherit; font: inherit; letter-spacing: inherit; text-transform: inherit; text-align: left; cursor: pointer; min-height: 28px; }
 .sale-watch-sort[aria-pressed="true"] { color: var(--text); }
+.sale-watch-ledger-row.sale-watch-sale:hover { background: rgba(255, 255, 255, .025); }
 .sale-watch-sale .sale-watch-sale-name { min-width: 0; overflow-wrap: anywhere; }
-.sale-watch-sale .sale-watch-sale-length, .sale-watch-sale .sale-watch-sale-date { color: var(--text); font: 13px var(--font-mono); white-space: nowrap; }
-.sale-watch-sale .sale-watch-ledger-evidence { justify-self: end; margin-left: 0; }
+.sale-watch-sale a.sale-watch-name, .sale-watch-sale a.sale-watch-name:visited { color: #8df0c8; font: 700 15px var(--font-mono); }
+.sale-watch-sale .sale-watch-word { color: var(--muted); font-weight: 500; }
+.sale-watch-sale .sale-watch-ext { color: var(--muted); font-weight: 500; }
+.sale-watch-sale .sale-watch-sale-now { min-width: 0; font: 14px/1.35 var(--font-sans); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sale-watch-sale a.sale-watch-site, .sale-watch-sale a.sale-watch-site:visited, .sale-watch-sale span.sale-watch-site { color: var(--text); text-decoration: none; }
+.sale-watch-sale a.sale-watch-site:hover { text-decoration: underline; }
+.sale-watch-sale .sale-watch-nosite { color: var(--muted); }
+.sale-watch-sale .sale-watch-sale-from { color: var(--muted); font: 13px var(--font-sans); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sale-watch-sale .sale-watch-sale-date { color: var(--text); font: 13px var(--font-mono); white-space: nowrap; }
+.sale-watch-sale button.sale-watch-ledger-evidence { justify-self: end; margin-left: 0; min-width: 28px; font-size: 13px; }
+.sale-watch-sale button.sale-watch-ledger-evidence[aria-expanded="true"] { color: var(--text); transform: rotate(180deg); }
 .sale-watch-sale .sale-watch-evidence { grid-column: 1 / -1; }
 .sale-watch-sales-note { color: var(--muted); font: 12px var(--font-sans); padding: 8px 14px; }
+#sale-watch-panel .sale-watch-method { max-width: 1100px; margin-top: 18px; padding: 0 12px; border-left: 0; background: none; }
 @media (max-width: 640px) {
   .sale-watch-sales-head { grid-template-columns: minmax(0, 1fr) auto auto; padding: 8px 10px; }
   .sale-watch-sales-head span { display: none; }
-  .sale-watch-ledger-row.sale-watch-sale { grid-template-columns: minmax(0, 1fr) auto; padding: 10px; }
-  .sale-watch-sale .sale-watch-sale-name { grid-column: 1; }
+  .sale-watch-ledger-row.sale-watch-sale { grid-template-columns: minmax(0, 1fr) auto; padding: 12px 10px; gap: 4px 12px; }
+  .sale-watch-sale .sale-watch-sale-name { grid-column: 1; grid-row: 1; }
+  .sale-watch-sale a.sale-watch-name { font-size: 16px; }
   .sale-watch-sale .sale-watch-sale-date { grid-column: 2; grid-row: 1; text-align: right; }
-  .sale-watch-sale .sale-watch-sale-length { display: none; }
-  .sale-watch-sale .sale-watch-ledger-why { grid-column: 1; }
-  .sale-watch-sale .sale-watch-ledger-evidence { grid-column: 2; grid-row: 2; min-height: 40px; margin: 0; }
+  .sale-watch-sale .sale-watch-sale-now { grid-column: 1 / -1; grid-row: 2; white-space: normal; }
+  .sale-watch-sale .sale-watch-sale-from { grid-column: 1; grid-row: 3; }
+  .sale-watch-sale .sale-watch-sale-from::before { content: "Sold from "; }
+  .sale-watch-sale button.sale-watch-ledger-evidence { grid-column: 2; grid-row: 3; min-height: 32px; min-width: 44px; margin: 0; }
 }
 
 /* ── My names: new extensions of the owner's own labels (existing palette only) ── */
