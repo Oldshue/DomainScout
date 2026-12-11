@@ -694,10 +694,19 @@ function readLedgerDaily(db, query = {}) {
   const listing = require('./sale-watch-listing-sweep');
   // The marketplace a sold name left, named from the seller nameservers its candidate row keeps (one keyed read per sold row on the page).
   let sellerOf = null;
-  try { sellerOf = db.prepare("SELECT json_extract(evidence_json, '$.sellerNameservers') AS ns FROM sale_watch_candidates WHERE domain = ?"); } catch (_) { sellerOf = null; }
-  const originOf = domain => {
+  // The same read carries the site the buyer runs on it (title and address), so the page can say what the name became.
+  try { sellerOf = db.prepare("SELECT json_extract(evidence_json, '$.sellerNameservers') AS ns, json_extract(evidence_json, '$.buyerTitle') AS title, json_extract(evidence_json, '$.buyerUrl') AS url FROM sale_watch_candidates WHERE domain = ?"); } catch (_) { sellerOf = null; }
+  const originOf = (domain, row) => {
     if (!sellerOf) return null;
-    try { const hosts = JSON.parse((sellerOf.get(domain) || {}).ns || '[]'); return Array.isArray(hosts) && hosts.length ? require('./nameserver-classes').destinationLabel(hosts) : null; } catch (_) { return null; }
+    try {
+      const kept = sellerOf.get(domain) || {};
+      if (row && typeof kept.title === 'string' && kept.title.trim()) {
+        row.site = kept.title.replace(/\s+/g, ' ').trim().slice(0, 160);
+        if (typeof kept.url === 'string' && /^https?:\/\/[^\s"<>]+$/i.test(kept.url)) row.siteUrl = kept.url.slice(0, 300);
+      }
+      const hosts = JSON.parse(kept.ns || '[]');
+      return Array.isArray(hosts) && hosts.length ? require('./nameserver-classes').destinationLabel(hosts) : null;
+    } catch (_) { return null; }
   };
   let held = 0;
   for (const d of out.days) {
@@ -716,7 +725,7 @@ function readLedgerDaily(db, query = {}) {
       // The ledger is for sales nobody reported; a reported sale stored before that rule is never listed.
       if (row.classification === 'reported-sale') return false;
       const stored = versionOf.get(row.domain);
-      if (!stored || stored.version === current) { row.origin = originOf(row.domain); return true; }
+      if (!stored || stored.version === current) { row.origin = originOf(row.domain, row); return true; }
       held += 1;
       return false;
     });
