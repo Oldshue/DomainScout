@@ -38,6 +38,15 @@ test('Namecheap and Dynadot boards are scheduled without the opt-in heavy gate',
   assert.ok(ACTIVE_AUCTION_STREAMS.includes('dynadot-auction'));
 });
 
+test('agent and health routes treat every provider board as fail-closed and state lifecycle limits', () => {
+  assert.match(server, /isLargeProviderStream\(requestedStream\) && !isGoDaddyInventoryStream\(requestedStream\)/);
+  assert.match(server, /startProviderBoardRefresh\(requestedStream/);
+  assert.match(server, /separateInventory:?[\s\S]*registration-expiry/);
+  assert.match(server, /includedInventory: configured \? \['expired-auctions', 'user-auctions'\]/);
+  assert.match(server, /coverage: auctionInventoryCoverage\('namecheap-auction'\)/);
+  assert.match(server, /coverage: auctionInventoryCoverage\('dynadot-auction'\)/);
+});
+
 test('a successful venue refresh is logged and failures reach health', () => {
   const body = scrapeAll.slice(scrapeAll.indexOf('async function refreshProviderInventory'), scrapeAll.indexOf('async function refreshNamecheapInventory'));
   assert.match(body, /logRun\.run\(\{ stream, domains_found: manifest\.count, domains_new: 0, error: null \}\)/);

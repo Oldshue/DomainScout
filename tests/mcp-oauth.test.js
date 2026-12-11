@@ -135,8 +135,9 @@ test('an app connects by sign-in, reads through tools, and renews its token', as
     const rpc = async (token, body, extra = {}) => (await post(base + '/mcp', { jsonrpc: '2.0', ...body }, { authorization: 'Bearer ' + token, ...extra })).json();
     assert.equal((await rpc(tokens.access_token, { id: 1, method: 'initialize', params: {} })).result.serverInfo.name, 'DomainScout');
     assert.equal((await post(base + '/mcp', { jsonrpc: '2.0', method: 'notifications/initialized' }, { authorization: 'Bearer ' + tokens.access_token })).status, 202);
-    const listed = (await rpc(tokens.access_token, { id: 2, method: 'tools/list' })).result.tools.map(t => t.name);
-    assert.deepEqual(listed, ['flagged_names', 'describe_api', 'api_get']);
+    const listedTools = (await rpc(tokens.access_token, { id: 2, method: 'tools/list' })).result.tools;
+    assert.deepEqual(listedTools.map(t => t.name), ['flagged_names', 'describe_api', 'api_get']);
+    for (const tool of listedTools) assert.equal(tool.annotations?.readOnlyHint, true, `${tool.name} is declared read-only`);
     const flagged = JSON.parse((await rpc(tokens.access_token, { id: 3, method: 'tools/call', params: { name: 'flagged_names', arguments: {} } })).result.content[0].text);
     // A starred listing and a watched name both appear, by name, with where they are listed.
     assert.deepEqual(flagged.names, [

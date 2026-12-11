@@ -75,6 +75,19 @@ test('the one-call auction ranking leads the list, short, with the question it a
   assert.ok(JSON.stringify(first).length < 1200, 'the entry stays short');
 });
 
+test('venue health routes expose distinct freshness and lifecycle coverage', () => {
+  const namecheap = ENDPOINTS.find(endpoint => endpoint.path === '/api/namecheap-inventory');
+  const dynadot = ENDPOINTS.find(endpoint => endpoint.path === '/api/dynadot-inventory');
+  assert.ok(namecheap);
+  assert.ok(dynadot);
+  for (const endpoint of [namecheap, dynadot]) {
+    assert.match(endpoint.response, /verifiedAt/);
+    assert.match(endpoint.response, /lastAttempt/);
+    assert.match(endpoint.response, /available-to-register/);
+  }
+  assert.match(dynadot.response, /flagged-name-only/);
+});
+
 test('/api/domains follows and names its sort fields and own-extension filter', () => {
   const first = ENDPOINTS[1];
   assert.equal(first.path, '/api/domains');
