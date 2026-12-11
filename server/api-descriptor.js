@@ -57,6 +57,18 @@ const ENDPOINTS = [
     response: 'JSON stats object; includes cached/stale/statsUpdatedAt metadata and a live saved count.',
   },
   {
+    path: '/api/namecheap-inventory',
+    summary: 'Namecheap auction-board health and freshness, including the distinct venue row total, verified as-of time, current/stale state, and last refresh error.',
+    params: [],
+    response: 'JSON { venue, stream, running, coverage, inventory }. `inventory` carries status, current, serveable, count, generatedAt, verifiedAt, ageMs, maxAgeMs, reason and lastAttempt. `coverage` says this is the complete active-auction feed when current, that the feed does not distinguish registration expiry from auction lifecycle, and that pending-delete, registry drop and available-to-register inventory are separate DomainScout datasets.',
+  },
+  {
+    path: '/api/dynadot-inventory',
+    summary: 'Dynadot auction-board health and freshness, including the distinct venue row total, verified as-of time, configuration/coverage limits, and last refresh error.',
+    params: [],
+    response: 'JSON { venue, stream, running, coverage, inventory }. `inventory` carries status, current, serveable, count, generatedAt, verifiedAt, ageMs, maxAgeMs, reason and lastAttempt. `coverage` distinguishes the complete expired/user auction board from the paced flagged-name-only fallback, and states that registration expiry, pending-delete, registry drop and available-to-register inventory are separate DomainScout datasets.',
+  },
+  {
     path: '/api/name-research',
     summary: 'Unique base names matching a search term, ranked by cross-TLD registration count (zone index plus internal DB).',
     params: [
@@ -364,9 +376,9 @@ const ENDPOINTS = [
   },
   {
     path: '/api/health',
-    summary: 'Lightweight liveness check for the DomainScout web process.',
+    summary: 'Lightweight liveness check plus separate auction-venue health for GoDaddy, Namecheap and Dynadot.',
     params: [],
-    response: 'JSON liveness payload used for uptime/health monitoring.',
+    response: 'JSON liveness payload used for uptime/health monitoring. `auctionVenues.venues` reports each venue separately with board coverage, status, current, rows, lastSuccessAt, ageMinutes, maxAgeMinutes, reason, refreshing and lastAttempt; `auctionVenues.flaggedNameWatch` reports the paced Dynadot by-name fallback.',
   },
   {
     path: '/api/zone-tlds-batch',
@@ -557,6 +569,8 @@ const ASKS = {
   "/api/domains": "Everything listed at auction, in closeouts or expiring (GoDaddy, Namecheap, Dynadot), searched, filtered and sorted. Not for new registrations (use /api/universe/search) or sites that went live (use /api/public/live-sites).",
   "/api/live-keywords": "Keyword breakdown of the sites that went live on one day in one extension: the words in their names and on their pages, already counted. One call is the whole answer. Example: zone=ai",
   "/api/stats": "How many names each inventory stream holds right now.",
+  "/api/namecheap-inventory": "Whether the complete Namecheap auction board is current, how many rows it has, its true as-of time and its last refresh error.",
+  "/api/dynadot-inventory": "Whether the complete Dynadot auction board is configured and current, how many rows it has, its true as-of time and its coverage limits.",
   "/api/name-research": "Names containing a word, ranked by how many extensions each is registered in. Example: term=inference",
   "/api/tlds-check": "Which extensions one name is registered in. Example: baseName=openinference",
   "/api/tlds-lookup-full": "Which of every extension that exists one name is registered in (slower; may answer queued).",
@@ -588,7 +602,7 @@ const ASKS = {
   "/api/config-status": "Health of DomainScout's data sources.",
   "/api/agentforge/streams": "Each inventory stream with its counts, price range and dates.",
   "/api/market-sibling-scan": "Progress of the check for which auction names are also registered in another extension.",
-  "/api/health": "Whether DomainScout is up.",
+  "/api/health": "Whether DomainScout is up, with separate freshness and errors for each auction venue.",
   "/api/zone-tlds-batch": "Which extensions up to 500 names are registered in, in one request.",
   "/api/dns-taken-batch": "Live check of whether given domains are registered.",
   "/api/public/live-sites": "Which sites went live recently (newly launched websites), newest first; search by any text or by name only. Example: q=compute&in=name&window=2d. For a keyword breakdown or what they are about, use /api/live-keywords instead."

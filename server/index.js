@@ -3979,6 +3979,44 @@ function namecheapInventoryHealth() {
   return largeProviderSnapshotHealth('namecheap-auction');
 }
 
+function auctionInventoryCoverage(stream) {
+  const separateInventory = [
+    'registration-expiry',
+    'pending-delete',
+    'registry-drop',
+    'available-to-register',
+  ];
+  if (stream === 'namecheap-auction') {
+    return {
+      board: 'complete-when-current',
+      configured: true,
+      includedInventory: ['active-auction-listings'],
+      lifecycleDetail: 'The official feed does not identify whether an auction originated from an expired registration.',
+      separateInventory,
+      fallback: null,
+    };
+  }
+  if (stream === 'dynadot-auction') {
+    const configured = dynadotBoardConfigured();
+    return {
+      board: configured ? 'complete-when-current' : 'not-configured',
+      configured,
+      includedInventory: configured ? ['expired-auctions', 'user-auctions'] : [],
+      lifecycleDetail: 'Expired auctions and user auctions are auction listings; they are not registration expiry, pending-delete, drop, or availability observations.',
+      separateInventory,
+      fallback: configured ? null : {
+        kind: 'flagged-names-only',
+        everyMinutes: 20,
+        checked: savedListingWatch.checked,
+        lastRunAt: savedListingWatch.lastRunAt,
+        lastOkAt: savedListingWatch.lastOkAt,
+        error: savedListingWatch.error,
+      },
+    };
+  }
+  return null;
+}
+
 function agentDomainPickFilters(req, stream) {
   const conditions = [activeAuctionWhere()];
   const params = {};
@@ -6613,15 +6651,16 @@ app.get('/api/agentforge/domain-candidates', async (req, res) => {
         });
       }
     }
-    if (requestedStream === 'namecheap-auction') {
-      const inventoryHealth = namecheapInventoryHealth();
+    if (isLargeProviderStream(requestedStream) && !isGoDaddyInventoryStream(requestedStream)) {
+      const inventoryHealth = largeProviderSnapshotHealth(requestedStream);
       if (!inventoryHealth.serveable) {
-        startScrapeWorker('namecheap-agent-current-inventory', { namecheapOnly: true });
+        startProviderBoardRefresh(requestedStream, `${requestedStream}-agent-current-inventory`);
         return res.status(503).json({
           error: 'inventory-not-current',
-          message: 'Agent access is fail-closed until a complete current Namecheap snapshot is available.',
+          message: 'Agent access is fail-closed until a complete current provider snapshot is available.',
           stream: requestedStream,
           inventoryHealth,
+          coverage: auctionInventoryCoverage(requestedStream),
         });
       }
     }
@@ -6833,7 +6872,10 @@ async function refreshExpiredAvailability(req, res) {
     try {
       const allCooldowns = getAvailabilityCooldowns();
       const cooldowns = scopedCooldowns(allCooldowns, scopedTlds);
-      const previewRows = await require('./db-jobs').runDbJob('availability-preview', { args: options, timeoutMs: 120000 });
+      const previewJob = await require('./db-jobs').runDbJob('availability-preview', { args: options, timeoutMs: 120000 });
+      if (!previewJob.ok) throw new Error(previewJob.error || 'availability preview failed');
+      if (!Array.isArray(previewJob.result)) throw new Error('availability preview returned an invalid result');
+      const previewRows = previewJob.result;
       const previewLimit = options.limit || null;
       duePreview = {
         limit: previewLimit,
@@ -7035,7 +7077,13 @@ app.get('/api/namecheap-inventory', (_req, res) => {
   if (!inventory.current && !running) {
     startScrapeWorker('namecheap-health-current-inventory', { namecheapOnly: true });
   }
-  res.json({ running, inventory });
+  res.json({
+    venue: 'namecheap',
+    stream: 'namecheap-auction',
+    running,
+    coverage: auctionInventoryCoverage('namecheap-auction'),
+    inventory,
+  });
 });
 
 app.get('/api/dynadot-inventory', (_req, res) => {
@@ -7044,7 +7092,13 @@ app.get('/api/dynadot-inventory', (_req, res) => {
   if (!inventory.current && !running && dynadotBoardConfigured()) {
     startScrapeWorker('dynadot-health-current-inventory', { dynadotOnly: true });
   }
-  res.json({ running, inventory });
+  res.json({
+    venue: 'dynadot',
+    stream: 'dynadot-auction',
+    running,
+    coverage: auctionInventoryCoverage('dynadot-auction'),
+    inventory,
+  });
 });
 
 app.get('/api/tld-accuracy-status', (_req, res) => {

@@ -68,6 +68,8 @@ test('the refresh route previews due names in a database job, never on the reque
   assert.ok(start > 0);
   const body = source.slice(start, source.indexOf('\n}\n', start));
   assert.match(body, /runDbJob\('availability-preview', \{ args: options/);
+  assert.match(body, /if \(!previewJob\.ok\) throw new Error/);
+  assert.match(body, /const previewRows = previewJob\.result/);
   assert.doesNotMatch(body, /[^.]selectAvailabilityCandidates\(/);
 });
 

@@ -26,6 +26,7 @@ const REFRESH_GRACE_MS = 10 * 60 * 1000;
 const MAX_CLIENTS = 500;
 const MAX_RESULT_CHARS = 120000;
 const PROTOCOL = '2025-06-18';
+const READ_ONLY_ANNOTATIONS = Object.freeze({ readOnlyHint: true });
 
 const hash = value => crypto.createHash('sha256').update(String(value)).digest('hex');
 const random = bytes => crypto.randomBytes(bytes).toString('base64url');
@@ -60,11 +61,13 @@ const TOOLS = [
     name: 'flagged_names',
     description: 'The domain names the owner is watching (the eye) or has starred, each with every place it is listed for auction or sale right now (venue, when the listing ends, its address) and whether it is at auction now. Prices and bids are left out so the result stays still; read them with api_get when you need them. The result changes only when a listing does (a name goes to auction, its price or bids move, it ends), so it is the thing to watch to catch a flagged name the moment it is listed.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: READ_ONLY_ANNOTATIONS,
   },
   {
     name: 'describe_api',
     description: 'Lists every read-only DomainScout data route in one line each: auctions ranked by extensions taken, newly live sites and their keywords, registrations, sales, trends and more. Pass route to get one route in full. Read this before using api_get.',
     inputSchema: { type: 'object', properties: { route: { type: 'string', description: 'Optional. One route, such as /api/auction-top, to describe in full.' } }, additionalProperties: false },
+    annotations: READ_ONLY_ANNOTATIONS,
   },
   {
     name: 'api_get',
@@ -78,6 +81,7 @@ const TOOLS = [
       required: ['path'],
       additionalProperties: false,
     },
+    annotations: READ_ONLY_ANNOTATIONS,
   },
 ];
 
