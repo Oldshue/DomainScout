@@ -23,7 +23,7 @@ const ENDPOINTS = [
   },
   {
     path: '/api/domains',
-    summary: 'Paged, filterable, sortable domain search across all streams (the core research grid). Example, GoDaddy auction .com names also registered in .ai, most extensions taken first, top 10: stream=godaddy-auction&tld=.com&takenIn=.ai&sortField=tlds_taken&sortDir=DESC&limit=10&fields=domain,tlds_taken,auction_price,bid_count,auction_end (fields works through api_get and keeps only those row keys). When takenIn is used, read `siblingCoverage` in the answer: complete=false means the list is only a lower bound',
+    summary: 'Paged, filterable, sortable domain search (the core research grid). For a current provider board, always set stream to one venue (`godaddy-auction`, `namecheap-auction`, or `dynadot-auction`) and make one paged query per venue; omitted stream/`all` is the materialized database view, not a union or completeness claim over the snapshot-authoritative provider boards. Example, GoDaddy auction .com names also registered in .ai, most extensions taken first, top 10: stream=godaddy-auction&tld=.com&takenIn=.ai&sortField=tlds_taken&sortDir=DESC&limit=10&fields=domain,tlds_taken,auction_price,bid_count,auction_end (fields works through api_get and keeps only those row keys). When takenIn is used, read `siblingCoverage` in the answer: complete=false means the list is only a lower bound',
     params: [
       { name: 'stream', type: 'string', required: false, description: 'Restrict results to a named inventory stream (e.g. godaddy-auction, godaddy-closeout, namecheap-auction, dynadot-auction, or a virtual _expiringNN/_expiredNN stream).' },
       { name: 'tld', type: 'string', required: false, description: 'Keep only names whose own extension is in this comma-separated list (leading dot optional). `tld=.com` returns .com names only; `tld=.com,.ai` returns both. Omit or `all` for every extension.' },
@@ -566,7 +566,7 @@ function llmsText(baseUrl) {
 // data did not exist.
 const ASKS = {
   "/api/auction-top": "Top names at auction by extensions taken. Example: venue=namecheap&tld=ai&when=tomorrow",
-  "/api/domains": "Everything listed at auction, in closeouts or expiring (GoDaddy, Namecheap, Dynadot), searched, filtered and sorted. Not for new registrations (use /api/universe/search) or sites that went live (use /api/public/live-sites).",
+  "/api/domains": "Paged auction, closeout or expiry search. For current auction-board coverage, set stream and query each venue separately; omitted stream/all is not a complete union. New registrations use /api/universe/search.",
   "/api/live-keywords": "Keyword breakdown of the sites that went live on one day in one extension: the words in their names and on their pages, already counted. One call is the whole answer. Example: zone=ai",
   "/api/stats": "How many names each inventory stream holds right now.",
   "/api/namecheap-inventory": "Whether the complete Namecheap auction board is current, how many rows it has, its true as-of time and its last refresh error.",
