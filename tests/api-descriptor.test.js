@@ -91,6 +91,8 @@ test('venue health routes expose distinct freshness and lifecycle coverage', () 
 test('/api/domains follows and names its sort fields and own-extension filter', () => {
   const first = ENDPOINTS[1];
   assert.equal(first.path, '/api/domains');
+  assert.match(first.summary, /one paged query per venue/);
+  assert.match(first.summary, /not a union or completeness claim/);
   const param = name => first.params.find(p => p.name === name);
   assert.match(param('tld').description, /tld=\.com/);
   const source = require('node:fs').readFileSync(require('node:path').join(__dirname, '../server/index.js'), 'utf8');
