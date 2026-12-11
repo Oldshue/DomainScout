@@ -26,6 +26,21 @@ test('a discovery file larger than the injected string limit streams every eleme
   fs.rmSync(dir, { recursive: true });
 });
 
+test('a section the caller did not ask for is walked past, whatever its size', () => {
+  const dir = tmp(), file = path.join(dir, 'd.json');
+  const doc = { generatedAt: '2026-12-10T00:00:00Z', entries: [entry(1), entry(2)], movementHistory: Array.from({ length: 300 }, (_, i) => entry(i, { blob: 'x'.repeat(3000) })), retiredEntries: [entry(9)], mode: 'public' };
+  fs.writeFileSync(file, JSON.stringify(doc, null, 1));
+  for (const chunkBytes of [64, 97, 1 << 20]) {
+    const seen = [];
+    // The limit is smaller than one movementHistory element and far smaller than the section.
+    const read = readDiscovery(file, { sections: ['entries', 'retiredEntries'], maxValueBytes: 1000, chunkBytes });
+    streamDiscoveryFile(file, { sections: ['entries', 'retiredEntries'], maxValueBytes: 1000, chunkBytes, onItem: (s, item) => seen.push(s + ':' + item.domain) });
+    assert.deepEqual(read, { generatedAt: doc.generatedAt, entries: doc.entries, retiredEntries: doc.retiredEntries, mode: 'public' });
+    assert.deepEqual(seen, ['entries:name1.example', 'entries:name2.example', 'retiredEntries:name9.example']);
+  }
+  fs.rmSync(dir, { recursive: true });
+});
+
 test('only a single element over the limit is rejected, with a typed error', () => {
   const dir = tmp(), file = path.join(dir, 'd.json');
   fs.writeFileSync(file, JSON.stringify({ entries: [entry(1), entry(2, { blob: 'x'.repeat(5000) })] }));
