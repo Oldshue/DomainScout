@@ -56,6 +56,11 @@ const isWs = b => b === 0x20 || b === 0x0a || b === 0x0d || b === 0x09;
  * in `sections` and onItem(section, value, index) for every element of a
  * top-level array named in `sections`. Synchronous and chunked (fs.readSync);
  * memory is bounded by the largest single element, never by the file.
+ * A known corpus section (STREAMED_SECTIONS) the caller did not ask for is
+ * walked element by element and dropped without being held or parsed, so a
+ * reader that wants two sections is never bound by the size of the others
+ * (2026-12-10: movementHistory passed the V8 string length and a reader that
+ * never used it failed every wave).
  * Returns { exists:false } for a missing file, else { exists:true, bytes, items }.
  * Throws DiscoveryReadError for malformed/truncated input or an element over
  * maxValueBytes; I/O errors other than ENOENT propagate.
@@ -70,6 +75,8 @@ function streamDiscoveryFile(file, {
     throw error;
   }
   const streamed = new Set(sections);
+  const unread = new Set(STREAMED_SECTIONS.filter(name => !streamed.has(name)));
+  let discard = false;
   const limit = Math.max(1, Math.floor(Number(maxValueBytes) || V8_MAX_STRING_LENGTH));
   const buffer = Buffer.allocUnsafe(Math.max(64, Math.floor(chunkBytes)));
   let mode = 'start';
@@ -83,9 +90,10 @@ function streamDiscoveryFile(file, {
   let offset = 0;
 
   const fail = msg => { throw new DiscoveryReadError(`${msg} at byte ${offset} of ${path.basename(file)}`); };
-  const grow = n => { partBytes += n; if (partBytes > limit) throw new DiscoveryReadError(`discovery value in ${section || key || 'document'} exceeds ${limit} bytes at byte ${offset}`, 'EDISCOVERYVALUETOOLARGE'); };
+  const grow = n => { if (discard) return; partBytes += n; if (partBytes > limit) throw new DiscoveryReadError(`discovery value in ${section || key || 'document'} exceeds ${limit} bytes at byte ${offset}`, 'EDISCOVERYVALUETOOLARGE'); };
   const beginCapture = i => { parts = []; partBytes = 0; capStart = i; };
   const finishCapture = (chunk, endExclusive) => {
+    if (discard) { capStart = -1; parts = []; partBytes = 0; return undefined; }
     if (capStart >= 0 && endExclusive > capStart) { grow(endExclusive - capStart); parts.push(Buffer.from(chunk.subarray(capStart, endExclusive))); }
     capStart = -1;
     const text = Buffer.concat(parts, partBytes).toString('utf8');
@@ -95,6 +103,7 @@ function streamDiscoveryFile(file, {
   const dispatch = value => {
     if (target === 'key') { key = value; if (typeof key !== 'string') fail('non-string key'); mode = 'colon'; }
     else if (target === 'field') { onField(key, value); mode = 'key'; }
+    else if (discard) mode = 'arr';
     else { onItem(section, value, itemIndex++); items += 1; mode = 'arr'; }
   };
 
@@ -125,12 +134,13 @@ function streamDiscoveryFile(file, {
             continue;
           case 'value':
             if (isWs(b)) continue;
-            if (b === B_ARR_OPEN && streamed.has(key)) { section = key; itemIndex = 0; mode = 'arr'; onSection(key); continue; }
+            if (b === B_ARR_OPEN && streamed.has(key)) { section = key; itemIndex = 0; discard = false; mode = 'arr'; onSection(key); continue; }
+            if (b === B_ARR_OPEN && unread.has(key)) { section = key; itemIndex = 0; discard = true; mode = 'arr'; continue; }
             target = 'field'; section = null;
             break; // fall through to capture start below
           case 'arr':
             if (isWs(b) || b === B_COMMA) continue;
-            if (b === B_ARR_CLOSE) { mode = 'key'; section = null; continue; }
+            if (b === B_ARR_CLOSE) { mode = 'key'; section = null; discard = false; continue; }
             target = 'item';
             break;
           case 'done':
@@ -167,7 +177,8 @@ function streamDiscoveryFile(file, {
         else scalar = true;
         mode = 'cap';
       }
-      if (mode === 'cap' && capStart >= 0) { grow(n - capStart); parts.push(Buffer.from(chunk.subarray(capStart, n))); capStart = 0; }
+      if (mode === 'cap' && discard) capStart = 0;
+      else if (mode === 'cap' && capStart >= 0) { grow(n - capStart); parts.push(Buffer.from(chunk.subarray(capStart, n))); capStart = 0; }
       else if (mode === 'cap') capStart = 0;
     }
   } finally {
