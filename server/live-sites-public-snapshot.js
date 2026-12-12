@@ -191,9 +191,20 @@ async function readRange(file, from, to) {
   } finally { await handle.close(); }
 }
 
-function gunzip(buffer) {
-  if (!buffer.length) return Promise.resolve(Buffer.alloc(0));
-  return new Promise((resolve, reject) => zlib.gunzip(buffer, (error, value) => (error ? reject(error) : resolve(value))));
+// Inflate directly into the scan threads' final buffer. zlib.gunzip otherwise
+// retains output chunks, a concatenated buffer and the shared copy at once.
+async function inflateText(packed, length) {
+  const lower = Buffer.from(new SharedArrayBuffer(length));
+  if (!packed.length && !length) return lower;
+  const stream = zlib.createGunzip({ chunkSize: 256 * 1024 });
+  stream.end(packed);
+  let offset = 0;
+  for await (const chunk of stream) {
+    if (offset + chunk.length > length) throw new Error('reader snapshot text exceeds its index');
+    offset += chunk.copy(lower, offset);
+  }
+  if (offset !== length) throw new Error('reader snapshot text is shorter than its index');
+  return lower;
 }
 
 /**
@@ -201,17 +212,12 @@ function gunzip(buffer) {
  * load), as one segment: the searchable text, the public lines, and where
  * each row's parts start.
  */
-async function loadSegment(dir, source, from = null) {
+async function loadSegment(dir, source, from = null, { deferText = false } = {}) {
   const start = from || { rows: 0, index: 0, public: 0, lower: 0, body: 0 };
-  const [index, publicBytes, packed] = await Promise.all([
+  const [index, publicBytes] = await Promise.all([
     readRange(partPath(dir, source, 'index'), start.index, source.index),
     readRange(partPath(dir, source, 'public'), start.public, source.public),
-    readRange(partPath(dir, source, 'lower'), start.lower, source.lower),
   ]);
-  // The text and its row starts live in shared memory so scan threads read them in place.
-  const inflated = await gunzip(packed);
-  const lower = Buffer.from(new SharedArrayBuffer(inflated.length));
-  inflated.copy(lower);
   const count = source.rows - start.rows;
   if (index.length !== count * RECORD_BYTES) throw new Error('reader snapshot index does not match its manifest');
   const rids = new Float64Array(count), lowerStart = new Uint32Array(new SharedArrayBuffer(4 * (count + 1))), publicStart = new Uint32Array(count + 1), bodyStart = new Float64Array(count + 1);
@@ -223,8 +229,19 @@ async function loadSegment(dir, source, from = null) {
     lowerAt += index.readUInt32LE(at + 16) + 1; publicAt += index.readUInt32LE(at + 20); bodyAt += index.readUInt32LE(at + 24);
   }
   lowerStart[count] = lowerAt; publicStart[count] = publicAt; bodyStart[count] = bodyAt;
-  if (lowerAt !== lower.length || publicAt !== publicBytes.length || bodyAt !== source.body) throw new Error('reader snapshot rows do not match its manifest');
-  return { count, rids, lower, lowerStart, public: publicBytes, publicStart, bodyStart, bodyFile: partPath(dir, source, 'body') };
+  if (lowerAt > 0xffffffff || publicAt !== publicBytes.length || bodyAt !== source.body) throw new Error('reader snapshot rows do not match its manifest');
+  const segment = { count, rids, lower: null, lowerStart, public: publicBytes, publicStart, bodyStart,
+    bodyFile: partPath(dir, source, 'body'), textFile: partPath(dir, source, 'lower'),
+    textFrom: start.lower, textTo: source.lower };
+  if (!deferText) await loadText(segment);
+  return segment;
+}
+
+// Each append starts a gzip member. Keep its certified byte range so a later
+// search never reads a concurrent append or the tail of an interrupted write.
+async function loadText(segment) {
+  const packed = await readRange(segment.textFile, segment.textFrom, segment.textTo);
+  segment.lower = await inflateText(packed, segment.lowerStart[segment.count]);
 }
 
 /** Row numbers in [from, to) of the segment whose searchable text contains `needle`. */
@@ -262,4 +279,4 @@ function segmentPieces(segment, bytes) {
   return pieces;
 }
 
-module.exports = { DIR, SCHEMA, RECORD_BYTES, ROW_END, snapshotDir, readManifest, activeSources, syncSnapshot, removeSnapshot, snapshotFiles, loadSegment, scanSegment, segmentPieces, readRange };
+module.exports = { DIR, SCHEMA, RECORD_BYTES, ROW_END, snapshotDir, readManifest, activeSources, syncSnapshot, removeSnapshot, snapshotFiles, loadSegment, loadText, scanSegment, segmentPieces, readRange };

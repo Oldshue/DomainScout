@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const { openStore, dbPath, SCHEMA, asciiMasks } = require('./live-sites-public-store');
 const { Worker } = require('node:worker_threads');
-const { snapshotDir, snapshotFiles, readManifest, activeSources, loadSegment, scanSegment, segmentPieces } = require('./live-sites-public-snapshot');
+const { snapshotDir, snapshotFiles, readManifest, activeSources, loadSegment, loadText, scanSegment, segmentPieces } = require('./live-sites-public-snapshot');
 const { releaseOwnFileCache } = require('./file-cache-advice');
 
 function makeSnippet(text, at, len) {
@@ -58,6 +58,18 @@ const MAX_DAYS = 14, MAX_VIEWS = 4, MAX_RESULTS = 12, MAX_LOOKUPS = 32, TERM_BAT
 const dayStates = new Map(), views = new Map(), results = new Map(), lookups = new Map();
 let nextVersion = 1;
 const stats = { dayBuilds: 0, dayAdvances: 0, viewBuilds: 0, resultBuilds: 0, resultHits: 0 };
+
+// Views and results contain entries pointing back to entire text segments.
+// Once a day changes version these keys can never hit again. Evict them now
+// instead of letting a quiet search pin yesterday's buffers indefinitely.
+function forgetDay(day) {
+  const prefix = day + '@';
+  for (const cache of [views, results, lookups]) {
+    for (const key of cache.keys()) {
+      if (key.split('\u0000', 1)[0].split(',').some(part => part.startsWith(prefix))) cache.delete(key);
+    }
+  }
+}
 
 function remember(cache, key, value, max) {
   cache.delete(key); cache.set(key, value);
@@ -137,6 +149,7 @@ function advanceDayState(db, day, file, active) {
   state.all.sort(compareEntries);
   // A title repeated 8+ times among a day's rows is a kit and is not published.
   state.good = state.all.filter(entry => entry.t.n < 8);
+  forgetDay(day);
   state.version = nextVersion++;
   remember(dayStates, day, state, MAX_DAYS);
   return { state, built: true };
@@ -203,19 +216,24 @@ function pumpScans() {
   }
 }
 async function scanMemory(state, value) {
-  const needle = Buffer.from(value, 'utf8'), rows = new Set(), pending = [];
+  // A common term can match nearly every row. One bit per segment row
+  // avoids retaining a large Set of boxed ids for each cached search.
+  const needle = Buffer.from(value, 'utf8'), hits = new WeakMap(), pending = [];
   for (const segment of state.segments) {
-    const inline = (from, to) => scanSegment(segment, needle, row => rows.add(segment.rids[row]), from, to);
+    const bits = new Uint8Array(Math.ceil(segment.count / 8));
+    hits.set(segment, bits);
+    const mark = row => { bits[row >>> 3] |= 1 << (row & 7); };
+    const inline = (from, to) => scanSegment(segment, needle, mark, from, to);
     if (scanPool.broken || segment.lower.length <= INLINE_BYTES) { inline(0, segment.count); continue; }
     for (const [from, to] of segmentPieces(segment, PIECE_BYTES)) {
       pending.push(new Promise(resolve => {
         scanPool.queue.push({ resolve, message: { id: scanPool.nextId++, lower: segment.lower.buffer, lowerStart: segment.lowerStart.buffer, count: segment.count, needle, from, to } });
-      }).then(found => { if (found) for (const row of found) rows.add(segment.rids[row]); else inline(from, to); }));
+      }).then(found => { if (found) for (const row of found) mark(row); else inline(from, to); }));
     }
   }
   pumpScans();
   await Promise.all(pending);
-  return rows;
+  return { has: entry => !!(hits.get(entry.segment)?.[entry.row >>> 3] & (1 << (entry.row & 7))) };
 }
 
 function matchingRows(opened, value, onProgress = null) {
@@ -302,7 +320,8 @@ async function resultFor(opened, view, q, exclude, onProgress = null, nameOnly =
     if (q || exclude) {
       const [wanted, unwanted] = await Promise.all(found[index]);
       shortSearchReady = shortSearchReady && (wanted?.ready ?? true) && (unwanted?.ready ?? true);
-      matches = matches.filter(entry => (nameOnly ? entry.domain.toLowerCase().includes(q) : (!wanted || wanted.rows.has(entry.rid))) && !(unwanted && unwanted.rows.has(entry.rid)));
+      const hit = (lookup, entry) => lookup.rows.has(value.memory ? entry : entry.rid);
+      matches = matches.filter(entry => (nameOnly ? entry.domain.toLowerCase().includes(q) : (!wanted || hit(wanted, entry))) && !(unwanted && hit(unwanted, entry)));
     }
     const dayZones = new Map();
     for (const entry of matches) dayZones.set(entry.zone, (dayZones.get(entry.zone) || 0) + 1);
@@ -342,9 +361,9 @@ function freshnessFor(value, shortSearchReady) {
 
 // ── Days held in memory ─────────────────────────────────────────────────────
 // The store's writer keeps a flat reader snapshot beside each day's store. A
-// day with a snapshot is loaded whole (a few sequential reads) and from then
-// on is searched and paged from memory; only snippets read the disk, one small
-// read per row. A day without one yet is read from the store as above.
+// day with a snapshot loads public rows first, then searchable text on
+// demand. Snippets use one small read per row. Without a snapshot the
+// reader uses the store as above.
 const MEMORY_DAYS = Number.isFinite(Number(process.env.DOMAINSCOUT_LIVE_FEED_MEMORY_DAYS)) && process.env.DOMAINSCOUT_LIVE_FEED_MEMORY_DAYS !== ''
   ? Math.max(0, Math.trunc(Number(process.env.DOMAINSCOUT_LIVE_FEED_MEMORY_DAYS))) : 7;
 // A day's rows cost heap (one entry a row) as well as its text. Days are held
@@ -373,8 +392,7 @@ function memoryDaysOf(universeDir, days) {
 }
 const MARK = ['rows', 'index', 'public', 'lower', 'body'];
 
-// Inflating a source briefly holds two copies of its text. Two at a time keeps
-// a cold start's peak small; requests are served newest day first.
+// Limit simultaneous packed inputs and shared buffers during a cold start.
 const loadGate = { running: 0, waiting: [] };
 async function gated(task) {
   if (loadGate.running >= 2) await new Promise(resolve => loadGate.waiting.push(resolve));
@@ -396,7 +414,7 @@ async function advanceMemoryState(day, dir, manifest) {
   const started = Date.now();
   const loaded = await Promise.all(manifest.sources.map(source => {
     const held = state.sources.get(source.name) || null;
-    return source.rows > (held?.rows || 0) ? gated(() => loadSegment(dir, source, held)) : null;
+    return source.rows > (held?.rows || 0) ? gated(() => loadSegment(dir, source, held, { deferText: true })) : null;
   }));
   if (fresh) stats.dayBuilds += 1; else stats.dayAdvances += 1;
   manifest.sources.forEach((source, at) => {
@@ -426,25 +444,59 @@ async function advanceMemoryState(day, dir, manifest) {
   });
   state.all.sort(compareEntries);
   state.good = state.all.filter(entry => entry.t.n < 8);
+  forgetDay(day);
   state.version = nextVersion++;
   memoryStates.set(day, state);
   // Hold the newest days only; an older day falls back to the store.
   let heldRows = 0;
   [...memoryStates.keys()].sort().reverse().forEach((held, at) => {
     heldRows += memoryStates.get(held).all.length;
-    if (at > MEMORY_DAYS || (at > 0 && heldRows > MEMORY_ROWS)) memoryStates.delete(held);
+    if (at >= MEMORY_DAYS || (at > 0 && heldRows > MEMORY_ROWS)) {
+      memoryStates.delete(held);
+      forgetDay(held);
+    }
   });
   if (fresh) {
     releaseOwnFileCache(snapshotFiles(path.dirname(dir))).catch(() => {});
-    const megabytes = Math.round(state.segments.reduce((sum, segment) => sum + segment.lower.length, 0) / 1048576);
-    process.send?.({ log: `reader holds ${day} in memory: ${state.all.length} rows, ${megabytes} MB of text, loaded in ${Date.now() - started} ms` });
+    process.send?.({ log: `reader holds ${day} in memory: ${state.all.length} rows, loaded in ${Date.now() - started} ms` });
   }
   return { state, built: true };
 }
 
-function memoryState(day, dir, manifest) {
+// Browsing, pagination without a query and name-only searches need only
+// public rows. Keep the much larger full-text buffers hot across a search
+// session, then let them go without discarding the week or cached matches.
+const textIdleMs = 15 * 60_000;
+let activeSearches = 0;
+function releaseIdleText() {
+  if (activeSearches) return;
+  for (const state of memoryStates.values()) {
+    if (!state.lastSearch || Date.now() - state.lastSearch < textIdleMs) continue;
+    state.lastSearch = null;
+    for (const segment of state.segments) segment.lower = null;
+  }
+}
+setInterval(releaseIdleText, 60_000).unref();
+
+function memoryState(day, dir, manifest, search = false) {
   // One load per day at a time; a later caller sees the earlier one's result.
-  const next = (memoryLoads.get(day) || Promise.resolve()).catch(() => {}).then(() => advanceMemoryState(day, dir, manifest));
+  const next = (memoryLoads.get(day) || Promise.resolve()).catch(() => {}).then(async () => {
+    const result = await advanceMemoryState(day, dir, manifest);
+    if (search) {
+      const { state } = result;
+      state.lastSearch = Date.now();
+      const cold = state.segments.filter(segment => !segment.lower);
+      if (cold.length) {
+        await Promise.all(cold.map(segment => gated(() => loadText(segment))));
+        // The snapshot writer already releases small incremental appends.
+        if (cold.some(segment => segment.lower.length > INLINE_BYTES)) {
+          releaseOwnFileCache(cold.map(segment => segment.textFile)).catch(() => {});
+        }
+        result.built = true;
+      }
+    }
+    return result;
+  });
   memoryLoads.set(day, next);
   return next.finally(() => { if (memoryLoads.get(day) === next) memoryLoads.delete(day); });
 }
@@ -468,7 +520,7 @@ function storeDiverged(universeDir, day, manifest) {
   } finally { db.close(); }
 }
 
-async function prepareDay(universeDir, day, eligible) {
+async function prepareDay(universeDir, day, eligible, search) {
   if (eligible) {
     const file = dbPath(universeDir, day), dir = snapshotDir(path.dirname(file));
     for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -482,7 +534,7 @@ async function prepareDay(universeDir, day, eligible) {
         return value && { ...value, snapshotLag: true };
       }
       try {
-        const { state, built } = await memoryState(day, dir, manifest);
+        const { state, built } = await memoryState(day, dir, manifest, search);
         dayStates.delete(day); // the store-read copy of this day is no longer needed
         return { day, memory: true, file, state, built, sources };
       } catch { /* the writer replaced a source mid-read: look again, then use the store */ }
@@ -515,9 +567,11 @@ async function readBodies(wanted) {
 async function run({ universeDir, days, q = '', exclude = '', zone = '', cursor = null, limit = 50, nameOnly = false }, { onProgress = null } = {}) {
   const opened = [], stores = [];
   let missing = 0;
+  const search = !!(exclude || (q && !nameOnly));
+  if (search) activeSearches += 1;
   try {
     const inMemory = memoryDaysOf(universeDir, days);
-    const prepared = await Promise.all(days.map(day => prepareDay(universeDir, day, inMemory.has(day)).then(value => {
+    const prepared = await Promise.all(days.map(day => prepareDay(universeDir, day, inMemory.has(day), search).then(value => {
       if (value?.db) stores.push(value.db);
       // A cold reader loads one day at a time, and a new search looks each day
       // up in turn; say so after each, so a first read of a long window is
@@ -562,7 +616,10 @@ async function run({ universeDir, days, q = '', exclude = '', zone = '', cursor 
     });
     return { items, total, more, last: items.at(-1) || null, missing, sourceStatus, zones: result.zones,
       snapshotLag: opened.some(value => value.snapshotLag) };
-  } finally { for (const db of stores) db.close(); }
+  } finally {
+    if (search) activeSearches -= 1;
+    for (const db of stores) db.close();
+  }
 }
 
 /** Load the given days ahead of any request for them. Never competes with a query for the reader's turn. */
@@ -574,7 +631,12 @@ async function warm({ universeDir, days = [] }) {
 }
 
 process.on('message', async message => {
-  if (message?.type === 'warm') { warm(message.payload).catch(() => {}); return; }
+  if (message?.type === 'warm') {
+    // A warm-up must not append a cold segment between preparing a search
+    // and scanning its days. The query itself is already warming the reader.
+    if (!activeSearches) warm(message.payload).catch(() => {});
+    return;
+  }
   if (!message || message.type !== 'query') return;
   try { process.send?.({ id: message.id, ok: true, value: await run(message.payload, { onProgress: () => process.send?.({ id: message.id, progress: true }) }) }); }
   catch (error) { process.send?.({ id: message.id, ok: false, error: error.message }); }
