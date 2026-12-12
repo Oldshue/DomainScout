@@ -197,6 +197,7 @@ function scanThread() {
     scanPool.idle.push(thread); job?.resolve(rows); pumpScans();
   });
   const fail = () => {
+    if (!scanPool.threads.includes(thread)) return; // deliberately retired while idle
     // Without its threads the reader scans on its own; slower, never wrong.
     scanPool.broken = true;
     for (const job of [...scanPool.jobs.values(), ...scanPool.queue]) job.resolve(null);
@@ -470,10 +471,25 @@ const textIdleMs = 15 * 60_000;
 let activeSearches = 0;
 function releaseIdleText() {
   if (activeSearches) return;
+  let released = 0;
   for (const state of memoryStates.values()) {
     if (!state.lastSearch || Date.now() - state.lastSearch < textIdleMs) continue;
     state.lastSearch = null;
-    for (const segment of state.segments) segment.lower = null;
+    for (const segment of state.segments) {
+      released += segment.lower?.length || 0;
+      segment.lower = null;
+    }
+  }
+  // A quiet reader may not allocate enough to trigger GC for hours. Ask
+  // only this child to reclaim large buffers once per idle transition.
+  if (released >= 32 * 1024 * 1024) {
+    // Each scan thread can retain shared buffers until its own next GC.
+    // Retire idle threads together and let the next scan recreate them.
+    if (!scanPool.jobs.size && !scanPool.queue.length && ![...memoryStates.values()].some(state => state.lastSearch)) {
+      scanPool.idle.length = 0;
+      for (const thread of scanPool.threads.splice(0)) thread.terminate().catch(() => {});
+    }
+    global.gc?.({ type: 'major', execution: 'async' });
   }
 }
 setInterval(releaseIdleText, 60_000).unref();

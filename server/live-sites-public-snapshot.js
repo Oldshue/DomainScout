@@ -196,7 +196,7 @@ async function readRange(file, from, to) {
 async function inflateText(packed, length) {
   const lower = Buffer.from(new SharedArrayBuffer(length));
   if (!packed.length && !length) return lower;
-  const stream = zlib.createGunzip({ chunkSize: 256 * 1024 });
+  const stream = zlib.createGunzip({ chunkSize: Math.min(1024 * 1024, Math.max(16 * 1024, length)) });
   stream.end(packed);
   let offset = 0;
   for await (const chunk of stream) {
