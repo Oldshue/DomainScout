@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const { openStore, dbPath, SCHEMA, asciiMasks } = require('./live-sites-public-store');
+const { WEEK_SOURCE_DAYS } = require('./live-sites-feed');
 const { Worker } = require('node:worker_threads');
 const { snapshotDir, snapshotFiles, readManifest, activeSources, loadSegment, loadText, scanSegment, segmentPieces } = require('./live-sites-public-snapshot');
 const { releaseOwnFileCache } = require('./file-cache-advice');
@@ -366,7 +367,7 @@ function freshnessFor(value, shortSearchReady) {
 // demand. Snippets use one small read per row. Without a snapshot the
 // reader uses the store as above.
 const MEMORY_DAYS = Number.isFinite(Number(process.env.DOMAINSCOUT_LIVE_FEED_MEMORY_DAYS)) && process.env.DOMAINSCOUT_LIVE_FEED_MEMORY_DAYS !== ''
-  ? Math.max(0, Math.trunc(Number(process.env.DOMAINSCOUT_LIVE_FEED_MEMORY_DAYS))) : 7;
+  ? Math.max(0, Math.trunc(Number(process.env.DOMAINSCOUT_LIVE_FEED_MEMORY_DAYS))) : WEEK_SOURCE_DAYS;
 // A day's rows cost heap (one entry a row) as well as its text. Days are held
 // newest first until their rows pass this budget; an older day is read from
 // the store. 2026-12-10: seven fixed days grew to ~800k rows, the reader ran

@@ -3,13 +3,14 @@
 
 const fsp = require('node:fs/promises');
 const path = require('node:path');
+const { WEEK_SOURCE_DAYS } = require('../server/live-sites-feed');
 const { advanceDay } = require('../server/live-sites-public-store');
 const { snapshotFiles, removeSnapshot } = require('../server/live-sites-public-snapshot');
 const { releaseOwnFileCache } = require('../server/file-cache-advice');
 
 async function main() {
   const universeDir = path.resolve(process.argv[2] || process.env.DOMAINSCOUT_UNIVERSE_DIR || 'data/universe');
-  const limit = Math.max(1, Math.min(30, Number(process.argv[3]) || 7));
+  const limit = Math.max(1, Math.min(30, Number(process.argv[3]) || WEEK_SOURCE_DAYS));
   const all = (await fsp.readdir(universeDir, { withFileTypes: true })).filter(entry => entry.isDirectory() && /^\d{4}-\d{2}-\d{2}$/.test(entry.name)).map(entry => entry.name).sort().reverse();
   const days = all.slice(0, limit); // newest first: the days read most are ready soonest
   const results = [];
