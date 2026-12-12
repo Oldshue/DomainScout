@@ -9703,7 +9703,7 @@ function repairLiveFeedStore(context = {}) {
     // One certified-prefix pass, then yield. A later request advances newly
     // appended bytes without turning a live journal into an endless job.
     await new Promise((resolve, reject) => {
-        const child = spawn(process.execPath, [path.join(__dirname, '../scripts/build-live-feed-store.js'), universeLane.directory, '7'], { stdio: ['ignore', 'pipe', 'pipe'] });
+        const child = spawn(process.execPath, [path.join(__dirname, '../scripts/build-live-feed-store.js'), universeLane.directory], { stdio: ['ignore', 'pipe', 'pipe'] });
         let stderr = '';
         child.stdout.resume();
         child.stderr.on('data', chunk => { stderr = `${stderr}${chunk}`.slice(-8192); });

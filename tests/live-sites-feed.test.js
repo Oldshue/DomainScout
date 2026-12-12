@@ -928,3 +928,25 @@ test('in=name matches q against the domain name only, on the direct path and thr
   assert.equal(good.statusCode, 200);
   assert.equal(good.body.total, 6);
 });
+
+test('the default snapshot builder and reader cover today plus seven complete days without SQLite fallback', async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'domainscout-week-snapshots-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const days = Array.from({ length: 8 }, (_, i) => '2026-11-' + (20 - i));
+  for (const [i, day] of days.entries()) {
+    await writeDay(directory, day, [rec(day, `week${i}.com`, { text: 'weektext' })]);
+  }
+  const build = require('node:util').promisify(require('node:child_process').execFile);
+  await build(process.execPath, [require.resolve('../scripts/build-live-feed-store.js'), directory]);
+  const { dbPath } = require('../server/live-sites-public-store');
+  for (const day of days) await fs.rename(dbPath(directory, day), dbPath(directory, day) + '.away');
+  const reader = feedModule.createPublicStoreReader({ universeDir: directory });
+  t.after(() => reader.close());
+  const feed = createLiveSitesFeed({ universeDir: directory, publicStore: reader });
+  for (const opts of [{}, { q: 'week', in: 'name' }, { q: 'weektext' }]) {
+    const result = await feed.query({ window: '7d', ...opts });
+    assert.equal(result.total, 8);
+    assert.equal(result.items.at(-1).domain, 'week7.com');
+    assert.equal(result.projection.status, 'verified');
+  }
+});

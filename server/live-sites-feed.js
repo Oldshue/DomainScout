@@ -604,4 +604,4 @@ function registerLiveSitesFeedRoutes(app, feed, { env = process.env, limiter, ma
   });
 }
 
-module.exports = { PATH, SNIPPET_CHARS, createLiveSitesFeed, createPublicStoreReader, createRateLimiter, registerLiveSitesFeedRoutes, parseQuery, isPublishable, publicItem, makeSnippet, clientKey };
+module.exports = { WEEK_SOURCE_DAYS: WINDOWS['7d'], PATH, SNIPPET_CHARS, createLiveSitesFeed, createPublicStoreReader, createRateLimiter, registerLiveSitesFeedRoutes, parseQuery, isPublishable, publicItem, makeSnippet, clientKey };
