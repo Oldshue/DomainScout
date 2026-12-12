@@ -65,8 +65,9 @@ function openStore(file, { readonly = false } = {}) {
         title_key TEXT NOT NULL, body TEXT, search_lower TEXT NOT NULL,
         PRIMARY KEY(source, generation, domain)
       );
-      CREATE INDEX IF NOT EXISTS projection_rows_source_observed ON projection_rows(source, generation, observed_at DESC, domain);
-      CREATE INDEX IF NOT EXISTS projection_rows_source_zone ON projection_rows(source, generation, zone);
+      -- Feed ordering and zone filtering use projection_index and the reader.
+      -- The primary key already covers source/generation cleanup. Leave older
+      -- stores intact without building two redundant indexes on every new day.
       CREATE TABLE IF NOT EXISTS projection_index (
         rowid INTEGER PRIMARY KEY, source TEXT NOT NULL, generation TEXT NOT NULL, end_offset INTEGER NOT NULL,
         domain TEXT NOT NULL, zone TEXT NOT NULL, day TEXT NOT NULL, observed_at TEXT, title_key TEXT NOT NULL,
@@ -183,7 +184,7 @@ async function advanceSource(db, sourcePath, day, { onCaptured = null } = {}) {
     const flush = rows => db.transaction(values => {
       const terms = new Set();
       for (const row of values) {
-        insert.run(row);
+        if (!insert.run(row).changes) continue;
         for (const term of trigramTerms(row.searchLower)) terms.add(term);
       }
       for (const term of terms) insertTerm.run(term);

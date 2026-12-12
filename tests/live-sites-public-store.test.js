@@ -242,3 +242,43 @@ test('newer nonmatching identity suppresses an older matching row across source 
   const value = await reader.query({ days: [day, '2026-11-14'], q: 'needle', exclude: '', zone: '', cursor: null, limit: 50 });
   assert.equal(value.total, 0); assert.deepEqual(value.items, []);
 });
+
+test('name browsing leaves search text cold, then loads only certified ranges for queries and exclusions', async t => {
+  const { root, day, sites } = await setup(t);
+  const source = path.join(sites, 'observations.jsonl');
+  const snapshot = require('../server/live-sites-public-snapshot');
+  const dir = snapshot.snapshotDir(sites);
+  const rows = Array.from({ length: 513 }, (_, i) => rec(day, `alpha${i}.example`, {
+    text: 'data '.repeat(430) + (i % 8 === 0 ? 'matchneedle' : 'elsewhere'),
+  }));
+  await append(source, rows);
+  await advanceDay({ universeDir: root, day });
+  const first = snapshot.readManifest(dir).sources[0];
+  const file = path.join(dir, first.prefix + '.lower');
+  const reader = createPublicStoreReader({ universeDir: root });
+  t.after(() => reader.close());
+  const query = opts => reader.query({ days: [day], ...opts });
+  await fs.rename(file, file + '.away');
+  const names = await query({ q: 'alpha', nameOnly: true });
+  assert.equal(names.total, 513);
+  assert.equal(names.snapshotLag, false);
+  await fs.rename(file + '.away', file);
+  await append(source, [rec(day, 'alphaextra.example', { text: 'matchneedle' })]);
+  await advanceDay({ universeDir: root, day });
+  await fs.appendFile(file, 'unpublished tail');
+  const matches = await query({ q: 'matchneedle' });
+  assert.equal(matches.total, 66);
+  assert.equal(matches.snapshotLag, false);
+  assert.ok(matches.items.every(item => item.snippet.includes('matchneedle')));
+  assert.equal((await query({ q: 'alpha', nameOnly: true, exclude: 'matchneedle' })).total, 448);
+  // Simulate idle eviction and rehydration of an old range after an append.
+  const segment = await snapshot.loadSegment(dir, first, null, { deferText: true });
+  assert.equal(segment.lower, null);
+  await snapshot.loadText(segment);
+  assert.equal(segment.lower.length, first.lowerBytes);
+  segment.lower = null;
+  await snapshot.loadText(segment);
+  assert.equal(segment.lower.length, first.lowerBytes);
+  await fs.truncate(file, first.lower - 1);
+  await assert.rejects(snapshot.loadText(segment), /shorter/);
+});
