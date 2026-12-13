@@ -107,7 +107,10 @@ function ensureSchema(queue) {
   queue.pragma('busy_timeout = 5000');
   // The list is keyed by name, so writes land all over it: a small page cache
   // turned every batch of new names into disk reads.
-  queue.pragma('cache_size = -65536');
+  queue.pragma('cache_size = -131072');
+  // Fewer, larger checkpoints: on the production volume a checkpoint after
+  // every few batches made one tape day take two minutes to read.
+  queue.pragma('wal_autocheckpoint = 16000');
   queue.exec(`
     CREATE TABLE IF NOT EXISTS watch (
       domain TEXT PRIMARY KEY,
@@ -193,9 +196,13 @@ function createZoneReleaseWatch({
   const startGapMs = Math.max(minGapMs, positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_START_GAP_MS, 2000, 20, 60000));
   const maxGapMs = 60000;
   const perRegistryInFlight = positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_REGISTRY_CONCURRENCY, 4, 1, 50);
-  const maxInFlight = positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_CONCURRENCY, 24, 1, 500);
+  // Each registry has its own pace; this only bounds open lookups across all of
+  // them. At 24 the hundred-odd small registries starved the large ones.
+  const maxInFlight = positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_CONCURRENCY, 120, 1, 1000);
   const checkTimeoutMs = positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_CHECK_TIMEOUT_MS, 20000, 1000, 120000);
-  const ingestPauseMs = positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_INGEST_PAUSE_MS, 15, 0, 1000);
+  // The lane has its own thread, so a batch is sized for the disk, not for the server's requests.
+  const batchRows = positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_BATCH_ROWS, 2000, 10, 20000);
+  const ingestPauseMs = positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_INGEST_PAUSE_MS, 5, 0, 1000);
   const bootedAt = now();
   // Checks wait behind whatever the lane does between two awaits. A step that
   // holds its thread too long is named in the log and in health.
@@ -311,7 +318,7 @@ function createZoneReleaseWatch({
   const outbox = [];            // confirmed names waiting to be written to the main database
   const touchedDays = new Set(); // `${tld}|${day}` whose receipt must be rewritten
   const state = {
-    lastTickAt: null, lastIngestAt: null, lastIngestError: null, ingesting: null,
+    lastTickAt: null, lastIngestAt: null, lastIngestError: null, ingesting: null, lastDayReadAt: null, publishFailingSince: null,
     lastDecisiveAt: null, lastFlushAt: null, lastFlushError: null, flushFailingSince: null,
     lastPublishAt: 0, lastPublishError: null, inFlight: 0, running: false,
     checkedThisProcess: 0, releasedThisProcess: 0, registryList: null,
@@ -408,7 +415,7 @@ function createZoneReleaseWatch({
       if (!LABEL.test(label)) continue;
       batch.push({ label, tld });
       rows += 1;
-      if (batch.length >= 250) {
+      if (batch.length >= batchRows) {
         onBatch(batch);
         batch = [];
         batches += 1;
@@ -482,19 +489,20 @@ function createZoneReleaseWatch({
     queue.transaction(() => { for (const tld of tlds) if (!excluded.has(tld) && LABEL.test(tld)) addZone.run(tld, kind, today); })();
   }
 
-  async function ingestDay(day) {
+  async function ingestDay(day, { tape = true, observed = true } = {}) {
     const today = dayOf(now());
     let rows = 0;
-    if (tapeReady(day) && !fileDone.get('tape', '*', day, 'done')) {
+    if (tape && tapeReady(day) && !fileDone.get('tape', '*', day, 'done')) {
       state.ingesting = `${day} registry zones`;
       const zones = JSON.parse(fs.readFileSync(path.join(universeDir, day, 'tape', 'zones.json'), 'utf8'));
       registerZones(Object.keys(zones), 'tape', today);
       const added = await readNames(path.join(universeDir, day, 'tape', 'adds.tsv'), null, items => timed('returned names batch', () => applyAdds(day, items)));
       const dropped = await readNames(path.join(universeDir, day, 'tape', 'drops.tsv'), null, items => timed('departed names batch', () => applyDrops(day, 'tape', items)));
       markFile.run('tape', '*', day, 'done', added + dropped, iso(now()));
+      state.lastDayReadAt = now();
       rows += added + dropped;
     }
-    for (const tld of observedZonesOf(day)) {
+    for (const tld of observed ? observedZonesOf(day) : []) {
       if (fileDone.get('observed', tld, day, 'done')) continue;
       state.ingesting = `${day} .${tld}`;
       registerZones([tld], 'observed', today);
@@ -513,9 +521,12 @@ function createZoneReleaseWatch({
     const floor = dayOf(now() - backfillDays * DAY_MS);
     let days = 0;
     try {
-      for (const day of listDays()) {
-        if (day < floor) continue;
-        const rows = await ingestDay(day);
+      const all = listDays().filter(day => day >= floor);
+      // The observed zones' own files are small and independent of the registry
+      // tape: they are read first so a long tape backfill does not hold them back.
+      for (const day of all) await ingestDay(day, { tape: false });
+      for (const day of all) {
+        const rows = await ingestDay(day, { observed: false });
         if (rows) days += 1;
         if (tapeReady(day) && day > (getMeta.get('last_tape_day') || '')) setMeta.run('last_tape_day', day);
         if (Date.now() - started > budgetMs) break;
@@ -785,8 +796,11 @@ function createZoneReleaseWatch({
         checkedAt: iso(nowMs), status: verdict.ok ? 'ok' : 'error', error: verdict.ok ? null : verdict.reason,
       });
       state.lastPublishError = null;
+      state.publishFailingSince = null;
     } catch (error) {
       state.lastPublishError = error.message;
+      state.publishFailingSince ||= nowMs;
+      state.lastPublishAt = 0; // tried again on the next pass
       log.error?.(`[ZoneReleaseWatch] coverage could not be published: ${error.message}`);
       return { ok: false, error: error.message };
     }
@@ -882,12 +896,17 @@ function createZoneReleaseWatch({
     const newestTape = days.filter(tapeReady).at(-1) || null;
     const lastRead = getMeta.get('last_tape_day') || null;
     const problems = [];
+    let unread = 0;
     if (!days.length || !newestTape) problems.push('no registration tape day is published');
     else {
       if (nowMs - Date.parse(`${newestTape}T00:00:00.000Z`) > 60 * HOUR_MS) problems.push(`the registration tape has no day after ${newestTape}`);
-      const unread = days.filter(day => tapeReady(day) && day > (lastRead || '') && day >= dayOf(nowMs - backfillDays * DAY_MS)).length;
-      // Reading the first backfill takes a while; after that one unread day is the day being read.
-      if (lastRead && unread > 2) problems.push(`${unread} tape days are published and not read yet`);
+      unread = days.filter(day => tapeReady(day) && day >= dayOf(nowMs - backfillDays * DAY_MS) && !fileDone.get('tape', '*', day, 'done')).length;
+      // A backlog of tape days being worked through is not a fault (the first
+      // read covers weeks of tape); a backlog with no day finished lately is.
+      const progressAt = state.lastDayReadAt || bootedAt;
+      if (unread > 1 && nowMs - progressAt > 45 * 60000) {
+        problems.push(`${unread} tape days are published and none has been read since ${iso(progressAt)}`);
+      }
       if (state.lastIngestError) problems.push(`tape read failed: ${state.lastIngestError}`);
     }
     const sinceBoot = nowMs - bootedAt;
@@ -898,7 +917,10 @@ function createZoneReleaseWatch({
     if (state.flushFailingSince && nowMs - state.flushFailingSince > 10 * 60000) {
       problems.push(`confirmed names cannot be written: ${state.lastFlushError}`);
     }
-    if (state.lastPublishError) problems.push(`coverage could not be published: ${state.lastPublishError}`);
+    // One busy moment in the main database is retried on the next pass; a fault only when it lasts.
+    if (state.publishFailingSince && nowMs - state.publishFailingSince > 15 * 60000) {
+      problems.push(`coverage could not be published since ${iso(state.publishFailingSince)}: ${state.lastPublishError}`);
+    }
     if (state.lastTickAt && nowMs - Date.parse(state.lastTickAt) > 15 * 60000) problems.push(`the lane has not run since ${state.lastTickAt}`);
     const today = dayOf(nowMs);
     const todayStats = queue.prepare(`
@@ -932,7 +954,7 @@ function createZoneReleaseWatch({
       reason: problems.length ? problems.join('; ') : null,
       source: SOURCE,
       zones: queue.prepare('SELECT COUNT(*) FROM zones').pluck().get(),
-      tape: { newestDay: newestTape, lastReadDay: lastRead, reading: state.ingesting, lastReadAt: state.lastIngestAt },
+      tape: { newestDay: newestTape, lastReadDay: lastRead, unreadDays: unread, reading: state.ingesting, lastReadAt: state.lastIngestAt },
       watching: { awaitingCheck: counts.due, notYetDue: counts.waiting + counts.early, shownAsReleased: counts.released, largestAwaiting: largest },
       today: todayStats,
       lapsedUnchecked: lapsedEver,
