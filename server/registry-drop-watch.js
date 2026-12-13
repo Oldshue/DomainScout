@@ -256,7 +256,13 @@ function createRegistryDropWatch({
       auction_end = excluded.auction_end, drop_date = excluded.drop_date, registry_expiry = excluded.registry_expiry,
       expiry_date = NULL, age_years = COALESCE(excluded.age_years, domains.age_years)
   `);
-  const removePending = db.prepare(`DELETE FROM domains WHERE domain = ? AND stream = 'pending-delete' AND source = '${SOURCE}'`);
+  // A row the owner saved or wrote a note on is never deleted: it stays, marked
+  // with how the watch ended.
+  const hasColumn = name => db.prepare('PRAGMA table_info(domains)').all().some(column => column.name === name);
+  const kept = [hasColumn('saved') ? 'COALESCE(saved, 0) = 1' : null, hasColumn('notes') ? "COALESCE(notes, '') <> ''" : null].filter(Boolean).join(' OR ') || '0';
+  const deletePending = db.prepare(`DELETE FROM domains WHERE domain = ? AND stream = 'pending-delete' AND source = '${SOURCE}' AND NOT (${kept})`);
+  const closePending = db.prepare(`UPDATE domains SET lifecycle_stage = ?, auction_end = NULL WHERE domain = ? AND stream = 'pending-delete' AND source = '${SOURCE}'`);
+  const removePending = { run: (domain, ending) => { deletePending.run(domain); closePending.run(ending, domain); } };
   const projectReleased = db.prepare(`
     INSERT INTO domains (
       domain, base_name, tld, stream, source, status, lifecycle_stage, registration_available,
@@ -369,7 +375,7 @@ function createRegistryDropWatch({
       record.closed_reason = isRelease ? 'released' : 'not-registered';
       db.transaction(() => {
         saveResult.run(record);
-        removePending.run(row.domain);
+        removePending.run(row.domain, isRelease ? 'released' : 'not-registered');
         if (isRelease) {
           projectReleased.run({ ...base, drop_date: iso(nowMs).slice(0, 10), discovered_at: iso(nowMs) });
           if (recordDropEvent) {
@@ -395,7 +401,7 @@ function createRegistryDropWatch({
     } else {
       record.next_check_at = iso(nowMs + 14 * DAY_MS);
     }
-    db.transaction(() => { saveResult.run(record); if (wasExpiring) removePending.run(row.domain); })();
+    db.transaction(() => { saveResult.run(record); if (wasExpiring) removePending.run(row.domain, 'renewed'); })();
     return wasExpiring ? 'renewed' : STAGE_REGISTERED;
   }
 
