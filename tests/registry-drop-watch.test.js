@@ -218,10 +218,11 @@ test('a restored name leaves the Pending view, and a later expiry reopens the wa
 test('a registry that refuses is left alone for a while and nothing is lost', async () => {
   let refuse = true;
   const r = rig(domain => (refuse ? { httpStatus: 429, headers: { 'retry-after': '120' } } : REDEMPTION));
-  r.publish('2026-12-13', { 'drops.tsv': 'one\tco\tx\ntwo\tco\tx\n', 'undelegated.tsv': '' });
+  r.publish('2026-12-13', { 'drops.tsv': 'one\tco\tx\ntwo\tco\tx\nc\tco\nd\tco\ne\tco\nf\tco\ng\tco\nh\tco\n', 'undelegated.tsv': '' });
   await r.run();
-  // One refusal stops the zone; the second name is not sent.
-  assert.equal(r.asked.length, 1);
+  // A refusal stops the zone: only the lookups already on their way were sent.
+  assert.equal(r.asked.length, LIFECYCLES.co.concurrency);
+  assert.ok(r.asked.length < 8);
   assert.equal(r.row('one.co', 'pending-delete'), undefined);
   assert.match(r.watch.computeHealth().zones.co.cooldownUntil, /^2026-12-13T16:02/);
 
