@@ -577,6 +577,7 @@ const ASKS = {
   "/api/stats": "How many names each inventory stream holds right now.",
   "/api/namecheap-inventory": "Whether the complete Namecheap auction board is current, how many rows it has, its true as-of time and its last refresh error.",
   "/api/dynadot-inventory": "Whether the complete Dynadot auction board is configured and current, how many rows it has, its true as-of time and its coverage limits.",
+  "/api/drop-watch/status": "Expired names being followed to their release at the registry (.co): how many are in each stage and whether the watch is current. The names are the pending-delete stream.",
   "/api/name-research": "Names containing a word, ranked by how many extensions each is registered in. Example: term=inference",
   "/api/tlds-check": "Which extensions one name is registered in. Example: baseName=openinference",
   "/api/tlds-lookup-full": "Which of every extension that exists one name is registered in (slower; may answer queued).",
