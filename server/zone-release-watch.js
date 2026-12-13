@@ -744,19 +744,24 @@ function createZoneReleaseWatch({
   function flush() {
     if (!outbox.length) return 0;
     if (Date.now() < mainWrites.nextAt) return 0;
-    // The registry that has waited longest since its last written name goes
-    // first, one name per registry in turn, so every extension's confirmed
-    // names reach the view however many another registry confirms.
-    const queues = new Map();
-    outbox.forEach((item, i) => { const q = queues.get(item.row.registry); if (q) q.push(i); else queues.set(item.row.registry, [i]); });
-    const order = [...queues.keys()].sort((x, y) => (served.get(x) || 0) - (served.get(y) || 0));
+    // Most of each write goes to the best names waiting, whichever registry
+    // confirmed them (the order names are checked in: best labels first), so
+    // an extension's share of the view follows the names it has, not the
+    // number of registries. The rest goes to the registries that have waited
+    // longest since their last written name, one each, so none stands still.
     const taken = [];
-    for (let round = 0; taken.length < mainWriteRows && taken.length < outbox.length; round += 1) {
-      for (const registry of order) {
-        const q = queues.get(registry);
-        if (round < q.length && taken.length < mainWriteRows) taken.push(q[round]);
-      }
+    const chosen = new Set();
+    const room = Math.min(mainWriteRows, outbox.length);
+    const byTurn = room >= 4 ? Math.max(1, Math.floor(room * 0.3)) : (room >= 2 ? 1 : 0);
+    const best = outbox.map((item, i) => i).sort((x, y) => (outbox[x].row.prio - outbox[y].row.prio) || (outbox[x].at - outbox[y].at) || (x - y));
+    for (const i of best) { if (taken.length >= room - byTurn) break; taken.push(i); chosen.add(i); }
+    const firstOf = new Map();
+    outbox.forEach((item, i) => { if (!chosen.has(i) && !firstOf.has(item.row.registry)) firstOf.set(item.row.registry, i); });
+    for (const registry of [...firstOf.keys()].sort((x, y) => (served.get(x) || 0) - (served.get(y) || 0))) {
+      if (taken.length >= room) break;
+      taken.push(firstOf.get(registry)); chosen.add(firstOf.get(registry));
     }
+    for (const i of best) { if (taken.length >= room) break; if (!chosen.has(i)) { taken.push(i); chosen.add(i); } }
     const items = taken.map(i => outbox[i]);
     for (const i of [...taken].sort((x, y) => y - x)) outbox.splice(i, 1);
     for (const item of items) served.set(item.row.registry, servedSeq += 1);
