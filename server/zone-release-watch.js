@@ -229,7 +229,10 @@ function createZoneReleaseWatch({
   const mainWriteRows = positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_MAIN_WRITE_ROWS, 10, 1, 500);
   const mainWriteMinGapMs = mainWriteShare >= 100 ? 0 : positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_MAIN_WRITE_MIN_GAP_MS, 1000, 0, 600000);
   // Confirmed names not yet written: past this many, registries are not asked for more.
-  const outboxLimit = positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_OUTBOX_LIMIT, 300, 1, 100000);
+  // Confirmed names one registry may have waiting for the main database before
+  // that registry is asked nothing more. Per registry: a registry whose names are
+  // mostly still registered (.com's best labels) is not held up by the others.
+  const outboxLimit = positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_OUTBOX_LIMIT, 40, 1, 100000);
   const heldLimitMs = positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_HELD_LIMIT_MS, 1500, 50, 60000);
   const slowSteps = { count: 0, worstMs: 0, worstStep: null, lastAt: null };
   function timed(step, fn) {
@@ -734,10 +737,29 @@ function createZoneReleaseWatch({
     mainWrites.nextAt = Date.now() + away;
   }
 
+  const served = new Map();   // registry -> turn of its last written name
+  let servedSeq = 0;
+  function waitingFor(registry) { let n = 0; for (const item of outbox) if (item.row.registry === registry) n += 1; return n; }
+
   function flush() {
     if (!outbox.length) return 0;
     if (Date.now() < mainWrites.nextAt) return 0;
-    const items = outbox.splice(0, mainWriteRows);
+    // The registry that has waited longest since its last written name goes
+    // first, one name per registry in turn, so every extension's confirmed
+    // names reach the view however many another registry confirms.
+    const queues = new Map();
+    outbox.forEach((item, i) => { const q = queues.get(item.row.registry); if (q) q.push(i); else queues.set(item.row.registry, [i]); });
+    const order = [...queues.keys()].sort((x, y) => (served.get(x) || 0) - (served.get(y) || 0));
+    const taken = [];
+    for (let round = 0; taken.length < mainWriteRows && taken.length < outbox.length; round += 1) {
+      for (const registry of order) {
+        const q = queues.get(registry);
+        if (round < q.length && taken.length < mainWriteRows) taken.push(q[round]);
+      }
+    }
+    const items = taken.map(i => outbox[i]);
+    for (const i of [...taken].sort((x, y) => y - x)) outbox.splice(i, 1);
+    for (const item of items) served.set(item.row.registry, servedSeq += 1);
     const startedAt = Date.now();
     try {
       mainWrite(() => {
@@ -800,7 +822,7 @@ function createZoneReleaseWatch({
       if (pace.cooldownUntil > now()) break;
       if (outbox.length) timed('write confirmed names', flush);
       // Enough confirmed names are waiting for their turn at the main database.
-      while (outbox.length >= outboxLimit && Date.now() < deadline) { await sleep(250); timed('write confirmed names', flush); }
+      while (waitingFor(key) >= outboxLimit && Date.now() < deadline) { await sleep(250); timed('write confirmed names', flush); }
       let rows = timed('pick names', () => pickDue.all(key, 40)).filter(row => !busy.has(row.domain));
       if (!rows.length) rows = pickEarly.all(key, 40).filter(row => !busy.has(row.domain));
       if (!rows.length) break;

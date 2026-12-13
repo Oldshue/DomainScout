@@ -484,3 +484,35 @@ test("the lane keeps to a tenth of the main database's write lock", async () => 
   assert.equal(watch.computeHealth().checks.toWrite, 0);
   assert.equal(writes.length, 3);
 });
+
+test('one registry confirming many names does not hold back another registry\'s name', async () => {
+  // Production: every registry stopped asking once 300 confirmed names waited
+  // for the main database, and names were written in the order confirmed, so
+  // .com waited behind the busiest cheap extensions.
+  const queueDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zone-release-queue-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zone-release-universe-'));
+  const written = [];
+  const slow = {
+    ...dropUniverse,
+    recordDropEvent(args) {
+      const started = Date.now();
+      while (Date.now() < started + 150) { /* a slow write into a large database */ }
+      written.push(args.domain);
+      return dropUniverse.recordDropEvent(args);
+    },
+  };
+  const watch = createZoneReleaseWatch({
+    db, dataDir: queueDir, universeDir: dir, dropUniverse: slow,
+    registryKeyForTld: tld => `registry-of-${tld}`,
+    env: { DOMAINSCOUT_ZONE_RELEASE_MAIN_WRITE_SHARE: '10', DOMAINSCOUT_ZONE_RELEASE_MAIN_WRITE_ROWS: '1', DOMAINSCOUT_ZONE_RELEASE_MAIN_WRITE_MIN_GAP_MS: '0', DOMAINSCOUT_ZONE_RELEASE_START_GAP_MS: '10', DOMAINSCOUT_ZONE_RELEASE_OUTBOX_LIMIT: '40' },
+    now: () => START, log: { error() {}, warn() {} },
+    // The quiet registry's answer arrives while the busy one's names are queued.
+    check: async (domain) => { if (domain.endsWith('.quietzone')) await new Promise(resolve => setTimeout(resolve, 700)); return AVAILABLE; },
+  });
+  publishTape(dir, day(-45), { zones: ['busyzone', 'quietzone'], drops: 'aaaa\tbusyzone\nbbbb\tbusyzone\ncccc\tbusyzone\ndddd\tbusyzone\neeee\tbusyzone\nffff\tbusyzone\nqqqq\tquietzone\n' });
+  publishTape(dir, day(0), { zones: ['busyzone', 'quietzone'] });
+  for (let pass = 0; pass < 80 && written.length < 7; pass += 1) await watch.tick({ budgetMs: 500 });
+  assert.equal(written.length, 7, 'every confirmed name is written');
+  assert.ok(written.indexOf('qqqq.quietzone') <= 1, `the quiet registry's name was written in turn, not last: ${written.join(' ')}`);
+  assert.equal(watch.computeHealth().checks.toWrite, 0);
+});
