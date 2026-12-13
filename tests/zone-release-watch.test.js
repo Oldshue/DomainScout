@@ -485,10 +485,10 @@ test("the lane keeps to a tenth of the main database's write lock", async () => 
   assert.equal(writes.length, 3);
 });
 
-test('one registry confirming many names does not hold back another registry\'s name', async () => {
-  // Production: every registry stopped asking once 300 confirmed names waited
-  // for the main database, and names were written in the order confirmed, so
-  // .com waited behind the busiest cheap extensions.
+test('the best names waiting are written first, and every registry keeps a turn', async () => {
+  // Production: with one name per registry in turn, Verisign (45% of all
+  // departed names, .com and .net) had one turn in a hundred and .com stayed
+  // empty; in the order confirmed, .com waited behind the busiest extensions.
   const queueDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zone-release-queue-'));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zone-release-universe-'));
   const written = [];
@@ -496,7 +496,7 @@ test('one registry confirming many names does not hold back another registry\'s 
     ...dropUniverse,
     recordDropEvent(args) {
       const started = Date.now();
-      while (Date.now() < started + 150) { /* a slow write into a large database */ }
+      while (Date.now() < started + 20) { /* a slow write into a large database */ }
       written.push(args.domain);
       return dropUniverse.recordDropEvent(args);
     },
@@ -504,15 +504,23 @@ test('one registry confirming many names does not hold back another registry\'s 
   const watch = createZoneReleaseWatch({
     db, dataDir: queueDir, universeDir: dir, dropUniverse: slow,
     registryKeyForTld: tld => `registry-of-${tld}`,
-    env: { DOMAINSCOUT_ZONE_RELEASE_MAIN_WRITE_SHARE: '10', DOMAINSCOUT_ZONE_RELEASE_MAIN_WRITE_ROWS: '1', DOMAINSCOUT_ZONE_RELEASE_MAIN_WRITE_MIN_GAP_MS: '0', DOMAINSCOUT_ZONE_RELEASE_START_GAP_MS: '10', DOMAINSCOUT_ZONE_RELEASE_OUTBOX_LIMIT: '40' },
+    env: { DOMAINSCOUT_ZONE_RELEASE_MAIN_WRITE_SHARE: '50', DOMAINSCOUT_ZONE_RELEASE_MAIN_WRITE_ROWS: '4', DOMAINSCOUT_ZONE_RELEASE_MAIN_WRITE_MIN_GAP_MS: '1500', DOMAINSCOUT_ZONE_RELEASE_START_GAP_MS: '10' },
     now: () => START, log: { error() {}, warn() {} },
-    // The quiet registry's answer arrives while the busy one's names are queued.
-    check: async (domain) => { if (domain.endsWith('.quietzone')) await new Promise(resolve => setTimeout(resolve, 700)); return AVAILABLE; },
+    // Four small registries confirm a poor name each while the big one's good names queue.
+    check: async (domain) => { if (!domain.endsWith('.bigzone')) await new Promise(resolve => setTimeout(resolve, 500)); return AVAILABLE; },
   });
-  publishTape(dir, day(-45), { zones: ['busyzone', 'quietzone'], drops: 'aaaa\tbusyzone\nbbbb\tbusyzone\ncccc\tbusyzone\ndddd\tbusyzone\neeee\tbusyzone\nffff\tbusyzone\nqqqq\tquietzone\n' });
-  publishTape(dir, day(0), { zones: ['busyzone', 'quietzone'] });
-  for (let pass = 0; pass < 80 && written.length < 7; pass += 1) await watch.tick({ budgetMs: 500 });
-  assert.equal(written.length, 7, 'every confirmed name is written');
-  assert.ok(written.indexOf('qqqq.quietzone') <= 1, `the quiet registry's name was written in turn, not last: ${written.join(' ')}`);
+  const small = ['onezone', 'twozone', 'threezone', 'fourzone'];
+  publishTape(dir, day(-45), {
+    zones: ['bigzone', ...small],
+    drops: ['aaaa', 'bbbbb', 'ccccc', 'ddddd', 'eeeee', 'fffff', 'ggggg'].map(label => `${label}\tbigzone\n`).join('')
+      + small.map(zone => `a-long-name-with-hyphens-9\t${zone}\n`).join(''),
+  });
+  publishTape(dir, day(0), { zones: ['bigzone', ...small] });
+  for (let pass = 0; pass < 80 && written.length < 11; pass += 1) await watch.tick({ budgetMs: 500 });
+  assert.equal(written.length, 11, 'every confirmed name is written');
+  assert.equal(written[0], 'aaaa.bigzone');
+  const smallAt = written.map((domain, i) => (domain.endsWith('.bigzone') ? -1 : i)).filter(i => i >= 0);
+  assert.ok(written.indexOf('eeeee.bigzone') < smallAt[1], `the good names go before the poor ones: ${written.join(' ')}`);
+  assert.ok(smallAt[0] < written.indexOf('ggggg.bigzone'), `a registry that has waited still gets a place: ${written.join(' ')}`);
   assert.equal(watch.computeHealth().checks.toWrite, 0);
 });
