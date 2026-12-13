@@ -290,3 +290,22 @@ test('the lane does not connect itself as a source before it is healthy', async 
   assert.equal(connected.complete, true, connected.reason || '');
   assert.deepEqual(expiredNames(connected, '.qq10'), ['early.qq10']);
 });
+
+test('a tape backlog being read is not a fault; one that stops moving is', async () => {
+  const { watch, dir, clock, run } = makeWatch({ answers: () => REGISTERED });
+  for (const offset of [-3, -2, -1, 0]) publishTape(dir, day(offset), { zones: ['qq11'] });
+  // Nothing read yet, a few minutes after start: the backlog is simply being worked through.
+  clock.ms = START + 10 * 60000;
+  const early = watch.computeHealth();
+  assert.equal(early.tape.unreadDays, 4);
+  assert.equal(early.ok, true, early.reason || '');
+  // An hour on and still no day read.
+  clock.ms = START + 60 * 60000;
+  const stalled = watch.computeHealth();
+  assert.equal(stalled.ok, false);
+  assert.match(stalled.reason, /4 tape days are published and none has been read since/);
+  await run();
+  const read = watch.computeHealth();
+  assert.equal(read.tape.unreadDays, 0);
+  assert.equal(read.ok, true, read.reason || '');
+});
