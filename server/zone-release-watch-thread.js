@@ -36,6 +36,9 @@ function startZoneReleaseWatch({
       workerData: { zoneReleaseWatch: true, dataDir, universeDir, excludeTlds: normalizeTlds(excludeTlds), tickMs, firstDelayMs, checkerModule },
       // The thread opens the main database for itself; the schema work is the server's.
       env: { ...env, DOMAINSCOUT_SKIP_DB_MAINTENANCE: '1' },
+      // The lane's memory has a ceiling of its own: past it only this thread
+      // ends (and is started again below), never the server it runs in.
+      resourceLimits: { maxOldGenerationSizeMb: Math.min(4096, Math.max(128, parseInt(env.DOMAINSCOUT_ZONE_RELEASE_HEAP_MB || '512', 10) || 512)) },
     });
     worker.unref();
     state.worker = worker;
@@ -119,6 +122,9 @@ if (!isMainThread && workerData && workerData.zoneReleaseWatch) {
   };
   try {
     const db = require('./db');
+    // This lane waits briefly for the main database's write lock and otherwise
+    // comes back later; it never queues behind other writers for long.
+    db.pragma('busy_timeout = 3000');
     const enrichment = require('../enrichment');
     const check = workerData.checkerModule
       ? require(workerData.checkerModule)

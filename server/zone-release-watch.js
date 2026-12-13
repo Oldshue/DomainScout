@@ -219,6 +219,17 @@ function createZoneReleaseWatch({
   // Checks wait behind whatever the lane does between two awaits. A step that
   // holds its thread too long is named in the log and in health.
   const slowStepMs = positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_SLOW_STEP_MS, 1000, 10, 60000);
+  // The main database has many writers and one write lock. Production: this
+  // lane wrote confirmed names as fast as registries confirmed them, each name
+  // costing tens of milliseconds in a 21 GB database, and the other writers
+  // (and the web server behind them) were locked out for half a minute at a
+  // time. The lane now takes the lock for a few names at a time and then stays
+  // away for nine times as long as it held it: at most a tenth of the lock.
+  const mainWriteShare = positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_MAIN_WRITE_SHARE, 10, 1, 100);
+  const mainWriteRows = positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_MAIN_WRITE_ROWS, 10, 1, 500);
+  const mainWriteMinGapMs = mainWriteShare >= 100 ? 0 : positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_MAIN_WRITE_MIN_GAP_MS, 1000, 0, 600000);
+  // Confirmed names not yet written: past this many, registries are not asked for more.
+  const outboxLimit = positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_OUTBOX_LIMIT, 300, 1, 100000);
   const heldLimitMs = positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_HELD_LIMIT_MS, 1500, 50, 60000);
   const slowSteps = { count: 0, worstMs: 0, worstStep: null, lastAt: null };
   function timed(step, fn) {
@@ -325,7 +336,6 @@ function createZoneReleaseWatch({
   const answered = new Map();   // key → answers and non-answers this process
   const busy = new Set();       // domains with a check in flight or a result not yet written
   const outbox = [];            // confirmed names waiting to be written to the main database
-  const touchedDays = new Set(); // `${tld}|${day}` whose receipt must be rewritten
   const state = {
     lastTickAt: null, lastIngestAt: null, lastIngestError: null, ingesting: null, lastDayReadAt: null, publishFailingSince: null,
     lastDecisiveAt: null, lastFlushAt: null, lastFlushError: null, flushFailingSince: null,
@@ -374,8 +384,11 @@ function createZoneReleaseWatch({
       answered.set(key, { answered: 0, unanswered: 0 });
       // A pause a registry asked for outlives a restart: asking again early can extend it.
       const paused = Number(getMeta.get(`pause:${key}`) || 0);
+      // The pace a registry has shown it accepts is kept too: every restart
+      // used to begin again at one question every two seconds.
+      const learned = Number(getMeta.get(`gap:${key}`) || 0);
       registries.set(key, {
-        gapMs: startGapMs, cooldownUntil: paused > now() ? paused : 0, inFlight: 0, streak: 0, limited: 0, unanswered: 0,
+        gapMs: learned >= minGapMs && learned <= maxGapMs ? learned : startGapMs, cooldownUntil: paused > now() ? paused : 0, inFlight: 0, streak: 0, limited: 0, unanswered: 0,
         lastOkAt: null, lastError: paused > now() ? 'paused by the registry before this process started' : null, lastErrorAt: null,
       });
     }
@@ -463,13 +476,15 @@ function createZoneReleaseWatch({
     const checkedAt = iso(now());
     try {
       mainWrite(() => {
+        const days = new Set();
         for (const item of retaken) {
           markTaken.run({ domain: item.domain, checked_at: checkedAt });
           dropUniverse.recordDropAvailability({
             domain: item.domain, registrationAvailable: false, availabilitySource: 'zone', availabilityCheckedAt: checkedAt,
           });
-          touchedDays.add(`${item.tld}|${item.releasedDay}`);
+          days.add(`${item.tld}|${item.releasedDay}`);
         }
+        publishReceipts(days);
       });
       queue.transaction(() => { for (const item of retaken) bumpStat.retaken.run(day, item.tld, 1); })();
     } catch (error) {
@@ -681,6 +696,7 @@ function createZoneReleaseWatch({
     // Any unanswered check slows the registry's pace; a refusal, or ten
     // unanswered in a row, pauses it.
     pace.gapMs = Math.min(maxGapMs, Math.round(pace.gapMs * (limited ? 2 : 1.3)));
+    try { setMeta.run(`gap:${row.registry}`, String(pace.gapMs)); } catch (_) { /* kept in memory */ }
     if (limited || pace.unanswered >= 10) {
       pace.limited += 1;
       pace.unanswered = 0;
@@ -705,12 +721,27 @@ function createZoneReleaseWatch({
 
   // Write confirmed names to the main database in one short transaction. When
   // that database is busy the names stay in the outbox and are written next time.
+  const mainWrites = { nextAt: 0, failures: 0, heldMs: 0, names: 0, lastMs: null, lastNames: 0, waitingSince: null };
+  function mainWriteDone(startedAt, names, ok) {
+    const took = Date.now() - startedAt;
+    mainWrites.lastMs = took;
+    mainWrites.lastNames = names;
+    if (ok) { mainWrites.heldMs += took; mainWrites.names += names; mainWrites.failures = 0; }
+    else mainWrites.failures += 1;
+    const away = ok
+      ? Math.max(mainWriteMinGapMs, Math.round(took * (100 / mainWriteShare - 1)))
+      : (mainWriteShare >= 100 ? 0 : Math.min(5 * 60000, 15000 * 2 ** Math.min(5, mainWrites.failures - 1)));
+    mainWrites.nextAt = Date.now() + away;
+  }
+
   function flush() {
     if (!outbox.length) return 0;
-    // Short transactions: other writers of the main database wait behind each one.
-    const items = outbox.splice(0, 50);
+    if (Date.now() < mainWrites.nextAt) return 0;
+    const items = outbox.splice(0, mainWriteRows);
+    const startedAt = Date.now();
     try {
       mainWrite(() => {
+        const days = new Set();
         for (const { row, result, at, day } of items) {
           const base = shape(row.domain, row.tld);
           const sawRegistered = Boolean(row.seen_registered);
@@ -733,10 +764,12 @@ function createZoneReleaseWatch({
               ? `${SOURCE}: delegated in the .${row.tld} zone until ${row.left_day}; registry still held it on ${dayOf(row.checked_at || at)}; registerable on ${day}`
               : `${SOURCE}: delegated in the .${row.tld} zone until ${row.left_day}; registerable on ${day}`,
           });
-          touchedDays.add(`${row.tld}|${day}`);
+          days.add(`${row.tld}|${day}`);
         }
+        publishReceipts(days);
       });
     } catch (error) {
+      mainWriteDone(startedAt, items.length, false);
       outbox.unshift(...items);
       state.lastFlushError = error.message;
       state.flushFailingSince ||= now();
@@ -750,12 +783,12 @@ function createZoneReleaseWatch({
         bumpStat.released.run(day, row.tld, 1);
       }
     })();
+    mainWriteDone(startedAt, items.length, true);
     for (const { row } of items) busy.delete(row.domain);
     state.releasedThisProcess += items.length;
     state.lastFlushAt = iso(now());
     state.lastFlushError = null;
     state.flushFailingSince = null;
-    publishTouched();
     return items.length;
   }
 
@@ -766,6 +799,8 @@ function createZoneReleaseWatch({
     while (Date.now() < deadline) {
       if (pace.cooldownUntil > now()) break;
       if (outbox.length) timed('write confirmed names', flush);
+      // Enough confirmed names are waiting for their turn at the main database.
+      while (outbox.length >= outboxLimit && Date.now() < deadline) { await sleep(250); timed('write confirmed names', flush); }
       let rows = timed('pick names', () => pickDue.all(key, 40)).filter(row => !busy.has(row.domain));
       if (!rows.length) rows = pickEarly.all(key, 40).filter(row => !busy.has(row.domain));
       if (!rows.length) break;
@@ -799,7 +834,10 @@ function createZoneReleaseWatch({
         pending.add(task);
         checked += 1;
         // Thirty answers in a row with no refusal: ask a little faster.
-        if (pace.streak >= 30) { pace.streak = 0; pace.limited = 0; pace.gapMs = Math.max(minGapMs, Math.round(pace.gapMs * 0.9)); }
+        if (pace.streak >= 30) {
+          pace.streak = 0; pace.limited = 0; pace.gapMs = Math.max(minGapMs, Math.round(pace.gapMs * 0.9));
+          try { setMeta.run(`gap:${key}`, String(pace.gapMs)); } catch (_) { /* kept in memory */ }
+        }
         await sleep(Math.max(0, Math.min(pace.gapMs, deadline - Date.now())));
       }
     }
@@ -823,16 +861,12 @@ function createZoneReleaseWatch({
     });
   }
 
-  function publishTouched() {
-    if (!touchedDays.size) return;
-    const keys = [...touchedDays];
-    touchedDays.clear();
-    try {
-      mainWrite(() => { for (const key of keys) { const [tld, day] = key.split('|'); if (DAY.test(day)) publishReceipt(tld, day); } });
-    } catch (error) {
-      for (const key of keys) touchedDays.add(key);
-      state.lastPublishError = error.message;
-    }
+  // Called inside the transaction that changed a day's ledger. A day's receipt
+  // and its ledger count must never be seen apart: coverage reads a day whose
+  // receipt disagrees with the ledger as missing, and for that moment the view
+  // (and the cached total behind it) read as empty.
+  function publishReceipts(keys) {
+    for (const key of keys) { const [tld, day] = key.split('|'); if (DAY.test(day)) publishReceipt(tld, day); }
   }
 
   // The day through which every zone/day receipt has been written, kept across restarts.
@@ -931,7 +965,7 @@ function createZoneReleaseWatch({
         await new Promise(resolve => setTimeout(resolve, 100));
       }
       await Promise.all([ingesting, ...active.values()]);
-      while (outbox.length) if (!flush()) break;
+      while (outbox.length) if (!timed('write confirmed names', flush)) break;
       await publishCoverage();
       return { days, checked, registries: seen.size };
     } finally {
@@ -1044,7 +1078,7 @@ function createZoneReleaseWatch({
       lapsedUnchecked: lapsedEver,
       checks: {
         inFlight: state.inFlight, lastAnsweredAt: lastDecisive ? iso(lastDecisive) : null, thisProcess: state.checkedThisProcess, unheard: state.unheard,
-        releasedThisProcess: state.releasedThisProcess, toWrite: outbox.length, registriesActive: registries.size, registryList: state.registryList,
+        releasedThisProcess: state.releasedThisProcess, toWrite: outbox.length, mainDatabase: { share: mainWriteShare, heldMs: mainWrites.heldMs, names: mainWrites.names, lastMs: mainWrites.lastMs, lastNames: mainWrites.lastNames, refusedInARow: mainWrites.failures }, registriesActive: registries.size, registryList: state.registryList,
         busiestRegistries: busiest, slowedRegistries: slowed.slice(0, 25), slowedRegistryCount: slowed.length,
       },
       slowSteps: { ...slowSteps, thresholdMs: slowStepMs },
