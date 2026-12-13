@@ -2327,6 +2327,9 @@ const app = {
         const endsTodayOn = state.dateWindow === 'today';
         document.getElementById('empty-msg').textContent = this.isExpiredView() && state.expiredCoverage?.complete === false
           ? `${state.expiredCoverage.reason || 'Complete authoritative drop coverage is unavailable.'} Partial names are intentionally hidden.`
+          : this.isExpiredView() && (Number(state.expiredCoverage?.pendingRelease?.awaitingCheck || 0) + Number(state.expiredCoverage?.pendingRelease?.notYetDue || 0)) > 0
+          // Names that left the zone and are not confirmed yet: an empty list is not "nothing dropped".
+          ? `No name is confirmed registerable in this window yet. ${Number(state.expiredCoverage.pendingRelease.awaitingCheck || 0).toLocaleString()} that left the zone are being checked and ${Number(state.expiredCoverage.pendingRelease.notYetDue || 0).toLocaleString()} are still held by their registry. Each one shows here the day it is confirmed.`
           : this.isExpiredView()
           ? 'The complete covered universe contains no registerable dropped domains matching this window.'
           : (auctionStream && endsTodayOn)

@@ -90,3 +90,9 @@ test('a lane thread that dies is started again and the fault shows in health', a
     await lane.stop();
   }
 });
+
+test('the Expired page says how many names are still being checked when none is confirmed yet', () => {
+  const page = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'public', 'js', 'app.js'), 'utf8');
+  const empty = page.slice(page.indexOf("document.getElementById('empty-msg').textContent = this.isExpiredView()"));
+  assert.match(empty.slice(0, 1600), /pendingRelease\?\.awaitingCheck[\s\S]*No name is confirmed registerable in this window yet[\s\S]*are being checked[\s\S]*still held by their registry/);
+});
