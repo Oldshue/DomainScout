@@ -96,7 +96,7 @@ function rig(answers, { zone = 'co', lifecycles = LIFECYCLES } = {}) {
     source TEXT, status TEXT DEFAULT 'active', auction_end TEXT, age_years INTEGER, registration_available INTEGER,
     availability_checked_at TEXT, quality_score INTEGER DEFAULT 0, quality_reasons TEXT, length INTEGER,
     has_numbers INTEGER DEFAULT 0, has_hyphens INTEGER DEFAULT 0, drop_date TEXT, expiry_date TEXT, registry_expiry TEXT,
-    discovered_at TEXT, UNIQUE(domain, stream))`);
+    discovered_at TEXT, saved INTEGER DEFAULT 0, notes TEXT, UNIQUE(domain, stream))`);
   const clock = { ms: NOW };
   const asked = [];
   const events = [];
@@ -239,4 +239,21 @@ test('a second registry is a lifecycle entry', async () => {
   const row = r.row('orchard.example', 'pending-delete');
   assert.equal(row.tld, '.example');
   assert.equal(row.auction_end, new Date(Date.parse('2026-12-12T03:00:00Z') + 23 * DAY_MS).toISOString());
+});
+
+test('a saved name keeps its row when the watch ends', async () => {
+  const answers = { 'acadex.co': REDEMPTION, 'orchard.co': REDEMPTION };
+  const r = rig(answers);
+  r.publish('2026-12-13', { 'drops.tsv': 'acadex\tco\tx\norchard\tco\tx\n', 'undelegated.tsv': '' });
+  await r.run();
+  r.db.prepare("UPDATE domains SET saved = 1 WHERE domain = 'acadex.co'").run();
+  answers['acadex.co'] = ACTIVE;
+  answers['orchard.co'] = ACTIVE;
+  r.clock.ms = NOW + 8 * DAY_MS;
+  await r.run();
+  const kept = r.row('acadex.co', 'pending-delete');
+  assert.equal(kept.saved, 1);
+  assert.equal(kept.lifecycle_stage, 'renewed');
+  assert.equal(kept.auction_end, null);
+  assert.equal(r.row('orchard.co', 'pending-delete'), undefined);
 });

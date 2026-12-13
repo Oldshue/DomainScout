@@ -2546,6 +2546,9 @@ const app = {
           dropsCell = `<span style="color:var(--muted);font-size:11px" title="${titlePrefix} ${dateStr} at ${timeStr}">${dateStr}</span>`;
         }
       }
+    } else if (d.stream === 'pending-delete' && ['renewed', 'released', 'not-registered'].includes(d.lifecycle_stage)) {
+      const ended = { renewed: 'Renewed by its owner', released: 'Released', 'not-registered': 'Not registered' }[d.lifecycle_stage];
+      dropsCell = `<span style="color:var(--muted);font-size:11px">${ended}</span>`;
     } else if (d.stream === 'pending-delete' && d.lifecycle_stage && d.auction_end) {
       // Registry drop watch: the registry's own stage and the estimated release.
       const exp = new Date(d.auction_end);
