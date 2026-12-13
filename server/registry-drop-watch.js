@@ -30,6 +30,7 @@ const readline = require('node:readline');
 
 const DAY_MS = 86400000;
 const HOUR_MS = 3600000;
+const PROVIDER = 'registry-drop-watch';
 const SOURCE = 'Registry Drop Watch';
 const LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
@@ -195,10 +196,12 @@ function createRegistryDropWatch({
   log = console,
   computeQuality = null,
   recordDropEvent = null,
+  dropUniverse = null,
   lookbackDays = 3,
 } = {}) {
   if (!db) throw new Error('registry drop watch needs a database');
   ensureSchema(db);
+  if (!recordDropEvent && dropUniverse) recordDropEvent = dropUniverse.recordDropEvent;
   const zones = watchedZones(env, lifecycles);
   const state = Object.fromEntries(zones.map(tld => [tld, {
     lastTickAt: null, lastCheckAt: null, lastOkAt: null, lastError: null, cooldownUntil: 0, running: false, checkedThisProcess: 0,
@@ -263,19 +266,26 @@ function createRegistryDropWatch({
   const deletePending = db.prepare(`DELETE FROM domains WHERE domain = ? AND stream = 'pending-delete' AND source = '${SOURCE}' AND NOT (${kept})`);
   const closePending = db.prepare(`UPDATE domains SET lifecycle_stage = ?, auction_end = NULL WHERE domain = ? AND stream = 'pending-delete' AND source = '${SOURCE}'`);
   const removePending = { run: (domain, ending) => { deletePending.run(domain); closePending.run(ending, domain); } };
+  // The registry answering "no such name" is the availability proof, so a
+  // released name is written as registerable at once. The availability checker
+  // looks again later and flips it when somebody registers the name.
+  const domainColumns = new Set(db.prepare('PRAGMA table_info(domains)').all().map(column => column.name));
+  const proofColumns = ['availability_source', 'first_available_at'].filter(column => domainColumns.has(column));
   const projectReleased = db.prepare(`
     INSERT INTO domains (
-      domain, base_name, tld, stream, source, status, lifecycle_stage, registration_available,
-      length, has_numbers, has_hyphens, drop_date, discovered_at
+      domain, base_name, tld, stream, source, status, lifecycle_stage, registration_available, availability_checked_at,
+      ${proofColumns.map(column => `${column}, `).join('')}length, has_numbers, has_hyphens, drop_date, discovered_at
     ) VALUES (
-      @domain, @base_name, @tld, 'just-dropped', '${SOURCE}', 'active', 'released', NULL,
-      @length, @has_numbers, @has_hyphens, @drop_date, @discovered_at
+      @domain, @base_name, @tld, 'just-dropped', '${SOURCE}', 'active', @stage, 1, @checked_at,
+      ${proofColumns.map(column => (column === 'availability_source' ? "'registry-rdap', " : '@checked_at, ')).join('')}@length, @has_numbers, @has_hyphens, @drop_date, @discovered_at
     )
     ON CONFLICT(domain, stream) DO UPDATE SET
       source = CASE WHEN domains.source = 'Availability Confirmation' THEN domains.source ELSE excluded.source END,
-      status = 'active', lifecycle_stage = 'released',
-      registration_available = CASE WHEN excluded.drop_date > COALESCE(domains.drop_date, '') THEN NULL ELSE domains.registration_available END,
-      availability_checked_at = CASE WHEN excluded.drop_date > COALESCE(domains.drop_date, '') THEN NULL ELSE domains.availability_checked_at END,
+      status = 'active', lifecycle_stage = excluded.lifecycle_stage,
+      registration_available = 1, availability_checked_at = excluded.availability_checked_at,
+      ${proofColumns.map(column => (column === 'availability_source'
+        ? 'availability_source = excluded.availability_source,'
+        : 'first_available_at = CASE WHEN excluded.drop_date > COALESCE(domains.drop_date, \'\') THEN excluded.first_available_at ELSE COALESCE(domains.first_available_at, excluded.first_available_at) END,')).join('\n      ')}
       drop_date = MAX(COALESCE(domains.drop_date, ''), excluded.drop_date)
   `);
 
@@ -339,6 +349,50 @@ function createRegistryDropWatch({
     return out;
   }
 
+  // Expired reads only extensions with a connected drop source whose every day
+  // is accounted for. This lane is that source for the zones it watches: one
+  // receipt per day from the first observed day, equal to the drop ledger's own
+  // totals, and a status that is good only while the lane is healthy.
+  function publishReceipt(tld, day) {
+    if (!dropUniverse) return;
+    const counts = dropUniverse.dropEventDayCounts({ tld: `.${tld}`, source: SOURCE, from: day }).find(row => row.date === day)
+      || { observed: 0, available: 0, unavailable: 0, unknown: 0 };
+    dropUniverse.recordCoverageReceipt({
+      tld: `.${tld}`, date: day, source: SOURCE, status: Number(counts.unknown) ? 'partial' : 'complete',
+      observed: counts.observed, available: counts.available, unavailable: counts.unavailable, unknown: counts.unknown,
+    });
+  }
+
+  let coveragePublishedAt = 0;
+  function publishCoverage({ force = false } = {}) {
+    if (!dropUniverse || !zones.length) return null;
+    const nowMs = now();
+    if (!force && nowMs - coveragePublishedAt < 5 * 60000) return null;
+    coveragePublishedAt = nowMs;
+    const today = iso(nowMs).slice(0, 10);
+    const zoneHealth = computeHealth();
+    const starts = [];
+    for (const tld of zones) {
+      const first = db.prepare('SELECT MIN(day) AS day FROM registry_drop_watch_files WHERE tld = ?').get(tld)?.day;
+      if (!first) continue;
+      starts.push(first);
+      dropUniverse.registerDropSource({
+        tld: `.${tld}`, source: SOURCE, sourceKind: 'registry-lifecycle-watch', coverageStartedOn: first,
+        metadata: { provider: PROVIDER, contract: 'registry-record-gone-for-a-name-recorded-as-registered' },
+      });
+      const floor = iso(nowMs - 366 * DAY_MS).slice(0, 10);
+      for (let ms = Date.parse(`${first > floor ? first : floor}T00:00:00.000Z`); ms <= nowMs; ms += DAY_MS) publishReceipt(tld, iso(ms).slice(0, 10));
+    }
+    if (!starts.length) return null;
+    const down = zones.filter(tld => !zoneHealth.zones[tld].ok);
+    dropUniverse.recordDropSourceStatus({
+      source: SOURCE, provider: PROVIDER, lastUpdate: today, availableFrom: starts.sort()[0], checkedAt: iso(nowMs),
+      status: down.length ? 'error' : 'ok',
+      error: down.length ? down.map(tld => `.${tld}: ${zoneHealth.zones[tld].reason}`).join('; ') : null,
+    });
+    return { ok: !down.length, zones: starts.length };
+  }
+
   function apply(row, result, nowMs) {
     const tld = row.tld;
     const lifecycle = lifecycles[tld];
@@ -369,24 +423,31 @@ function createRegistryDropWatch({
     }
     if (result.stage === STAGE_RELEASED) {
       record.closed_at = iso(nowMs);
-      // Only a name this lane saw registered is a release. A name the registry
-      // had already let go before the first look carries no release date.
+      // A name this lane saw registered was released now. A name the registry
+      // had already let go before the first look was registered when DomainScout
+      // recorded it and is free today; its release day was not seen, so the row
+      // says so and carries the day it was confirmed free.
       const isRelease = Boolean(row.seen_registered);
+      const today = iso(nowMs).slice(0, 10);
       record.closed_reason = isRelease ? 'released' : 'not-registered';
       db.transaction(() => {
         saveResult.run(record);
         removePending.run(row.domain, isRelease ? 'released' : 'not-registered');
-        if (isRelease) {
-          projectReleased.run({ ...base, drop_date: iso(nowMs).slice(0, 10), discovered_at: iso(nowMs) });
-          if (recordDropEvent) {
-            recordDropEvent({
-              domain: row.domain, tld: `.${tld}`, source: SOURCE, sourceKind: 'registry-lifecycle-watch',
-              sourceEventAt: iso(nowMs), releasedAt: iso(nowMs),
-              priorRegisteredEvidence: wasExpiring
-                ? `${SOURCE}: registry record showed ${row.stage} on ${String(row.checked_at || '').slice(0, 10)}; no record on ${iso(nowMs).slice(0, 10)}`
-                : `${SOURCE}: delegated in the zone on ${row.first_seen_day}; no registry record on ${iso(nowMs).slice(0, 10)}`,
-            });
-          }
+        projectReleased.run({
+          ...base, stage: isRelease ? 'released' : 'released-earlier', checked_at: iso(nowMs), drop_date: today, discovered_at: iso(nowMs),
+        });
+        if (recordDropEvent) {
+          recordDropEvent({
+            domain: row.domain, tld: `.${tld}`, source: SOURCE, sourceKind: 'registry-lifecycle-watch',
+            sourceEventAt: `${today}T00:00:00.000Z`, releasedAt: iso(nowMs),
+            registrationAvailable: true, availabilitySource: 'registry-rdap', availabilityCheckedAt: iso(nowMs),
+            priorRegisteredEvidence: wasExpiring
+              ? `${SOURCE}: registry record showed ${row.stage} on ${String(row.checked_at || '').slice(0, 10)}; no record on ${today}`
+              : isRelease
+                ? `${SOURCE}: delegated in the zone on ${row.first_seen_day}; no registry record on ${today}`
+                : `${SOURCE}: recorded by DomainScout as a registered name before ${row.first_seen_day}; no registry record on ${today}`,
+          });
+          publishReceipt(tld, today);
         }
       })();
       return isRelease ? 'released' : 'not-registered';
@@ -476,7 +537,10 @@ function createRegistryDropWatch({
 
   async function tick(options) {
     await ingestRecent();
-    return Promise.all(zones.map(tld => runZone(tld, options)));
+    const results = await Promise.all(zones.map(tld => runZone(tld, options)));
+    try { publishCoverage(); }
+    catch (error) { log.error?.(`[DropWatch] coverage could not be published: ${error.message}`); }
+    return results;
   }
 
   // /api/health is read often; the counts are recomputed at most twice a minute.
@@ -528,7 +592,7 @@ function createRegistryDropWatch({
     return { ok: Object.values(out).every(zone => zone.ok), zones: out };
   }
 
-  return { zones, ingestFile, ingestRecent, runZone, tick, health, computeHealth };
+  return { zones, ingestFile, ingestRecent, runZone, tick, health, computeHealth, publishCoverage };
 }
 
 module.exports = {

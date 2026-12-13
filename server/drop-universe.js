@@ -155,9 +155,19 @@ function getExpiredUniverseCoverage({ days = 30, tlds, now = new Date(), maxStat
   const missingSourceTlds = selectedTlds.filter(tld => !sourcesByTld.has(tld));
   const staleStatusTlds = selectedTlds.filter(tld => !latestByTld.has(tld));
   const missingDays = [];
+  // A source that began inside the window covers the window from the day it
+  // began: the days before it hold no drop of that extension to show, so they
+  // are not counted as missing. The answer names each such extension and the
+  // day its coverage starts. Every day from there on must still be complete.
+  const partialWindowTlds = [];
   for (const tld of selectedTlds) {
     const adapters = sourcesByTld.get(tld) || [];
+    const starts = adapters.map(source => source.coverage_started_on).filter(Boolean).sort();
+    const coveredFrom = adapters.length && starts.length === adapters.length && starts[0] <= dates[dates.length - 1]
+      ? starts[0] : null;
+    if (coveredFrom && coveredFrom > dates[0]) partialWindowTlds.push({ tld, coveredFrom });
     for (const date of dates) {
+      if (coveredFrom && date < coveredFrom) continue;
       const covered = adapters.some(source => {
         if (source.coverage_started_on && date < source.coverage_started_on) return false;
         return completeKeys.has(`${tld}|${date}|${source.source}`);
@@ -197,6 +207,7 @@ function getExpiredUniverseCoverage({ days = 30, tlds, now = new Date(), maxStat
     staleStatusTlds,
     missingDayCount: missingDays.length,
     missingDays: missingDays.slice(0, 250),
+    partialWindowTlds,
     sourceCount: sources.length,
     sources: sources.slice(0, 250),
     sourceStatuses: statuses.slice(0, 250),
@@ -206,6 +217,17 @@ function getExpiredUniverseCoverage({ days = 30, tlds, now = new Date(), maxStat
     totals,
     reason,
   };
+}
+
+/** Per-day counts of one source's drop events for one extension, from the trigger-kept daily totals. */
+function dropEventDayCounts({ tld, source, from = null } = {}) {
+  return db.prepare(`
+    SELECT coverage_date AS date, observed_count AS observed, available_count AS available,
+           unavailable_count AS unavailable, unknown_count AS unknown
+    FROM drop_event_daily_counts
+    WHERE tld = ? AND source = ? AND coverage_date >= ?
+    ORDER BY coverage_date
+  `).all(normalizeTld(tld), String(source || '').trim(), from ? utcDate(from) : '0000-00-00');
 }
 
 function strictExpiredWhere(window = 30, prefix = '') {
@@ -416,6 +438,7 @@ function hasDropEvent(domain) {
 
 module.exports = {
   coverageDates,
+  dropEventDayCounts,
   getExpiredUniverseCoverage,
   getDropSourceStatus,
   hasDropEvent,
