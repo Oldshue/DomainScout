@@ -589,11 +589,77 @@ async function fetchRDAP(domain, url, tld) {
 }
 
 // RDAP (modern WHOIS replacement) — ICANN-standardized, free
+// Every registry's own RDAP server, from the IANA bootstrap list. Without it a
+// name in an extension missing from REGISTRY_RDAP_BASES goes through rdap.org,
+// one shared redirector with one shared rate limit for a thousand registries.
+// Loaded in the background and refreshed daily; until it has loaded, and for
+// an extension it does not list, rdap.org is still the reader.
+const RDAP_BOOTSTRAP_URL = 'https://data.iana.org/rdap/dns.json';
+const RDAP_BOOTSTRAP_TTL_MS = 24 * 3600 * 1000;
+const rdapBootstrap = { bases: new Map(), loadedAt: 0, triedAt: 0, loading: null, error: null };
+
+function parseRdapBootstrap(data) {
+  const bases = new Map();
+  for (const service of Array.isArray(data?.services) ? data.services : []) {
+    const [tlds, urls] = Array.isArray(service) ? service : [];
+    const url = (Array.isArray(urls) ? urls : []).find(value => /^https:\/\//i.test(String(value || '')));
+    if (!url) continue;
+    const base = `${String(url).replace(/\/+$/, '')}/domain/`;
+    for (const tld of Array.isArray(tlds) ? tlds : []) {
+      const clean = String(tld || '').trim().toLowerCase().replace(/^\.+/, '');
+      if (clean) bases.set(`.${clean}`, base);
+    }
+  }
+  return bases;
+}
+
+function ensureRdapBootstrap({ client = axios, now = Date.now() } = {}) {
+  if (rdapBootstrap.loading) return rdapBootstrap.loading;
+  if (rdapBootstrap.loadedAt && now - rdapBootstrap.loadedAt < RDAP_BOOTSTRAP_TTL_MS) return Promise.resolve(rdapBootstrap.bases.size);
+  // A failed load is retried, but not on every lookup.
+  if (rdapBootstrap.triedAt && now - rdapBootstrap.triedAt < 10 * 60 * 1000) return Promise.resolve(rdapBootstrap.bases.size);
+  rdapBootstrap.triedAt = now;
+  rdapBootstrap.loading = client.get(RDAP_BOOTSTRAP_URL, { timeout: 15000 })
+    .then((resp) => {
+      const bases = parseRdapBootstrap(resp.data);
+      if (!bases.size) throw new Error('RDAP bootstrap list was empty');
+      rdapBootstrap.bases = bases;
+      rdapBootstrap.loadedAt = Date.now();
+      rdapBootstrap.error = null;
+    })
+    .catch((err) => { rdapBootstrap.error = err?.message || 'RDAP bootstrap failed'; })
+    .then(() => { rdapBootstrap.loading = null; return rdapBootstrap.bases.size; });
+  return rdapBootstrap.loading;
+}
+
+/** The registry RDAP base for an extension ('.com'), or null when only rdap.org is known. */
+function rdapBaseForTld(tld) {
+  const key = String(tld || '').trim().toLowerCase().replace(/^\.*/, '.');
+  return REGISTRY_RDAP_BASES[key] || rdapBootstrap.bases.get(key) || null;
+}
+
+/**
+ * The server whose rate limit governs an availability check of this extension:
+ * the WHOIS server when the checker decides by WHOIS, else the registry's RDAP
+ * host, else the shared rdap.org redirector. Lanes pace their checks per key.
+ */
+function availabilityRegistryKey(tld) {
+  const key = String(tld || '').trim().toLowerCase().replace(/^\.*/, '.');
+  if (WHOIS_AVAILABILITY_SERVERS[key]) return WHOIS_AVAILABILITY_SERVERS[key];
+  const base = rdapBaseForTld(key);
+  if (base) {
+    try { return new URL(base).host; } catch (_) { /* fall through */ }
+  }
+  return 'rdap.org';
+}
+
 async function checkRDAP(domain) {
   const tld = tldFromDomain(domain);
   const encoded = encodeURIComponent(domain);
   const urls = [];
-  if (REGISTRY_RDAP_BASES[tld]) urls.push(`${REGISTRY_RDAP_BASES[tld]}${encoded}`);
+  if (!REGISTRY_RDAP_BASES[tld]) void ensureRdapBootstrap();
+  const registryBase = rdapBaseForTld(tld);
+  if (registryBase) urls.push(`${registryBase}${encoded}`);
   urls.push(`https://rdap.org/domain/${encoded}`);
 
   for (const url of urls) {
@@ -682,6 +748,10 @@ module.exports = {
   parseGoDaddyAvailabilityRow,
   checkWayback,
   checkRDAP,
+  availabilityRegistryKey,
+  ensureRdapBootstrap,
+  parseRdapBootstrap,
+  rdapBaseForTld,
   checkTldsTaken,
   checkTldsTakenFull,
 };

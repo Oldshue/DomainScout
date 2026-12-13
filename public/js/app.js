@@ -636,10 +636,13 @@ const app = {
       const window = state.expiredCoverage?.windowStart && state.expiredCoverage?.windowEnd
         ? ` · ${coveredFrom || state.expiredCoverage.windowStart}–${state.expiredCoverage.windowEnd}`
         : '';
+      // Names that left their zone and are due for release but not checked yet.
+      const awaiting = Number(state.expiredCoverage?.pendingRelease?.awaitingCheck || 0);
+      const queued = awaiting > 0 ? ` · ${awaiting.toLocaleString()} more being checked` : '';
       el.className = `view-scope ${blocked ? 'blocked' : 'expired'}`;
       el.textContent = blocked
         ? `Expired · ${expired[1]} complete drop days${tld}${window} · BLOCKED (no partial names)`
-        : `Expired · ${coveredFrom ? 'every drop day on record' : `${expired[1]} complete drop days`}${tld}${window} · confirmed registerable only`;
+        : `Expired · ${coveredFrom ? 'every drop day on record' : `${expired[1]} complete drop days`}${tld}${window} · confirmed registerable only${queued}`;
       return;
     }
     if (state.stream === 'pending-delete') {
