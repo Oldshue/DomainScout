@@ -309,3 +309,40 @@ test('a tape backlog being read is not a fault; one that stops moving is', async
   assert.equal(read.tape.unreadDays, 0);
   assert.equal(read.ok, true, read.reason || '');
 });
+
+test('another writer of the main database cannot make the lane lose a write', async () => {
+  // Production: "database is locked". A transaction that read first and wrote
+  // later was refused outright whenever another writer committed in between.
+  const other = new (require('better-sqlite3'))(db.name, { timeout: 0 });
+  other.exec('CREATE TABLE IF NOT EXISTS other_writer (n INTEGER)');
+  const queueDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zone-release-queue-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zone-release-universe-'));
+  const clock = { ms: START };
+  let heldOut = 0;
+  const refused = [];
+  const contended = {
+    ...dropUniverse,
+    dropEventDayCounts(args) {
+      const rows = dropUniverse.dropEventDayCounts(args);
+      try { other.prepare('INSERT INTO other_writer VALUES (1)').run(); } catch (error) { if (/locked|busy/i.test(error.message)) heldOut += 1; else throw error; }
+      return rows;
+    },
+    recordCoverageReceipt(args) {
+      try { return dropUniverse.recordCoverageReceipt(args); } catch (error) { refused.push(error.message); throw error; }
+    },
+  };
+  const watch = createZoneReleaseWatch({
+    db, dataDir: queueDir, universeDir: dir, dropUniverse: contended,
+    now: () => clock.ms, log: { error() {}, warn() {} },
+    check: async () => AVAILABLE,
+  });
+  publishTape(dir, day(0), { zones: ['lockzone'], drops: `brand\tlockzone\t${day(-1)}\n` });
+  await watch.tick({ budgetMs: 4000, sleep: async () => {} });
+  const published = await watch.publishCoverage({ force: true });
+  other.close();
+  assert.deepEqual(refused, [], 'no write of the lane was refused');
+  assert.notEqual(published?.ok, false, `coverage was published: ${published?.error || ''}`);
+  assert.ok(heldOut > 0, 'the other writer waited behind the lane instead of invalidating its transaction');
+  assert.equal(watch.computeHealth().ok, true);
+  assert.equal(dropUniverse.getExpiredUniverseCoverage({ tld: '.lockzone', now: new Date(clock.ms) }).complete, true);
+});

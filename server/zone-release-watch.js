@@ -448,7 +448,7 @@ function createZoneReleaseWatch({
     if (!retaken.length) return;
     const checkedAt = iso(now());
     try {
-      db.transaction(() => {
+      mainWrite(() => {
         for (const item of retaken) {
           markTaken.run({ domain: item.domain, checked_at: checkedAt });
           dropUniverse.recordDropAvailability({
@@ -456,7 +456,7 @@ function createZoneReleaseWatch({
           });
           touchedDays.add(`${item.tld}|${item.releasedDay}`);
         }
-      })();
+      });
       queue.transaction(() => { for (const item of retaken) bumpStat.retaken.run(day, item.tld, 1); })();
     } catch (error) {
       // The availability checker's own recheck still flips these later.
@@ -645,7 +645,7 @@ function createZoneReleaseWatch({
     // Short transactions: other writers of the main database wait behind each one.
     const items = outbox.splice(0, 50);
     try {
-      db.transaction(() => {
+      mainWrite(() => {
         for (const { row, result, at, day } of items) {
           const base = shape(row.domain, row.tld);
           const sawRegistered = Boolean(row.seen_registered);
@@ -670,7 +670,7 @@ function createZoneReleaseWatch({
           });
           touchedDays.add(`${row.tld}|${day}`);
         }
-      })();
+      });
     } catch (error) {
       outbox.unshift(...items);
       state.lastFlushError = error.message;
@@ -734,6 +734,12 @@ function createZoneReleaseWatch({
     return checked;
   }
 
+  // Every write to the main database takes the write lock up front. A
+  // transaction that reads first and writes later is refused outright
+  // ("database is locked", no waiting) when another writer commits in between,
+  // and the main database always has other writers.
+  function mainWrite(fn) { return db.transaction(fn).immediate(); }
+
   // ── coverage ─────────────────────────────────────────────────────────────
   function publishReceipt(tld, day) {
     const counts = dropUniverse.dropEventDayCounts({ tld: `.${tld}`, source: SOURCE, from: day }).find(row => row.date === day)
@@ -749,7 +755,7 @@ function createZoneReleaseWatch({
     const keys = [...touchedDays];
     touchedDays.clear();
     try {
-      db.transaction(() => { for (const key of keys) { const [tld, day] = key.split('|'); if (DAY.test(day)) publishReceipt(tld, day); } })();
+      mainWrite(() => { for (const key of keys) { const [tld, day] = key.split('|'); if (DAY.test(day)) publishReceipt(tld, day); } });
     } catch (error) {
       for (const key of keys) touchedDays.add(key);
       state.lastPublishError = error.message;
@@ -772,9 +778,9 @@ function createZoneReleaseWatch({
     // published, and the view shuts for these extensions until it clears.
     if (!verdict.ok && !publishedFrom) return null;
     try {
-      for (let offset = 0; offset < zones.length; offset += 50) {
-        const chunk = zones.slice(offset, offset + 50);
-        timed('coverage receipts', () => db.transaction(() => {
+      for (let offset = 0; offset < zones.length; offset += 10) {
+        const chunk = zones.slice(offset, offset + 10);
+        timed('coverage receipts', () => mainWrite(() => {
           for (const zone of chunk) {
             dropUniverse.registerDropSource({
               tld: `.${zone.tld}`, source: SOURCE, sourceKind: 'zone-departure-watch', coverageStartedOn: zone.started_on,
@@ -786,7 +792,7 @@ function createZoneReleaseWatch({
             const start = [from, zone.started_on, floor].sort().at(-1);
             for (let ms = Date.parse(`${start}T00:00:00.000Z`); ms <= nowMs; ms += DAY_MS) publishReceipt(zone.tld, dayOf(ms));
           }
-        })());
+        }));
         await yieldToEventLoop();
       }
       publishedFrom = today;
