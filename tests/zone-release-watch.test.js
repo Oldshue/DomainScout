@@ -346,3 +346,29 @@ test('another writer of the main database cannot make the lane lose a write', as
   assert.equal(watch.computeHealth().ok, true);
   assert.equal(dropUniverse.getExpiredUniverseCoverage({ tld: '.lockzone', now: new Date(clock.ms) }).complete, true);
 });
+
+test('an answer the lane could not hear while its own thread was held is not counted against the registry', async () => {
+  // Production: reading the tape backlog held the thread, lookups in flight
+  // timed out unheard, and every registry was slowed for it.
+  let calls = 0;
+  const { watch, dir, run, at } = makeWatch({
+    env: { DOMAINSCOUT_ZONE_RELEASE_HELD_LIMIT_MS: '50' },
+    answers: () => {
+      calls += 1;
+      if (calls > 1) return AVAILABLE;
+      const until = Date.now() + 300;
+      while (Date.now() < until) { /* the thread is held, as a tape batch holds it */ }
+      return NO_ANSWER;
+    },
+  });
+  publishTape(dir, day(0), { zones: ['heldzone'], drops: `brand\theldzone\t${day(-1)}\n` });
+  await run();
+  const health = watch.computeHealth();
+  assert.equal(health.checks.unheard, 1);
+  assert.equal(calls, 2, 'the name kept its place and was asked about again');
+  const registry = health.checks.busiestRegistries.concat(health.checks.slowedRegistries || []).find(Boolean);
+  assert.ok(!registry || !registry.unanswered, 'nothing was counted against the registry');
+  assert.equal(health.checks.slowedRegistryCount, 0);
+  const coverage = dropUniverse.getExpiredUniverseCoverage({ tld: '.heldzone', now: at() });
+  assert.deepEqual(expiredNames(coverage, '.heldzone'), ['brand.heldzone']);
+});
