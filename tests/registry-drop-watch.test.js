@@ -270,3 +270,58 @@ test('a saved name keeps its row when the watch ends', async () => {
   assert.equal(kept.auction_end, null);
   assert.equal(r.row('orchard.co', 'pending-delete'), undefined);
 });
+
+test('names whose label is live in another observed zone get their first look before the rest of the backlog', async () => {
+  const { markSiblings } = require('../server/drop-watch-sibling-thread');
+  const answers = {};
+  const r = rig(answers);
+  r.db.exec(`CREATE TABLE sibling_tld_status (
+    base_name TEXT NOT NULL, tld TEXT NOT NULL, status TEXT NOT NULL, source TEXT NOT NULL,
+    checked_at TEXT NOT NULL, PRIMARY KEY (base_name, tld)) WITHOUT ROWID`);
+  r.publish('2026-12-13', { 'undelegated.tsv': 'aaa\tco\nbbb\tco\nlumen\tco\nzzz\tco\n' });
+  await r.watch.ingestRecent();
+  const result = await markSiblings({
+    db: r.db, tld: 'co', siblingZones: ['ai', 'io', 'co'], backlogPriority: 3, siblingPriority: 5, pauseMs: 0,
+    loadLabels: async zone => new Set(zone === 'ai' ? ['lumen', 'other'] : ['lumen']),
+  });
+  assert.deepEqual({ matched: result.matched, prioritized: result.prioritized, recorded: result.recorded }, { matched: 1, prioritized: 1, recorded: 2 });
+  assert.deepEqual(result.zones, { ai: 2, io: 1 });
+  assert.deepEqual(
+    r.db.prepare("SELECT tld, status, source FROM sibling_tld_status WHERE base_name = 'lumen' ORDER BY tld").all(),
+    [{ tld: '.ai', status: 'taken', source: 'observed-zone' }, { tld: '.io', status: 'taken', source: 'observed-zone' }],
+  );
+  await r.run();
+  assert.equal(r.asked[0], 'lumen.co');
+  assert.equal(r.asked.length, 4);
+  // Waiting first looks are not counted as overdue urgent work.
+  const health = r.watch.computeHealth();
+  assert.equal(health.zones.co.ok, true);
+});
+
+test('the sibling pass runs once for each observed zone day', async () => {
+  const calls = [];
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'drop-watch-siblings-'));
+  const db = new Database(':memory:');
+  db.exec(`CREATE TABLE domains (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, domain TEXT NOT NULL, base_name TEXT, tld TEXT NOT NULL, stream TEXT NOT NULL,
+    source TEXT, status TEXT DEFAULT 'active', auction_end TEXT, age_years INTEGER, registration_available INTEGER,
+    availability_checked_at TEXT, quality_score INTEGER DEFAULT 0, quality_reasons TEXT, length INTEGER,
+    has_numbers INTEGER DEFAULT 0, has_hyphens INTEGER DEFAULT 0, drop_date TEXT, expiry_date TEXT, registry_expiry TEXT,
+    discovered_at TEXT, saved INTEGER DEFAULT 0, notes TEXT, UNIQUE(domain, stream))`);
+  const watch = createRegistryDropWatch({
+    db, universeDir: dir, env: {}, now: () => NOW, log: { error() {} },
+    fetchImpl: async () => ({ status: 404, headers: new Map(), json: async () => ({}) }),
+    markSiblings: async (request) => { calls.push(request); return { matched: 3 }; },
+  });
+  const target = path.join(dir, '2026-12-13', 'ns-observed', 'co');
+  fs.mkdirSync(target, { recursive: true });
+  fs.writeFileSync(path.join(target, 'summary.json'), '{}');
+  fs.writeFileSync(path.join(target, 'undelegated.tsv'), 'aaa\tco\n');
+  await watch.tick({ budgetMs: 1000, sleep: async () => {} });
+  await watch.siblingsSettled();
+  await watch.tick({ budgetMs: 1000, sleep: async () => {} });
+  await watch.siblingsSettled();
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], { tld: 'co', day: '2026-12-13', backlogPriority: 3, siblingPriority: 5 });
+  assert.equal(watch.computeHealth().zones.co.siblings.matched, 3);
+});
