@@ -1603,4 +1603,6 @@ a.kw-ext:hover, a.kw-ext:focus-visible { color: var(--text); border-color: var(-
   #domain-table thead th { padding: 8px 5px; letter-spacing: 0; overflow: hidden; }
   #domain-table td { padding: 9px 5px; white-space: normal; }
   #domain-table .domain-cell-name { white-space: normal; overflow-wrap: anywhere; }
+  /* The count column is too narrow for the taken-in tags; the filter bar already names them. */
+  #domain-table .extension-evidence-divider, #domain-table .extension-selected-evidence { display: none; }
 }
