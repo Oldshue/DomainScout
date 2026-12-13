@@ -49,6 +49,9 @@ const LIFECYCLES = Object.freeze({
     // parallel requests with no refusal. One at a time with this pause is about
     // four a second (some 350,000 names a day); a 429 or 403 still parks the zone.
     minIntervalMs: 120,
+    // Measured from production 2026-12-13: one lane does about two lookups a
+    // second. Four lanes is about eight, an eighth of what the registry answered.
+    concurrency: 4,
   }),
 });
 
@@ -510,31 +513,37 @@ function createRegistryDropWatch({
           if (rows.length) break;
         }
         if (!rows.length) break;
-        for (const row of rows) {
-          if (Date.now() - started >= budgetMs || zone.cooldownUntil > now()) break;
-          const nowMs = now();
-          try {
-            const answer = await readRegistry(row.domain, lifecycle);
-            const result = classifyRegistryRecord(answer, lifecycle, nowMs);
-            if (!result) throw new Error('unreadable registry record');
-            const outcome = apply(row, result, nowMs);
-            tally[outcome] = (tally[outcome] || 0) + 1;
-            zone.lastOkAt = iso(nowMs);
-            zone.lastError = null;
-          } catch (error) {
-            if (error.cooldownMs) zone.cooldownUntil = nowMs + error.cooldownMs;
-            zone.lastError = `${row.domain}: ${error.message}`;
-            const failures = (row.failures || 0) + 1;
-            saveFailure.run({
-              domain: row.domain, checked_at: iso(nowMs), error: String(error.message || error).slice(0, 200),
-              next_check_at: iso(nowMs + Math.min(DAY_MS, 5 * 60000 * 2 ** Math.min(failures, 8))),
-            });
-            tally.failed = (tally.failed || 0) + 1;
+        // A few lookups at a time, each lane pausing between its own.
+        const queue = rows.slice();
+        const lane = async () => {
+          while (queue.length) {
+            if (Date.now() - started >= budgetMs || zone.cooldownUntil > now()) return;
+            const row = queue.shift();
+            const nowMs = now();
+            try {
+              const answer = await readRegistry(row.domain, lifecycle);
+              const result = classifyRegistryRecord(answer, lifecycle, nowMs);
+              if (!result) throw new Error('unreadable registry record');
+              const outcome = apply(row, result, nowMs);
+              tally[outcome] = (tally[outcome] || 0) + 1;
+              zone.lastOkAt = iso(nowMs);
+              zone.lastError = null;
+            } catch (error) {
+              if (error.cooldownMs) zone.cooldownUntil = nowMs + error.cooldownMs;
+              zone.lastError = `${row.domain}: ${error.message}`;
+              const failures = (row.failures || 0) + 1;
+              saveFailure.run({
+                domain: row.domain, checked_at: iso(nowMs), error: String(error.message || error).slice(0, 200),
+                next_check_at: iso(nowMs + Math.min(DAY_MS, 5 * 60000 * 2 ** Math.min(failures, 8))),
+              });
+              tally.failed = (tally.failed || 0) + 1;
+            }
+            zone.lastCheckAt = iso(nowMs);
+            zone.checkedThisProcess += 1;
+            await sleep(lifecycle.minIntervalMs);
           }
-          zone.lastCheckAt = iso(nowMs);
-          zone.checkedThisProcess += 1;
-          await sleep(lifecycle.minIntervalMs);
-        }
+        };
+        await Promise.all(Array.from({ length: Math.max(1, lifecycle.concurrency || 1) }, lane));
       }
     } finally {
       zone.running = false;
