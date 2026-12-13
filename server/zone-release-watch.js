@@ -201,12 +201,13 @@ function createZoneReleaseWatch({
   const maxInFlight = positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_CONCURRENCY, 120, 1, 1000);
   const checkTimeoutMs = positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_CHECK_TIMEOUT_MS, 20000, 1000, 120000);
   // The lane has its own thread, so a batch is sized for the disk, not for the server's requests.
-  const batchRows = positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_BATCH_ROWS, 2000, 10, 20000);
+  const batchRows = positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_BATCH_ROWS, 400, 10, 20000);
   const ingestPauseMs = positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_INGEST_PAUSE_MS, 5, 0, 1000);
   const bootedAt = now();
   // Checks wait behind whatever the lane does between two awaits. A step that
   // holds its thread too long is named in the log and in health.
   const slowStepMs = positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_SLOW_STEP_MS, 1000, 10, 60000);
+  const heldLimitMs = positiveInt(env.DOMAINSCOUT_ZONE_RELEASE_HELD_LIMIT_MS, 1500, 50, 60000);
   const slowSteps = { count: 0, worstMs: 0, worstStep: null, lastAt: null };
   function timed(step, fn) {
     const started = Date.now();
@@ -320,7 +321,7 @@ function createZoneReleaseWatch({
   const state = {
     lastTickAt: null, lastIngestAt: null, lastIngestError: null, ingesting: null, lastDayReadAt: null, publishFailingSince: null,
     lastDecisiveAt: null, lastFlushAt: null, lastFlushError: null, flushFailingSince: null,
-    lastPublishAt: 0, lastPublishError: null, inFlight: 0, running: false,
+    lastPublishAt: 0, lastPublishError: null, inFlight: 0, running: false, unheard: 0,
     checkedThisProcess: 0, releasedThisProcess: 0, registryList: null,
   };
 
@@ -416,13 +417,15 @@ function createZoneReleaseWatch({
       batch.push({ label, tld });
       rows += 1;
       if (batch.length >= batchRows) {
+        const started = Date.now();
         onBatch(batch);
         batch = [];
         batches += 1;
-        // The server answers requests between batches, and gets a clear
-        // stretch every few batches while a long backfill is being read.
-        if (batches % 8 === 0) await new Promise(resolve => setTimeout(resolve, ingestPauseMs));
-        else await yieldToEventLoop();
+        // Writing a batch holds this thread, and lookups in flight cannot be
+        // heard while it is held. After each batch the thread is left free for
+        // at least as long as the batch took, so reading a long backfill never
+        // takes more than half of the lane's time.
+        await new Promise(resolve => setTimeout(resolve, Math.max(ingestPauseMs, Date.now() - started)));
       }
     }
     if (batch.length) onBatch(batch);
@@ -543,15 +546,20 @@ function createZoneReleaseWatch({
   }
 
   // ── checks ───────────────────────────────────────────────────────────────
-  function promoteDue() {
+  // Short steps, at most once a second within a pass: this runs between
+  // lookups and must not hold the thread.
+  let promotedAt = 0;
+  function promoteDue({ force = false } = {}) {
+    if (!force && Date.now() - promotedAt < 1000) return;
+    promotedAt = Date.now();
     const nowSec = Math.floor(now() / 1000);
     for (const from of ['waiting', 'early']) {
-      for (let round = 0; round < 50; round += 1) if (promote.run(from, nowSec).changes < 1000) break;
+      for (let round = 0; round < 2; round += 1) if (promote.run(from, nowSec).changes < 1000) break;
     }
-    for (let round = 0; round < 20; round += 1) if (forgetReleased.run(nowSec).changes < 1000) break;
+    for (let round = 0; round < 2; round += 1) if (forgetReleased.run(nowSec).changes < 1000) break;
     // A required look that was never made in LAPSE_DAYS: the name leaves the list, counted.
     const lapseBefore = nowSec - LAPSE_DAYS * 86400;
-    for (let round = 0; round < 5; round += 1) {
+    for (let round = 0; round < 1; round += 1) {
       const rows = lapsedRows.all(lapseBefore);
       if (!rows.length) break;
       const today = dayOf(now());
@@ -562,6 +570,23 @@ function createZoneReleaseWatch({
       })();
       if (rows.length < 1000) break;
     }
+  }
+
+  // How long this thread was held (unable to hear an answer) since the pass
+  // began. A lookup that got no answer while the thread was held says nothing
+  // about its registry: the answer may have been waiting to be read.
+  const held = { totalMs: 0, beatAt: 0, timer: null };
+  function heldMs() { return held.totalMs + (held.beatAt ? Math.max(0, Date.now() - held.beatAt - 100) : 0); }
+  function watchHeld(on) {
+    if (held.timer) { clearInterval(held.timer); held.timer = null; held.beatAt = 0; }
+    if (!on) return;
+    held.beatAt = Date.now();
+    held.timer = setInterval(() => {
+      const at = Date.now();
+      held.totalMs += Math.max(0, at - held.beatAt - 100);
+      held.beatAt = at;
+    }, 100);
+    held.timer.unref?.();
   }
 
   function checkWithTimeout(domain) {
@@ -711,9 +736,17 @@ function createZoneReleaseWatch({
         busy.add(row.domain);
         pace.inFlight += 1;
         state.inFlight += 1;
+        const heldAtStart = heldMs();
         const task = checkWithTimeout(row.domain)
           .catch(error => ({ registration_available: null, availability_error: error?.message || 'availability check failed' }))
           .then((result) => {
+            if (result?.registration_available == null && !/rate limit|429|too many/i.test(String(result?.availability_error || ''))
+              && heldMs() - heldAtStart >= heldLimitMs) {
+              // Not counted against the registry, and the name keeps its place.
+              busy.delete(row.domain);
+              state.unheard += 1;
+              return;
+            }
             try { settle(row, result, pace); }
             catch (error) {
               busy.delete(row.domain);
@@ -817,6 +850,7 @@ function createZoneReleaseWatch({
   async function tick({ budgetMs = 50000, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
     if (state.running) return { skipped: true };
     state.running = true;
+    watchHeld(true);
     const deadline = Date.now() + budgetMs;
     try {
       state.lastTickAt = iso(now());
@@ -838,8 +872,10 @@ function createZoneReleaseWatch({
       const active = new Map();
       const seen = new Set();
       let checked = 0;
+      let firstRound = true;
       while (Date.now() < deadline) {
-        timed('due names', promoteDue);
+        timed('due names', () => promoteDue({ force: firstRound }));
+        firstRound = false;
         let started = 0;
         for (const { registry } of registriesWithWork.all()) {
           if (active.has(registry) || pacing(registry).cooldownUntil > now()) continue;
@@ -859,6 +895,7 @@ function createZoneReleaseWatch({
       return { days, checked, registries: seen.size };
     } finally {
       state.running = false;
+      watchHeld(false);
     }
   }
 
@@ -965,7 +1002,7 @@ function createZoneReleaseWatch({
       today: todayStats,
       lapsedUnchecked: lapsedEver,
       checks: {
-        inFlight: state.inFlight, lastAnsweredAt: lastDecisive ? iso(lastDecisive) : null, thisProcess: state.checkedThisProcess,
+        inFlight: state.inFlight, lastAnsweredAt: lastDecisive ? iso(lastDecisive) : null, thisProcess: state.checkedThisProcess, unheard: state.unheard,
         releasedThisProcess: state.releasedThisProcess, toWrite: outbox.length, registriesActive: registries.size, registryList: state.registryList,
         busiestRegistries: busiest, slowedRegistries: slowed.slice(0, 25), slowedRegistryCount: slowed.length,
       },
