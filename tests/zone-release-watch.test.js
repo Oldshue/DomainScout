@@ -13,6 +13,9 @@ const path = require('node:path');
 const test = require('node:test');
 
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zone-release-watch-'));
+// Tests write confirmed names at once; the share of the main database's write
+// lock the lane keeps to in production has its own test.
+process.env.DOMAINSCOUT_ZONE_RELEASE_MAIN_WRITE_SHARE = '100';
 process.env.RAILWAY_VOLUME_MOUNT_PATH = dataDir;
 const db = require('../server/db');
 const dropUniverse = require('../server/drop-universe');
@@ -48,7 +51,8 @@ function makeWatch({ answers, excludeTlds = [], env = {}, registryKeyForTld = nu
   const clock = { ms: START };
   const asked = [];
   const watch = createZoneReleaseWatch({
-    db, dataDir: queueDir, universeDir: dir, dropUniverse, excludeTlds, env, registryKeyForTld,
+    db, dataDir: queueDir, universeDir: dir, dropUniverse, excludeTlds, registryKeyForTld,
+    env: { DOMAINSCOUT_ZONE_RELEASE_MAIN_WRITE_SHARE: '100', ...env },
     now: () => clock.ms, log: { error() {}, warn() {} },
     check: async (domain) => { asked.push(domain); return answers(domain, clock.ms); },
   });
@@ -440,4 +444,43 @@ test('the pace a registry accepted is kept across a restart', async () => {
   await second.tick({ budgetMs: 4000, sleep: async () => {} });
   assert.equal(Number(second.queue.prepare("SELECT value FROM meta WHERE key = 'gap:pace.example'").pluck().get()), learned);
   assert.ok(!paceOf(second) || paceOf(second).gapMs == null || paceOf(second).gapMs <= learned);
+});
+
+test("the lane keeps to a tenth of the main database's write lock", async () => {
+  // Production: confirmed names were written as fast as registries confirmed
+  // them and the other writers of the main database were locked out.
+  const queueDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zone-release-queue-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zone-release-universe-'));
+  const writes = [];
+  const slow = {
+    ...dropUniverse,
+    recordDropEvent(args) {
+      const started = Date.now();
+      while (Date.now() < started + 40) { /* a slow write into a large database */ }
+      const result = dropUniverse.recordDropEvent(args);
+      writes.push({ started, ended: Date.now() });
+      return result;
+    },
+  };
+  const watch = createZoneReleaseWatch({
+    db, dataDir: queueDir, universeDir: dir, dropUniverse: slow,
+    env: { DOMAINSCOUT_ZONE_RELEASE_MAIN_WRITE_SHARE: '10', DOMAINSCOUT_ZONE_RELEASE_MAIN_WRITE_ROWS: '1', DOMAINSCOUT_ZONE_RELEASE_MAIN_WRITE_MIN_GAP_MS: '0', DOMAINSCOUT_ZONE_RELEASE_START_GAP_MS: '20' },
+    now: () => START, log: { error() {}, warn() {} }, check: async () => AVAILABLE,
+  });
+  publishTape(dir, day(-45), { zones: ['sharezone'], drops: 'aaaa\tsharezone\nbbbb\tsharezone\ncccc\tsharezone\n' });
+  publishTape(dir, day(0), { zones: ['sharezone'] });
+  // Passes run until all three are written; however long the machine takes,
+  // the lane stays away about nine times as long as it held the lock.
+  for (let pass = 0; pass < 60 && writes.length < 3; pass += 1) {
+    await watch.tick({ budgetMs: 500 });
+    assert.equal(watch.computeHealth().checks.toWrite + writes.length <= 3, true);
+  }
+  for (let i = 1; i < writes.length; i += 1) {
+    const held = writes[i - 1].ended - writes[i - 1].started;
+    assert.ok(held >= 40);
+    assert.ok(writes[i].started - writes[i - 1].ended >= held * 8, `stayed away ${writes[i].started - writes[i - 1].ended} ms after holding the lock ${held} ms`);
+  }
+  assert.equal(watch.computeHealth().checks.mainDatabase.share, 10);
+  assert.equal(watch.computeHealth().checks.toWrite, 0);
+  assert.equal(writes.length, 3);
 });
