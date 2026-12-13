@@ -391,3 +391,53 @@ test('a rebuilt list still marks a shown name taken when it comes back to its zo
   await rebuilt.run();
   assert.deepEqual(shown(), []);
 });
+
+test("a day's receipt is written with its ledger change, never after it", async () => {
+  // Production: between the two writes coverage read the day as missing, the
+  // unfiltered view answered nothing and the cached total stored 0.
+  const other = new (require('better-sqlite3'))(db.name, { readonly: true });
+  const committed = () => other.pragma('data_version', { simple: true });
+  const queueDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zone-release-queue-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zone-release-universe-'));
+  let afterEvent = null;
+  const apart = [];
+  const observed = {
+    ...dropUniverse,
+    recordDropEvent(args) { const result = dropUniverse.recordDropEvent(args); afterEvent = committed(); return result; },
+    recordCoverageReceipt(args) {
+      if (afterEvent != null && args.tld === '.onezone') { apart.push(committed() !== afterEvent); afterEvent = null; }
+      return dropUniverse.recordCoverageReceipt(args);
+    },
+  };
+  const watch = createZoneReleaseWatch({
+    db, dataDir: queueDir, universeDir: dir, dropUniverse: observed,
+    now: () => START, log: { error() {}, warn() {} }, check: async () => AVAILABLE,
+  });
+  publishTape(dir, day(-45), { zones: ['onezone'], drops: 'brand\tonezone\n' });
+  publishTape(dir, day(0), { zones: ['onezone'] });
+  await watch.tick({ budgetMs: 4000, sleep: async () => {} });
+  other.close();
+  assert.deepEqual(apart, [false], 'no commit separated the event from its receipt');
+});
+
+test('the pace a registry accepted is kept across a restart', async () => {
+  const queueDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zone-release-queue-'));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zone-release-universe-'));
+  const make = () => createZoneReleaseWatch({
+    db, dataDir: queueDir, universeDir: dir, dropUniverse, registryKeyForTld: () => 'pace.example',
+    now: () => START, log: { error() {}, warn() {} }, check: async () => REGISTERED,
+  });
+  publishTape(dir, day(-45), { zones: ['pacezone'], drops: Array.from({ length: 70 }, (_, i) => `name${String.fromCharCode(97 + (i % 26))}${String.fromCharCode(97 + Math.floor(i / 26))}x\tpacezone`).join('\n') + '\n' });
+  publishTape(dir, day(0), { zones: ['pacezone'] });
+  const first = make();
+  await first.tick({ budgetMs: 4000, sleep: async () => {} });
+  const paceOf = watch => watch.computeHealth().checks.busiestRegistries.concat(watch.computeHealth().checks.slowedRegistries || []).find(r => r.registry === 'pace.example');
+  const learned = Number(first.queue.prepare("SELECT value FROM meta WHERE key = 'gap:pace.example'").pluck().get());
+  assert.ok(learned > 0 && learned < 2000, `sixty clean answers quickened the pace (${learned})`);
+  first.queue.close();
+  const second = make();
+  publishTape(dir, day(0), { zones: ['pacezone'], drops: 'laterone\tpacezone\n' });
+  await second.tick({ budgetMs: 4000, sleep: async () => {} });
+  assert.equal(Number(second.queue.prepare("SELECT value FROM meta WHERE key = 'gap:pace.example'").pluck().get()), learned);
+  assert.ok(!paceOf(second) || paceOf(second).gapMs == null || paceOf(second).gapMs <= learned);
+});

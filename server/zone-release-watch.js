@@ -325,7 +325,6 @@ function createZoneReleaseWatch({
   const answered = new Map();   // key → answers and non-answers this process
   const busy = new Set();       // domains with a check in flight or a result not yet written
   const outbox = [];            // confirmed names waiting to be written to the main database
-  const touchedDays = new Set(); // `${tld}|${day}` whose receipt must be rewritten
   const state = {
     lastTickAt: null, lastIngestAt: null, lastIngestError: null, ingesting: null, lastDayReadAt: null, publishFailingSince: null,
     lastDecisiveAt: null, lastFlushAt: null, lastFlushError: null, flushFailingSince: null,
@@ -374,8 +373,11 @@ function createZoneReleaseWatch({
       answered.set(key, { answered: 0, unanswered: 0 });
       // A pause a registry asked for outlives a restart: asking again early can extend it.
       const paused = Number(getMeta.get(`pause:${key}`) || 0);
+      // The pace a registry has shown it accepts is kept too: every restart
+      // used to begin again at one question every two seconds.
+      const learned = Number(getMeta.get(`gap:${key}`) || 0);
       registries.set(key, {
-        gapMs: startGapMs, cooldownUntil: paused > now() ? paused : 0, inFlight: 0, streak: 0, limited: 0, unanswered: 0,
+        gapMs: learned >= minGapMs && learned <= maxGapMs ? learned : startGapMs, cooldownUntil: paused > now() ? paused : 0, inFlight: 0, streak: 0, limited: 0, unanswered: 0,
         lastOkAt: null, lastError: paused > now() ? 'paused by the registry before this process started' : null, lastErrorAt: null,
       });
     }
@@ -463,13 +465,15 @@ function createZoneReleaseWatch({
     const checkedAt = iso(now());
     try {
       mainWrite(() => {
+        const days = new Set();
         for (const item of retaken) {
           markTaken.run({ domain: item.domain, checked_at: checkedAt });
           dropUniverse.recordDropAvailability({
             domain: item.domain, registrationAvailable: false, availabilitySource: 'zone', availabilityCheckedAt: checkedAt,
           });
-          touchedDays.add(`${item.tld}|${item.releasedDay}`);
+          days.add(`${item.tld}|${item.releasedDay}`);
         }
+        publishReceipts(days);
       });
       queue.transaction(() => { for (const item of retaken) bumpStat.retaken.run(day, item.tld, 1); })();
     } catch (error) {
@@ -681,6 +685,7 @@ function createZoneReleaseWatch({
     // Any unanswered check slows the registry's pace; a refusal, or ten
     // unanswered in a row, pauses it.
     pace.gapMs = Math.min(maxGapMs, Math.round(pace.gapMs * (limited ? 2 : 1.3)));
+    try { setMeta.run(`gap:${row.registry}`, String(pace.gapMs)); } catch (_) { /* kept in memory */ }
     if (limited || pace.unanswered >= 10) {
       pace.limited += 1;
       pace.unanswered = 0;
@@ -711,6 +716,7 @@ function createZoneReleaseWatch({
     const items = outbox.splice(0, 50);
     try {
       mainWrite(() => {
+        const days = new Set();
         for (const { row, result, at, day } of items) {
           const base = shape(row.domain, row.tld);
           const sawRegistered = Boolean(row.seen_registered);
@@ -733,8 +739,9 @@ function createZoneReleaseWatch({
               ? `${SOURCE}: delegated in the .${row.tld} zone until ${row.left_day}; registry still held it on ${dayOf(row.checked_at || at)}; registerable on ${day}`
               : `${SOURCE}: delegated in the .${row.tld} zone until ${row.left_day}; registerable on ${day}`,
           });
-          touchedDays.add(`${row.tld}|${day}`);
+          days.add(`${row.tld}|${day}`);
         }
+        publishReceipts(days);
       });
     } catch (error) {
       outbox.unshift(...items);
@@ -755,7 +762,6 @@ function createZoneReleaseWatch({
     state.lastFlushAt = iso(now());
     state.lastFlushError = null;
     state.flushFailingSince = null;
-    publishTouched();
     return items.length;
   }
 
@@ -799,7 +805,10 @@ function createZoneReleaseWatch({
         pending.add(task);
         checked += 1;
         // Thirty answers in a row with no refusal: ask a little faster.
-        if (pace.streak >= 30) { pace.streak = 0; pace.limited = 0; pace.gapMs = Math.max(minGapMs, Math.round(pace.gapMs * 0.9)); }
+        if (pace.streak >= 30) {
+          pace.streak = 0; pace.limited = 0; pace.gapMs = Math.max(minGapMs, Math.round(pace.gapMs * 0.9));
+          try { setMeta.run(`gap:${key}`, String(pace.gapMs)); } catch (_) { /* kept in memory */ }
+        }
         await sleep(Math.max(0, Math.min(pace.gapMs, deadline - Date.now())));
       }
     }
@@ -823,16 +832,12 @@ function createZoneReleaseWatch({
     });
   }
 
-  function publishTouched() {
-    if (!touchedDays.size) return;
-    const keys = [...touchedDays];
-    touchedDays.clear();
-    try {
-      mainWrite(() => { for (const key of keys) { const [tld, day] = key.split('|'); if (DAY.test(day)) publishReceipt(tld, day); } });
-    } catch (error) {
-      for (const key of keys) touchedDays.add(key);
-      state.lastPublishError = error.message;
-    }
+  // Called inside the transaction that changed a day's ledger. A day's receipt
+  // and its ledger count must never be seen apart: coverage reads a day whose
+  // receipt disagrees with the ledger as missing, and for that moment the view
+  // (and the cached total behind it) read as empty.
+  function publishReceipts(keys) {
+    for (const key of keys) { const [tld, day] = key.split('|'); if (DAY.test(day)) publishReceipt(tld, day); }
   }
 
   // The day through which every zone/day receipt has been written, kept across restarts.
