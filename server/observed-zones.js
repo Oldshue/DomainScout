@@ -64,7 +64,8 @@ function observedZones(env = process.env) {
 // lost 1.8%, 90 lost 2.5%. Override or add a zone with
 // DOMAINSCOUT_OBSERVED_PER_SERVER_QPS_<TLD>.
 // .io (four registry servers) starts at the .ai rate; the capture's own unknown-share gate fails the day visibly if that is too fast.
-const PER_SERVER_QPS = Object.freeze({ ai: 30, io: 30 });
+// .co (four registry servers, a to d.registrydns.co) starts at the same rate.
+const PER_SERVER_QPS = Object.freeze({ ai: 30, io: 30, co: 30 });
 
 function perServerQpsByZone(env = process.env) {
   const out = { ...PER_SERVER_QPS };
@@ -1067,6 +1068,7 @@ function createObservedZoneRunner(options = {}) {
       await putJson(store, latestKey, manifest);
       await writeHealth({ phase: 'publishing', baseline: manifest.baseline, movement: manifest.movement, retired: applied.retired });
       await publishLocal(tld, manifest);
+      await writeUndelegated(tld, day, names, results);
       await fsp.rm(kept, { force: true }).catch(() => {});
       await writeHealth({ status: 'ok', phase: 'complete', lastGoodDay: day, runId, capturedAt: manifest.observedAt, finishedAt: new Date(now()).toISOString(), durationMs: Date.now() - started, failureReason: null, progress: undefined });
       manifest.health = { ...health };
@@ -1112,6 +1114,24 @@ function createObservedZoneRunner(options = {}) {
     await fsp.rm(target, { recursive: true, force: true });
     await fsp.rename(staged, target);
     return true;
+  }
+
+  // Every roster name the zone's own servers answered NXDOMAIN for today, one
+  // `label<TAB>tld` per line, beside the day's tape. These are names known to
+  // have existed that are not in the zone now: held by the registrar or the
+  // registry, in redemption or pending delete, or already released. The
+  // registry drop watch (server/registry-drop-watch.js) asks the registry which.
+  async function writeUndelegated(tld, day, names, results) {
+    const target = path.join(universeDir, day, 'ns-observed', tld, 'undelegated.tsv');
+    try {
+      const suffix = -(tld.length + 1);
+      const lines = [];
+      names.forEach((name, index) => { if (results[index]?.status === 'not_taken') lines.push(`${name.slice(0, suffix)}\t${tld}\n`); });
+      await fsp.writeFile(`${target}.part`, lines.join(''));
+      await fsp.rename(`${target}.part`, target);
+    } catch (error) {
+      log.error?.(`[ObservedZones] .${tld} ${day} undelegated list could not be written: ${error.message}`);
+    }
   }
 
   return { runZone, config };

@@ -1,0 +1,242 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const Database = require('better-sqlite3');
+
+const {
+  LIFECYCLES, classifyRegistryRecord, nextCheck, watchedZones, createRegistryDropWatch,
+} = require('../server/registry-drop-watch');
+
+const DAY_MS = 86400000;
+const NOW = Date.parse('2026-12-13T16:00:00Z');
+const co = LIFECYCLES.co;
+
+// Records shaped like the .co registry's answers on 2026-12-13.
+const record = (status, events) => ({
+  httpStatus: 200,
+  body: { status, events: Object.entries(events).map(([eventAction, eventDate]) => ({ eventAction, eventDate })) },
+});
+const REDEMPTION = record(
+  ['server hold', 'server transfer prohibited', 'client transfer prohibited', 'pending delete', 'redemption period'],
+  { registration: '2023-10-30T00:00:00.0Z', expiration: '2026-10-30T23:59:59.0Z', 'last changed': '2026-12-12T03:00:00.0Z' },
+);
+const PENDING_DELETE = record(
+  ['server hold', 'server transfer prohibited', 'client transfer prohibited', 'pending delete', 'pending delete'],
+  { registration: '2023-09-28T00:00:00.0Z', expiration: '2026-09-28T23:59:59.0Z', 'last changed': '2026-12-09T05:00:00.0Z' },
+);
+const AUTO_RENEWED_ON_HOLD = record(
+  ['client hold', 'auto renew period'],
+  { registration: '2017-12-02T00:00:00.0Z', expiration: '2027-12-02T23:59:59.0Z', 'last changed': '2026-12-03T01:00:00.0Z' },
+);
+const HOLD_ON_EXPIRY_DAY = record(
+  ['client hold'],
+  { registration: '2014-12-14T00:00:00.0Z', expiration: '2026-12-13T23:59:59.0Z', 'last changed': '2026-12-13T02:00:00.0Z' },
+);
+const HELD_NOT_EXPIRING = record(
+  ['server transfer prohibited', 'client hold', 'client transfer prohibited'],
+  { registration: '2026-11-16T00:00:00.0Z', expiration: '2027-11-16T23:59:59.0Z', 'last changed': '2026-11-21T00:00:00.0Z' },
+);
+const ACTIVE = record(
+  ['client transfer prohibited'],
+  { registration: '2010-02-25T00:00:00.0Z', expiration: '2027-02-24T23:59:59.0Z', 'last changed': '2026-01-28T00:00:00.0Z' },
+);
+
+test('a registry record is read as its lifecycle stage with an estimated release', () => {
+  const redemption = classifyRegistryRecord(REDEMPTION, co, NOW);
+  assert.equal(redemption.stage, 'redemption');
+  // Deleted 12-12, thirty days of redemption and five of pending delete.
+  assert.equal(redemption.dropAt, '2027-01-16T03:00:00.000Z');
+  assert.equal(redemption.registryExpiry, '2026-10-30T23:59:59.000Z');
+
+  const pending = classifyRegistryRecord(PENDING_DELETE, co, NOW);
+  assert.equal(pending.stage, 'pending-delete');
+  assert.equal(pending.dropAt, '2026-12-14T05:00:00.000Z');
+
+  // The registry moved the printed expiry a year ahead on the expiry day.
+  const renewed = classifyRegistryRecord(AUTO_RENEWED_ON_HOLD, co, NOW);
+  assert.equal(renewed.stage, 'expired');
+  assert.equal(renewed.registryExpiry, '2026-12-02T23:59:59.000Z');
+  assert.equal(renewed.dropAt, new Date(Date.parse('2026-12-02T23:59:59Z') + 77 * DAY_MS).toISOString());
+
+  assert.equal(classifyRegistryRecord(HOLD_ON_EXPIRY_DAY, co, NOW).stage, 'expired');
+  assert.equal(classifyRegistryRecord(HELD_NOT_EXPIRING, co, NOW).stage, 'registered');
+  assert.equal(classifyRegistryRecord(HELD_NOT_EXPIRING, co, NOW).dropAt, null);
+  assert.equal(classifyRegistryRecord(ACTIVE, co, NOW).stage, 'registered');
+  assert.equal(classifyRegistryRecord({ httpStatus: 404, body: null }, co, NOW).stage, 'released');
+  assert.equal(classifyRegistryRecord({ httpStatus: 500, body: null }, co, NOW), null);
+});
+
+test('a name in pending delete is asked for hourly once its release is near', () => {
+  const far = nextCheck({ stage: 'pending-delete', dropAt: new Date(NOW + 3 * DAY_MS).toISOString() }, co, NOW);
+  assert.equal(far.at, NOW + 3 * DAY_MS - 12 * 3600000);
+  assert.equal(far.priority, 0);
+  const near = nextCheck({ stage: 'pending-delete', dropAt: new Date(NOW + 3600000).toISOString() }, co, NOW);
+  assert.equal(near.at, NOW + 3600000);
+  const overdue = nextCheck({ stage: 'pending-delete', dropAt: new Date(NOW - DAY_MS).toISOString() }, co, NOW);
+  assert.equal(overdue.at, NOW + 3600000);
+});
+
+test('only zones with a lifecycle are watched', () => {
+  assert.deepEqual(watchedZones({}), ['co']);
+  assert.deepEqual(watchedZones({ DOMAINSCOUT_DROP_WATCH_ZONES: '' }), []);
+  assert.deepEqual(watchedZones({ DOMAINSCOUT_DROP_WATCH_ZONES: 'co,si' }), ['co']);
+  // An unrelated registry is one lifecycle entry, not new code.
+  assert.deepEqual(watchedZones({}, { example: {} }), ['example']);
+});
+
+function rig(answers, { zone = 'co', lifecycles = LIFECYCLES } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'drop-watch-'));
+  const db = new Database(':memory:');
+  db.exec(`CREATE TABLE domains (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, domain TEXT NOT NULL, base_name TEXT, tld TEXT NOT NULL, stream TEXT NOT NULL,
+    source TEXT, status TEXT DEFAULT 'active', auction_end TEXT, age_years INTEGER, registration_available INTEGER,
+    availability_checked_at TEXT, quality_score INTEGER DEFAULT 0, quality_reasons TEXT, length INTEGER,
+    has_numbers INTEGER DEFAULT 0, has_hyphens INTEGER DEFAULT 0, drop_date TEXT, expiry_date TEXT, registry_expiry TEXT,
+    discovered_at TEXT, UNIQUE(domain, stream))`);
+  const clock = { ms: NOW };
+  const asked = [];
+  const events = [];
+  const watch = createRegistryDropWatch({
+    db, universeDir: dir, env: {}, lifecycles, now: () => clock.ms, log: { error() {} },
+    computeQuality: () => ({ quality_score: 7, quality_reasons: 'test' }),
+    recordDropEvent: event => events.push(event),
+    fetchImpl: async url => {
+      const domain = decodeURIComponent(url.split('/').pop());
+      asked.push(domain);
+      const answer = typeof answers === 'function' ? answers(domain) : answers[domain];
+      if (!answer) return { status: 404, headers: new Map(), json: async () => ({}) };
+      if (answer.httpStatus !== 200) return { status: answer.httpStatus, headers: new Map(Object.entries(answer.headers || {})), json: async () => ({}) };
+      return { status: 200, headers: new Map(), json: async () => answer.body };
+    },
+  });
+  const publish = (day, files) => {
+    const target = path.join(dir, day, 'ns-observed', zone);
+    fs.mkdirSync(target, { recursive: true });
+    fs.writeFileSync(path.join(target, 'summary.json'), '{}');
+    for (const [file, text] of Object.entries(files)) fs.writeFileSync(path.join(target, file), text);
+  };
+  const run = () => watch.tick({ budgetMs: 5000, sleep: async () => {} });
+  const row = (domain, stream) => db.prepare('SELECT * FROM domains WHERE domain = ? AND stream = ?').get(domain, stream);
+  const watched = domain => db.prepare('SELECT * FROM registry_drop_watch WHERE domain = ?').get(domain);
+  return { db, watch, clock, asked, events, publish, run, row, watched };
+}
+
+test('names that left the zone are followed from redemption to release', async () => {
+  const answers = { 'acadex.co': REDEMPTION, 'checkstack.co': PENDING_DELETE, 'held.co': HELD_NOT_EXPIRING };
+  const r = rig(answers);
+  r.publish('2026-12-13', {
+    'drops.tsv': 'acadex\tco\t2026-12-12\ncheckstack\tco\t2026-12-12\nheld\tco\t2026-12-12\n',
+    'undelegated.tsv': 'acadex\tco\ncheckstack\tco\nheld\tco\nlonggone\tco\nBAD NAME\tco\n',
+  });
+  await r.run();
+
+  const acadex = r.row('acadex.co', 'pending-delete');
+  assert.equal(acadex.lifecycle_stage, 'redemption');
+  assert.equal(acadex.auction_end, '2027-01-16T03:00:00.000Z');
+  assert.equal(acadex.drop_date, '2027-01-16');
+  assert.equal(acadex.expiry_date, null);
+  assert.equal(acadex.registry_expiry, '2026-10-30T23:59:59.000Z');
+  assert.equal(acadex.source, 'Registry Drop Watch');
+  assert.equal(acadex.base_name, 'acadex');
+  assert.equal(acadex.quality_score, 7);
+  assert.equal(r.row('checkstack.co', 'pending-delete').lifecycle_stage, 'pending-delete');
+  // Held for another reason: watched, never shown as expiring.
+  assert.equal(r.row('held.co', 'pending-delete'), undefined);
+  assert.equal(r.watched('held.co').stage, 'registered');
+  // The registry had already let this one go before the first look: no release date is known.
+  assert.equal(r.watched('longgone.co').closed_reason, 'not-registered');
+  assert.equal(r.row('longgone.co', 'just-dropped'), undefined);
+  assert.equal(r.watched('bad name.co'), undefined);
+  // Fresh departures are asked for before the first-look backlog.
+  assert.deepEqual(r.asked.slice(0, 3).sort(), ['acadex.co', 'checkstack.co', 'held.co']);
+  assert.equal(r.asked[3], 'longgone.co');
+
+  // Nothing is due again until the registry's stage can have changed.
+  const before = r.asked.length;
+  await r.run();
+  assert.equal(r.asked.length, before);
+
+  // The pending-delete name is released the next day.
+  delete answers['checkstack.co'];
+  r.clock.ms = Date.parse('2026-12-14T06:00:00Z');
+  await r.run();
+  assert.equal(r.row('checkstack.co', 'pending-delete'), undefined);
+  const dropped = r.row('checkstack.co', 'just-dropped');
+  assert.equal(dropped.drop_date, '2026-12-14');
+  assert.equal(dropped.registration_available, null);
+  assert.equal(r.watched('checkstack.co').closed_reason, 'released');
+  assert.equal(r.events.length, 1);
+  assert.equal(r.events[0].domain, 'checkstack.co');
+  assert.match(r.events[0].priorRegisteredEvidence, /pending-delete on 2026-12-13/);
+
+  const health = r.watch.computeHealth();
+  assert.equal(health.zones.co.watching.redemption, 1);
+  assert.equal(health.zones.co.releasedLast7Days, 1);
+  assert.equal(health.zones.co.lastZoneDay, '2026-12-13');
+});
+
+test('a restored name leaves the Pending view, and a later expiry reopens the watch', async () => {
+  const answers = { 'acadex.co': REDEMPTION };
+  const r = rig(answers);
+  r.publish('2026-12-13', { 'drops.tsv': 'acadex\tco\t2026-12-12\n', 'undelegated.tsv': 'acadex\tco\n' });
+  await r.run();
+  assert.ok(r.row('acadex.co', 'pending-delete'));
+
+  answers['acadex.co'] = ACTIVE;
+  r.clock.ms = NOW + 8 * DAY_MS;
+  await r.run();
+  assert.equal(r.row('acadex.co', 'pending-delete'), undefined);
+  assert.equal(r.watched('acadex.co').closed_reason, 'renewed');
+
+  // A year later it leaves the zone again.
+  answers['acadex.co'] = REDEMPTION;
+  r.clock.ms = NOW + 370 * DAY_MS;
+  const day = new Date(r.clock.ms).toISOString().slice(0, 10);
+  r.publish(day, { 'drops.tsv': 'acadex\tco\tx\n', 'undelegated.tsv': '' });
+  await r.run();
+  assert.equal(r.watched('acadex.co').closed_at, null);
+  assert.equal(r.row('acadex.co', 'pending-delete').lifecycle_stage, 'redemption');
+});
+
+test('a registry that refuses is left alone for a while and nothing is lost', async () => {
+  let refuse = true;
+  const r = rig(domain => (refuse ? { httpStatus: 429, headers: { 'retry-after': '120' } } : REDEMPTION));
+  r.publish('2026-12-13', { 'drops.tsv': 'one\tco\tx\ntwo\tco\tx\n', 'undelegated.tsv': '' });
+  await r.run();
+  // One refusal stops the zone; the second name is not sent.
+  assert.equal(r.asked.length, 1);
+  assert.equal(r.row('one.co', 'pending-delete'), undefined);
+  assert.match(r.watch.computeHealth().zones.co.cooldownUntil, /^2026-12-13T16:02/);
+
+  refuse = false;
+  r.clock.ms = NOW + 30 * 60000;
+  await r.run();
+  assert.equal(r.row('one.co', 'pending-delete').lifecycle_stage, 'redemption');
+  assert.equal(r.row('two.co', 'pending-delete').lifecycle_stage, 'redemption');
+});
+
+test('the lane reports itself down when no zone day arrives', async () => {
+  const r = rig({});
+  assert.equal(r.watch.computeHealth().zones.co.ok, false);
+  r.publish('2026-12-13', { 'drops.tsv': '', 'undelegated.tsv': '' });
+  await r.run();
+  assert.equal(r.watch.computeHealth().zones.co.ok, true);
+  r.clock.ms = NOW + 3 * DAY_MS;
+  const health = r.watch.computeHealth();
+  assert.equal(health.zones.co.ok, false);
+  assert.match(health.zones.co.reason, /no observed \.co day read since 2026-12-13/);
+});
+
+test('a second registry is a lifecycle entry', async () => {
+  const lifecycles = { example: { rdapBase: 'https://rdap.example/domain/', graceDays: 10, redemptionDays: 20, pendingDeleteDays: 3, minIntervalMs: 0 } };
+  const r = rig({ 'orchard.example': REDEMPTION }, { zone: 'example', lifecycles });
+  r.publish('2026-12-13', { 'drops.tsv': 'orchard\texample\tx\n', 'undelegated.tsv': '' });
+  await r.run();
+  const row = r.row('orchard.example', 'pending-delete');
+  assert.equal(row.tld, '.example');
+  assert.equal(row.auction_end, new Date(Date.parse('2026-12-12T03:00:00Z') + 23 * DAY_MS).toISOString());
+});

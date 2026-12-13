@@ -69,6 +69,12 @@ const ENDPOINTS = [
     response: 'JSON { venue, stream, running, coverage, inventory }. `inventory` carries status, current, serveable, count, generatedAt, verifiedAt, ageMs, maxAgeMs, reason and lastAttempt. `coverage` distinguishes the complete expired/user auction board from the paced flagged-name-only fallback, and states that registration expiry, pending-delete, registry drop and available-to-register inventory are separate DomainScout datasets.',
   },
   {
+    path: '/api/drop-watch/status',
+    summary: 'Registry drop watch health: names that left an observed zone (e.g. .co, where registrars may no longer auction expired names) followed through the registry lifecycle until release.',
+    params: [],
+    response: 'JSON { ok, zones: { <tld>: { ok, reason, watching: { expired, redemption, "pending-delete", registered, new }, releasedLast7Days, dueNow, firstLookBacklog, lastZoneDay, lastCheckAt, lastError, cooldownUntil } } }. The watched names themselves are rows of the `pending-delete` stream (source "Registry Drop Watch"): `lifecycle_stage` is expired (still renewable), redemption or pending-delete, `auction_end` is the estimated release time, `registry_expiry` the expiry the registry recorded. Released names move to `just-dropped`.',
+  },
+  {
     path: '/api/name-research',
     summary: 'Unique base names matching a search term, ranked by cross-TLD registration count (zone index plus internal DB).',
     params: [

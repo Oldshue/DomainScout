@@ -2546,6 +2546,15 @@ const app = {
           dropsCell = `<span style="color:var(--muted);font-size:11px" title="${titlePrefix} ${dateStr} at ${timeStr}">${dateStr}</span>`;
         }
       }
+    } else if (d.stream === 'pending-delete' && d.lifecycle_stage && d.auction_end) {
+      // Registry drop watch: the registry's own stage and the estimated release.
+      const exp = new Date(d.auction_end);
+      const daysLeft = Math.ceil((exp - Date.now()) / 86400000);
+      const dateStr = exp.toLocaleDateString([], { month: 'short', day: 'numeric', year: '2-digit' });
+      const stage = { expired: 'Expired, renewable', redemption: 'Redemption', 'pending-delete': 'Pending delete' }[d.lifecycle_stage] || d.lifecycle_stage;
+      const color = d.lifecycle_stage === 'pending-delete' ? '#f56565' : d.lifecycle_stage === 'redemption' ? '#ed8936' : 'var(--muted)';
+      const when = daysLeft <= 0 ? 'release due' : `about ${daysLeft} day${daysLeft === 1 ? '' : 's'} to release`;
+      dropsCell = `<span style="color:${color};font-size:11px;font-weight:600" title="${stage} at the registry · ${when} (estimated ${dateStr})">${dateStr}<br><span style="font-weight:400">${stage}</span></span>`;
     } else if (d.expiry_date) {
       const exp = new Date(d.expiry_date);
       const daysLeft = Math.floor((exp - Date.now()) / 86400000);

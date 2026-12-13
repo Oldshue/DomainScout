@@ -25,7 +25,7 @@ const WHOIS_SERVERS = {
 };
 
 // RDAP is preferred — covers all target TLDs including .ai
-const RDAP_TLDS = new Set(['.ai', '.io', '.sh', '.bot', '.com', '.net', '.org']);
+const RDAP_TLDS = new Set(['.ai', '.io', '.sh', '.bot', '.com', '.net', '.org', '.co']);
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
@@ -121,6 +121,10 @@ function parseExpiryDate(whoisText) {
 // For these, rdap.org returns 404 — we must use registrar RDAP or WHOIS TCP.
 const NO_REGISTRY_RDAP = new Set(['.sh', '.io', '.bot']);
 
+// Registries that answer RDAP themselves but are missing from the IANA
+// bootstrap file, so the rdap.org proxy answers 404 for every name.
+const REGISTRY_RDAP = { '.co': 'https://rdap.registry.co/co/domain/' };
+
 // Registrar RDAP servers to try for TLDs without registry RDAP.
 // Queried in PARALLEL — all fired simultaneously, first hit wins.
 const REGISTRAR_RDAP_SERVERS = [
@@ -146,7 +150,7 @@ async function getExpiry(domain) {
   const tld = domain.slice(domain.lastIndexOf('.'));
 
   // Try registry RDAP first (works for .ai/.bot; fast 404 for .sh/.io)
-  const rdap = await rdapQuery(domain);
+  const rdap = await rdapQuery(domain, REGISTRY_RDAP[tld] || undefined);
   if (rdap.expiry_date || rdap.pending_delete) return rdap;
 
   // For TLDs with no registry RDAP, blast all registrar RDAP servers in parallel.
