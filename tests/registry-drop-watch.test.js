@@ -222,7 +222,7 @@ test('a registry that refuses is left alone for a while and nothing is lost', as
   await r.run();
   // A refusal stops the zone: only the lookups already on their way were sent.
   assert.equal(r.asked.length, LIFECYCLES.co.concurrency);
-  assert.ok(r.asked.length < 8);
+  assert.equal(r.asked.length, 1);
   assert.equal(r.row('one.co', 'pending-delete'), undefined);
   assert.match(r.watch.computeHealth().zones.co.cooldownUntil, /^2026-12-13T16:02/);
 
