@@ -85,7 +85,7 @@ test('the registry server list is read from the IANA bootstrap file', () => {
 });
 
 test('a name that left the zone is shown only once it is confirmed registerable', async () => {
-  const taken = new Set(['heldone.qq1']);
+  const taken = new Set(['heldone.qq1', 'backone.qq1']);
   const { watch, dir, clock, asked, run, at } = makeWatch({ answers: domain => (taken.has(domain) ? REGISTERED : AVAILABLE) });
 
   assert.equal(dropUniverse.getExpiredUniverseCoverage({ days: 30, tlds: ['.qq1'], now: at() }).complete, false);
@@ -98,7 +98,9 @@ test('a name that left the zone is shown only once it is confirmed registerable'
   taken.add('freshone.qq1');
   await run();
 
-  assert.equal(asked.includes('backone.qq1'), false, 'a name back in the zone needs no lookup');
+  // The list is kept in the order names left, not by name: a name back in its
+  // zone before anyone looked is answered "registered" by its registry.
+  assert.equal(asked.includes('backone.qq1'), true);
   const first = dropUniverse.getExpiredUniverseCoverage({ days: 30, tlds: ['.qq1'], now: at() });
   assert.equal(first.complete, true, first.reason || '');
   assert.deepEqual(first.partialWindowTlds, [{ tld: '.qq1', coveredFrom: day(0) }]);
@@ -112,7 +114,7 @@ test('a name that left the zone is shown only once it is confirmed registerable'
   assert.equal(dropUniverse.getExpiredUniverseCoverage({ days: 30, tlds: ['.quiet1'], now: at() }).complete, true);
 
   // Still registered names stay on the list, counted, with their next look set.
-  assert.deepEqual(watch.pending(['.qq1']), { awaitingCheck: 0, notYetDue: 2 });
+  assert.deepEqual(watch.pending(['.qq1']), { awaitingCheck: 0, notYetDue: 3 });
   assert.equal(watch.computeHealth().ok, true, watch.computeHealth().reason || '');
 
   // 38 days on the fresh name's release is due; the registry has let it go.
@@ -260,7 +262,7 @@ test('names are paced by the server that answers for their extension, and follow
   publishTape(dir, day(-45), { zones: ['qq8', 'qq9'], drops: 'one\tqq8\ntwo\tqq9\n' });
   publishTape(dir, day(0), { zones: ['qq8', 'qq9'] });
   await run();
-  const groups = () => watch.queue.prepare('SELECT DISTINCT registry FROM watch ORDER BY registry').all().map(row => row.registry);
+  const groups = () => watch.queue.prepare("SELECT DISTINCT registry FROM watch WHERE state <> 'released' ORDER BY registry").all().map(row => row.registry);
   assert.deepEqual(groups(), ['shared.example']);
   // The registry list arrives: each extension has its own server.
   server = null;
@@ -268,7 +270,7 @@ test('names are paced by the server that answers for their extension, and follow
   assert.deepEqual(groups(), ['.qq8', '.qq9']);
   assert.deepEqual(watch.pending(['.qq8']), { awaitingCheck: 0, notYetDue: 1 });
   assert.deepEqual(
-    watch.queue.prepare('SELECT registry, SUM(n) AS n FROM watch_counts GROUP BY registry HAVING SUM(n) > 0 ORDER BY registry').all(),
+    watch.queue.prepare("SELECT registry, SUM(n) AS n FROM watch_counts WHERE state <> 'released' GROUP BY registry HAVING SUM(n) > 0 ORDER BY registry").all(),
     [{ registry: '.qq8', n: 1 }, { registry: '.qq9', n: 1 }],
   );
 });
@@ -371,4 +373,21 @@ test('an answer the lane could not hear while its own thread was held is not cou
   assert.equal(health.checks.slowedRegistryCount, 0);
   const coverage = dropUniverse.getExpiredUniverseCoverage({ tld: '.heldzone', now: at() });
   assert.deepEqual(expiredNames(coverage, '.heldzone'), ['brand.heldzone']);
+});
+
+test('a rebuilt list still marks a shown name taken when it comes back to its zone', async () => {
+  // The list starts empty; the name was shown by an earlier list.
+  const first = makeWatch({ answers: () => AVAILABLE });
+  publishTape(first.dir, day(-45), { zones: ['seedzone'], drops: 'shownbefore\tseedzone\n' });
+  publishTape(first.dir, day(0), { zones: ['seedzone'] });
+  await first.run();
+  const shown = () => expiredNames(dropUniverse.getExpiredUniverseCoverage({ days: 30, tlds: ['.seedzone'], now: new Date(START + DAY_MS) }), '.seedzone');
+  assert.deepEqual(shown(), ['shownbefore.seedzone']);
+
+  const rebuilt = makeWatch({ answers: () => AVAILABLE });
+  rebuilt.clock.ms = START + DAY_MS;
+  publishTape(rebuilt.dir, day(0), { zones: ['seedzone'] });
+  publishTape(rebuilt.dir, day(1), { zones: ['seedzone'], adds: 'shownbefore\tseedzone\n' });
+  await rebuilt.run();
+  assert.deepEqual(shown(), []);
 });
