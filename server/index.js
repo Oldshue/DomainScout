@@ -205,6 +205,22 @@ const { WHOISFREAKS_SOURCE } = require('./dropped-feed-importer');
 const { registerZoneIntelligenceRoutes } = require('./zone-intelligence');
 const { registerDomainLabRoutes } = require('./domainlab');
 let activeNrdTopUp = null;
+// Set where the zone release watch is created, below the routes that read it.
+let zoneReleaseWatchLane = null;
+// The Expired coverage answer, with the names of the same extensions that have
+// left their zone and are not shown yet: `awaitingCheck` (release is due, the
+// registerability check has not been made) and `notYetDue` (the registry has
+// not released them). They are counted here so nothing is hidden silently.
+function expiredCoverageWithPending(options) {
+  const coverage = getExpiredUniverseCoverage(options);
+  try {
+    const pending = zoneReleaseWatchLane ? zoneReleaseWatchLane.pending(coverage.requestedTlds) : null;
+    if (pending && pending.awaitingCheck != null) coverage.pendingRelease = pending;
+  } catch (error) {
+    coverage.pendingRelease = { error: error.message };
+  }
+  return coverage;
+}
 function runNrdTopUp(_db, options = {}) {
   if (activeNrdTopUp) return activeNrdTopUp;
   // Keep corpus mining off the interactive HTTP event loop. The existing
@@ -4026,7 +4042,7 @@ function agentDomainPickFilters(req, stream) {
 
   if (expiredMatch) {
     const days = parseBoundedPositiveInt(expiredMatch[1], 30, 1, 365);
-    expiredCoverage = getExpiredUniverseCoverage({
+    expiredCoverage = expiredCoverageWithPending({
       days,
       tlds: req.query.tld && req.query.tld !== 'all' ? req.query.tld : [],
     });
@@ -5643,7 +5659,7 @@ async function serveDomainsPage(req, res) {
   } else if (expiredMatch) {
     const days = parseBoundedPositiveInt(expiredMatch[1], 30, 1, 365);
     virtualExpiredDays = days;
-    expiredCoverage = getExpiredUniverseCoverage({
+    expiredCoverage = expiredCoverageWithPending({
       days,
       tlds: tld && tld !== 'all' ? tld : [],
     });
@@ -9818,6 +9834,24 @@ if (registryDropWatch.zones.length && process.env.DOMAINSCOUT_DROP_WATCH_ENABLED
   setTimeout(dropWatchTick, 90_000).unref();
   console.log(`[DropWatch] watching ${registryDropWatch.zones.map(tld => '.' + tld).join(', ')}`);
 }
+// ── Zone release watch ─────────────────────────────────────────────────────────
+// The drop source for the Expired view for every extension whose zone is read
+// each day: names that left a zone are kept on a watch list and shown once the
+// availability checker confirms they can be registered (server/zone-release-watch.js).
+// Extensions the registry drop watch follows stage by stage stay with that lane.
+// The lane runs on its own thread (server/zone-release-watch-thread.js).
+const zoneReleaseWatch = process.env.DOMAINSCOUT_ZONE_RELEASE_WATCH_ENABLED === '0'
+  ? { health: () => ({ ok: false, source: 'Zone Release Watch', reason: 'switched off (DOMAINSCOUT_ZONE_RELEASE_WATCH_ENABLED=0)' }), pending: () => ({ awaitingCheck: null, notYetDue: null, asOf: null }) }
+  : require('./zone-release-watch-thread').startZoneReleaseWatch({
+    dataDir: DATA_BASE_PATH,
+    universeDir: universeLane.directory,
+    excludeTlds: registryDropWatch.zones,
+  });
+zoneReleaseWatchLane = zoneReleaseWatch;
+app.get('/api/zone-release-watch/status', (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json(zoneReleaseWatch.health());
+});
 if (process.env.DOMAINSCOUT_UNIVERSE_PULL_ENABLED === '1' && observedZoneSupervisor.zones.length) {
   const runObserved = label => observedZoneSupervisor.runAll()
     .then(results => { const started = results.filter(r => r.started); if (started.length || label === 'scheduled') console.log(`[ObservedZones] ${label}: ${JSON.stringify(results)}`); })
@@ -10661,7 +10695,7 @@ function saleWatchBackfillHealth() {
 }
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, service: 'domainscout', now: new Date().toISOString(), uptimeSeconds: Math.round(process.uptime()), dbMaintenance: require('./db-maintenance-child').dbMaintenanceState(), saleWatchMigration: RECON_ENABLED ? saleWatchMigration.migrationState() : { status: 'disabled' }, saleWatchBackfill: saleWatchBackfillHealth(), auctionVenues: auctionVenueHealth(), dropWatch: registryDropWatch.health(), marketSiblingScan: marketSiblingScanHealth(), dbReadLanes: _dbReadPool.laneDepths() });
+  res.json({ ok: true, service: 'domainscout', now: new Date().toISOString(), uptimeSeconds: Math.round(process.uptime()), dbMaintenance: require('./db-maintenance-child').dbMaintenanceState(), saleWatchMigration: RECON_ENABLED ? saleWatchMigration.migrationState() : { status: 'disabled' }, saleWatchBackfill: saleWatchBackfillHealth(), auctionVenues: auctionVenueHealth(), dropWatch: registryDropWatch.health(), zoneReleaseWatch: zoneReleaseWatch.health(), marketSiblingScan: marketSiblingScanHealth(), dbReadLanes: _dbReadPool.laneDepths() });
 });
 
 // Unknown API paths answer JSON, never the SPA shell, so token clients can tell real endpoints from misses.

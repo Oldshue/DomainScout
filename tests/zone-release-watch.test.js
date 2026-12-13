@@ -1,0 +1,292 @@
+'use strict';
+
+// The zone release watch is the drop source for the Expired view for every
+// extension on the daily zone tape. Against the real drop ledger: a name that
+// left its zone is shown only once the availability checker confirms it can be
+// registered; unchecked names are counted, never shown and never discarded;
+// a busy extension does not block the view; a broken lane shuts it.
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zone-release-watch-'));
+process.env.RAILWAY_VOLUME_MOUNT_PATH = dataDir;
+const db = require('../server/db');
+const dropUniverse = require('../server/drop-universe');
+const { createZoneReleaseWatch, labelPriority, ladderFor, nextLook, LADDERS, SOURCE } = require('../server/zone-release-watch');
+const { parseRdapBootstrap } = require('../enrichment');
+
+const DAY_MS = 86400000;
+const START = Date.parse('2026-12-13T12:00:00Z');
+const day = offset => new Date(START + offset * DAY_MS).toISOString().slice(0, 10);
+
+function publishTape(dir, date, { zones, drops = '', adds = '' }) {
+  fs.mkdirSync(path.join(dir, date, 'tape'), { recursive: true });
+  fs.mkdirSync(path.join(dir, date, 'ns'), { recursive: true });
+  fs.writeFileSync(path.join(dir, date, 'tape', 'drops.tsv'), drops);
+  fs.writeFileSync(path.join(dir, date, 'tape', 'adds.tsv'), adds);
+  fs.writeFileSync(path.join(dir, date, 'tape', 'zones.json'), JSON.stringify(Object.fromEntries(zones.map(tld => [tld, { status: 'ok' }]))));
+  fs.writeFileSync(path.join(dir, date, 'ns', 'summary.json'), '{}');
+}
+
+function publishObserved(dir, date, tld, { drops = '', adds = '' }) {
+  const target = path.join(dir, date, 'ns-observed', tld);
+  fs.mkdirSync(target, { recursive: true });
+  fs.writeFileSync(path.join(target, 'drops.tsv'), drops);
+  fs.writeFileSync(path.join(target, 'adds.tsv'), adds);
+  fs.writeFileSync(path.join(target, 'summary.json'), '{}');
+}
+
+let lane = 0;
+function makeWatch({ answers, excludeTlds = [], env = {}, registryKeyForTld = null } = {}) {
+  lane += 1;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zone-release-universe-'));
+  const queueDir = fs.mkdtempSync(path.join(os.tmpdir(), 'zone-release-queue-'));
+  const clock = { ms: START };
+  const asked = [];
+  const watch = createZoneReleaseWatch({
+    db, dataDir: queueDir, universeDir: dir, dropUniverse, excludeTlds, env, registryKeyForTld,
+    now: () => clock.ms, log: { error() {}, warn() {} },
+    check: async (domain) => { asked.push(domain); return answers(domain, clock.ms); },
+  });
+  const run = (options = {}) => watch.tick({ budgetMs: 4000, sleep: async () => {}, ...options });
+  return { watch, dir, clock, asked, run, at: () => new Date(clock.ms) };
+}
+
+const AVAILABLE = { registration_available: 1, dns_available: 1, availability_source: 'whois+dns' };
+const REGISTERED = { registration_available: 0, dns_available: 1, availability_source: 'rdap' };
+const NO_ANSWER = { registration_available: null, availability_error: 'WHOIS timeout' };
+
+const expiredNames = (coverage, tld) => db.prepare(
+  `SELECT domain FROM domains WHERE tld = ? AND ${dropUniverse.strictExpiredWhere(coverage)} ORDER BY domain`,
+).all(tld).map(row => row.domain);
+
+test('queue order and look schedule', () => {
+  assert.ok(labelPriority('rare') < labelPriority('a-much-longer-name-here'));
+  assert.ok(labelPriority('brand') < labelPriority('brand7'));
+  assert.ok(labelPriority('brand') < labelPriority('xn--brnd-loa'));
+  // First required look when redemption and pending delete have run out.
+  assert.equal(nextLook(LADDERS.tape, '2026-12-13', Date.parse('2026-12-13T12:00:00Z')), Date.parse('2027-01-23T00:00:00Z'));
+  // A short clean label is looked at daily around release.
+  assert.equal(nextLook(ladderFor('tape', labelPriority('brand')), '2026-12-13', Date.parse('2026-12-13T12:00:00Z')), Date.parse('2027-01-18T00:00:00Z'));
+  // A late look is not followed at once by the looks it already missed.
+  assert.equal(nextLook(LADDERS.tape, '2026-10-01', Date.parse('2026-12-13T12:00:00Z')), Date.parse('2027-01-04T00:00:00Z'));
+  assert.equal(nextLook(LADDERS.tape, '2026-08-01', Date.parse('2026-12-13T12:00:00Z')), null);
+});
+
+test('the registry server list is read from the IANA bootstrap file', () => {
+  const bases = parseRdapBootstrap({ services: [[['xyz', 'shop'], ['https://rdap.example.net/']], [['bad'], ['http://plain.example/']]] });
+  assert.equal(bases.get('.xyz'), 'https://rdap.example.net/domain/');
+  assert.equal(bases.get('.shop'), 'https://rdap.example.net/domain/');
+  assert.equal(bases.has('.bad'), false);
+});
+
+test('a name that left the zone is shown only once it is confirmed registerable', async () => {
+  const taken = new Set(['heldone.qq1']);
+  const { watch, dir, clock, asked, run, at } = makeWatch({ answers: domain => (taken.has(domain) ? REGISTERED : AVAILABLE) });
+
+  assert.equal(dropUniverse.getExpiredUniverseCoverage({ days: 30, tlds: ['.qq1'], now: at() }).complete, false);
+
+  // Forty days ago three names left the zone; one came back ten days ago.
+  publishTape(dir, day(-40), { zones: ['qq1', 'quiet1'], drops: `goneone\tqq1\t${day(-41)}\nheldone\tqq1\t${day(-41)}\nbackone\tqq1\t${day(-41)}\n` });
+  publishTape(dir, day(-10), { zones: ['qq1', 'quiet1'], adds: `backone\tqq1\t${day(-11)}\n` });
+  // Today a name left: its release is not due, so nobody is asked to confirm it.
+  publishTape(dir, day(0), { zones: ['qq1', 'quiet1'], drops: `freshone\tqq1\t${day(-1)}\n` });
+  taken.add('freshone.qq1');
+  await run();
+
+  assert.equal(asked.includes('backone.qq1'), false, 'a name back in the zone needs no lookup');
+  const first = dropUniverse.getExpiredUniverseCoverage({ days: 30, tlds: ['.qq1'], now: at() });
+  assert.equal(first.complete, true, first.reason || '');
+  assert.deepEqual(first.partialWindowTlds, [{ tld: '.qq1', coveredFrom: day(0) }]);
+  assert.deepEqual(expiredNames(first, '.qq1'), ['goneone.qq1']);
+  const row = db.prepare("SELECT source, registration_available, drop_date, lifecycle_stage FROM domains WHERE domain = 'goneone.qq1' AND stream = 'just-dropped'").get();
+  assert.equal(row.source, SOURCE);
+  assert.equal(row.registration_available, 1);
+  assert.equal(row.drop_date, day(0));
+  assert.equal(row.lifecycle_stage, 'released-earlier');
+  // A zone with no departures at all is covered too.
+  assert.equal(dropUniverse.getExpiredUniverseCoverage({ days: 30, tlds: ['.quiet1'], now: at() }).complete, true);
+
+  // Still registered names stay on the list, counted, with their next look set.
+  assert.deepEqual(watch.pending(['.qq1']), { awaitingCheck: 0, notYetDue: 2 });
+  assert.equal(watch.computeHealth().ok, true, watch.computeHealth().reason || '');
+
+  // 38 days on the fresh name's release is due; the registry has let it go.
+  clock.ms = START + 38 * DAY_MS;
+  publishTape(dir, day(38), { zones: ['qq1', 'quiet1'] });
+  taken.delete('freshone.qq1');
+  await run();
+  await watch.publishCoverage({ force: true });
+  const later = dropUniverse.getExpiredUniverseCoverage({ days: 30, tlds: ['.qq1'], now: at() });
+  assert.equal(later.complete, true, later.reason || '');
+  assert.deepEqual(expiredNames(later, '.qq1'), ['freshone.qq1']);
+  assert.equal(db.prepare("SELECT lifecycle_stage FROM domains WHERE domain = 'freshone.qq1'").get().lifecycle_stage, 'released');
+  assert.match(
+    db.prepare("SELECT prior_registered_evidence AS text FROM drop_events WHERE domain = 'freshone.qq1'").get().text,
+    new RegExp(`delegated in the \\.qq1 zone until ${day(0)}; registry still held it on ${day(0)}; registerable on ${day(38)}`),
+  );
+
+  // Somebody registers it: the tape shows it back in the zone and it stops showing.
+  clock.ms = START + 39 * DAY_MS;
+  publishTape(dir, day(39), { zones: ['qq1', 'quiet1'], adds: `freshone\tqq1\t${day(38)}\n` });
+  await run();
+  await watch.publishCoverage({ force: true });
+  const afterReturn = dropUniverse.getExpiredUniverseCoverage({ days: 30, tlds: ['.qq1'], now: at() });
+  assert.equal(afterReturn.complete, true, afterReturn.reason || '');
+  assert.deepEqual(expiredNames(afterReturn, '.qq1'), []);
+  assert.equal(db.prepare("SELECT registration_available FROM domains WHERE domain = 'freshone.qq1' AND stream = 'just-dropped'").get().registration_available, 0);
+});
+
+test('a fresh name gets an early look only when its registry has nothing due', async () => {
+  const { watch, dir, asked, run } = makeWatch({ answers: domain => (domain === 'deleted.qq2' ? AVAILABLE : REGISTERED) });
+  publishTape(dir, day(0), { zones: ['qq2'], drops: 'deleted\tqq2\nkept\tqq2\n' });
+  await run();
+  assert.deepEqual([...asked].sort(), ['deleted.qq2', 'kept.qq2']);
+  const coverage = dropUniverse.getExpiredUniverseCoverage({ days: 30, tlds: ['.qq2'], now: new Date(START) });
+  assert.deepEqual(expiredNames(coverage, '.qq2'), ['deleted.qq2']);
+  assert.equal(db.prepare("SELECT lifecycle_stage FROM domains WHERE domain = 'deleted.qq2'").get().lifecycle_stage, 'released');
+  assert.deepEqual(watch.pending(['.qq2']), { awaitingCheck: 0, notYetDue: 1 });
+});
+
+test('a busy extension does not block the view and nothing unchecked is shown or lost', async () => {
+  const names = Array.from({ length: 400 }, (_, index) => `busy${String(index).padStart(3, '0')}`);
+  const { watch, dir, asked, run, at } = makeWatch({ answers: () => AVAILABLE });
+  publishTape(dir, day(-45), { zones: ['qq3'], drops: names.map(name => `${name}\tqq3`).join('\n') + '\n' });
+  publishTape(dir, day(0), { zones: ['qq3'] });
+  // The checker is slow and the pass ends long before the list does.
+  let slow = 0;
+  await run({ budgetMs: 150, sleep: async () => { slow += 1; await new Promise(resolve => setTimeout(resolve, 5)); } });
+  assert.ok(slow > 0);
+  assert.ok(asked.length > 0 && asked.length < names.length, `asked ${asked.length}`);
+
+  const coverage = dropUniverse.getExpiredUniverseCoverage({ days: 30, tlds: ['.qq3'], now: at() });
+  assert.equal(coverage.complete, true, coverage.reason || '');
+  const shown = expiredNames(coverage, '.qq3');
+  const pending = watch.pending(['.qq3']);
+  assert.ok(shown.length > 0);
+  assert.equal(shown.length + pending.awaitingCheck, names.length, 'every departed name is either shown or counted as awaiting its check');
+  assert.equal(pending.notYetDue, 0);
+  assert.ok(shown.every(domain => asked.includes(domain)), 'only confirmed names are shown');
+  assert.equal(watch.computeHealth().watching.largestAwaiting[0].tld, 'qq3');
+
+  // The rest is confirmed on later passes; none is dropped.
+  for (let pass = 0; pass < 40 && watch.pending(['.qq3']).awaitingCheck > 0; pass += 1) await run();
+  assert.equal(expiredNames(dropUniverse.getExpiredUniverseCoverage({ days: 30, tlds: ['.qq3'], now: at() }), '.qq3').length, names.length);
+});
+
+test('an unanswered check keeps the name on the list and a refusing registry is paused', async () => {
+  let refuse = true;
+  const { watch, dir, clock, asked, run, at } = makeWatch({
+    answers: domain => (domain === 'silent.qq4'
+      ? NO_ANSWER
+      : refuse ? { registration_available: null, availability_error: 'RDAP rate limited', availability_retry_after_ms: 120000 } : AVAILABLE),
+  });
+  publishTape(dir, day(-45), { zones: ['qq4'], drops: 'silent\tqq4\nlimited\tqq4\n' });
+  publishTape(dir, day(0), { zones: ['qq4'] });
+  await run();
+  const coverage = dropUniverse.getExpiredUniverseCoverage({ days: 30, tlds: ['.qq4'], now: at() });
+  assert.equal(coverage.complete, true, coverage.reason || '');
+  assert.deepEqual(expiredNames(coverage, '.qq4'), []);
+  assert.deepEqual(watch.pending(['.qq4']), { awaitingCheck: 0, notYetDue: 2 });
+  const health = watch.computeHealth();
+  assert.equal(health.today.unknown >= 1, true);
+  assert.equal(health.checks.slowedRegistries.length, 1);
+  assert.ok(health.checks.slowedRegistries[0].pausedUntil);
+
+  // While the registry is paused it is not asked again.
+  const before = asked.length;
+  clock.ms += 60000;
+  await run();
+  assert.equal(asked.length, before);
+
+  // After the pause the name is asked about again and confirmed.
+  refuse = false;
+  clock.ms += 20 * 60000;
+  await run();
+  assert.deepEqual(expiredNames(dropUniverse.getExpiredUniverseCoverage({ days: 30, tlds: ['.qq4'], now: at() }), '.qq4'), ['limited.qq4']);
+});
+
+test('an observed zone is read from its own file and looked at from the first day', async () => {
+  const { watch, dir, asked, run, at } = makeWatch({ answers: domain => (domain === 'free.qq5' ? AVAILABLE : REGISTERED), excludeTlds: ['qq6'] });
+  publishTape(dir, day(0), { zones: ['other5'] });
+  publishObserved(dir, day(0), 'qq5', { drops: 'free\tqq5\nheld\tqq5\n' });
+  // An extension another lane follows is left to that lane.
+  publishObserved(dir, day(0), 'qq6', { drops: 'other\tqq6\n' });
+  await run();
+  assert.deepEqual([...asked].sort(), ['free.qq5', 'held.qq5']);
+  const coverage = dropUniverse.getExpiredUniverseCoverage({ days: 30, tlds: ['.qq5'], now: at() });
+  assert.equal(coverage.complete, true, coverage.reason || '');
+  assert.deepEqual(expiredNames(coverage, '.qq5'), ['free.qq5']);
+  assert.equal(dropUniverse.getExpiredUniverseCoverage({ days: 30, tlds: ['.qq6'], now: at() }).complete, false);
+  assert.deepEqual(watch.pending(['.qq6']), { awaitingCheck: 0, notYetDue: 0 });
+});
+
+test('a stale tape or a lane that cannot get answers shuts the view and says why', async () => {
+  const { watch, dir, clock, run, at } = makeWatch({ answers: () => NO_ANSWER });
+  publishTape(dir, day(-45), { zones: ['qq7'], drops: 'wait\tqq7\n' });
+  publishTape(dir, day(0), { zones: ['qq7'] });
+  await run();
+  assert.equal(dropUniverse.getExpiredUniverseCoverage({ days: 30, tlds: ['.qq7'], now: at() }).complete, true);
+
+  // Three days with no new tape day.
+  clock.ms = START + 3 * DAY_MS;
+  await run();
+  await watch.publishCoverage({ force: true });
+  const health = watch.computeHealth();
+  assert.equal(health.ok, false);
+  assert.match(health.reason, new RegExp(`the registration tape has no day after ${day(0)}`));
+  const coverage = dropUniverse.getExpiredUniverseCoverage({ days: 30, tlds: ['.qq7'], now: at() });
+  assert.equal(coverage.complete, false);
+  assert.match(coverage.reason, /freshness is missing or stale for \.qq7/);
+
+  // The tape resumes and the name is due again, but no check is ever answered.
+  publishTape(dir, day(3), { zones: ['qq7'] });
+  clock.ms = START + 3 * DAY_MS + 3 * 3600000;
+  await run();
+  clock.ms += 40 * 60000;
+  watch.queue.prepare("UPDATE watch SET state = 'due' WHERE domain = 'wait.qq7'").run();
+  const stuck = watch.computeHealth();
+  assert.equal(stuck.ok, false);
+  assert.match(stuck.reason, /no registerability check has been answered/);
+});
+
+test('names are paced by the server that answers for their extension, and follow it when it changes', async () => {
+  let server = 'shared.example';
+  const { watch, dir, run } = makeWatch({ answers: () => NO_ANSWER, registryKeyForTld: () => server });
+  publishTape(dir, day(-45), { zones: ['qq8', 'qq9'], drops: 'one\tqq8\ntwo\tqq9\n' });
+  publishTape(dir, day(0), { zones: ['qq8', 'qq9'] });
+  await run();
+  const groups = () => watch.queue.prepare('SELECT DISTINCT registry FROM watch ORDER BY registry').all().map(row => row.registry);
+  assert.deepEqual(groups(), ['shared.example']);
+  // The registry list arrives: each extension has its own server.
+  server = null;
+  await run();
+  assert.deepEqual(groups(), ['.qq8', '.qq9']);
+  assert.deepEqual(watch.pending(['.qq8']), { awaitingCheck: 0, notYetDue: 1 });
+  assert.deepEqual(
+    watch.queue.prepare('SELECT registry, SUM(n) AS n FROM watch_counts GROUP BY registry HAVING SUM(n) > 0 ORDER BY registry').all(),
+    [{ registry: '.qq8', n: 1 }, { registry: '.qq9', n: 1 }],
+  );
+});
+
+test('the lane does not connect itself as a source before it is healthy', async () => {
+  const { watch, dir, run, at } = makeWatch({ answers: () => AVAILABLE });
+  // Only an old tape day: the tape is stale from the start.
+  publishTape(dir, day(-45), { zones: ['qq10'], drops: 'early\tqq10\n' });
+  await run();
+  assert.equal(watch.computeHealth().ok, false);
+  const coverage = dropUniverse.getExpiredUniverseCoverage({ days: 30, tlds: ['.qq10'], now: at() });
+  assert.equal(coverage.complete, false);
+  assert.match(coverage.reason, /No authoritative drop source is connected for \.qq10/);
+  // The tape catches up: the source connects and the confirmed name shows.
+  publishTape(dir, day(0), { zones: ['qq10'] });
+  await run();
+  await watch.publishCoverage({ force: true });
+  const connected = dropUniverse.getExpiredUniverseCoverage({ days: 30, tlds: ['.qq10'], now: at() });
+  assert.equal(connected.complete, true, connected.reason || '');
+  assert.deepEqual(expiredNames(connected, '.qq10'), ['early.qq10']);
+});
