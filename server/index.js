@@ -9816,6 +9816,20 @@ const registryDropWatch = require('./registry-drop-watch').createRegistryDropWat
   universeDir: universeLane.directory,
   computeQuality: require('./domain-quality').computeDomainQuality,
   dropUniverse: require('./drop-universe'),
+  // Off the main thread: reads the other observed zones' rosters (a million names each).
+  markSiblings: ({ tld, backlogPriority, siblingPriority }) => new Promise((resolve, reject) => {
+    const { Worker } = require('node:worker_threads');
+    const worker = new Worker(path.join(__dirname, 'drop-watch-sibling-thread.js'), {
+      workerData: {
+        dropWatchSiblings: true, dbPath: path.join(DATA_BASE_PATH, 'domains.db'), tld, backlogPriority, siblingPriority,
+        siblingZones: require('./observed-zones').observedZones(process.env).filter(zone => zone !== tld),
+      },
+    });
+    let done = false;
+    worker.once('message', (message) => { done = true; resolve(message.result); });
+    worker.once('error', reject);
+    worker.once('exit', (code) => { if (!done) reject(new Error(`sibling thread exited with code ${code}`)); });
+  }),
 });
 app.get('/api/drop-watch/status', (_req, res) => {
   res.set('Cache-Control', 'no-store');

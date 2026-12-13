@@ -64,6 +64,9 @@ const PRIORITY_PENDING_DELETE = 0;
 const PRIORITY_DEPARTURE = 1;
 const PRIORITY_RECHECK = 2;
 const PRIORITY_BACKLOG = 3;
+// A backlog name whose label is live in another observed zone gets its first
+// look before the rest of the backlog (server/drop-watch-sibling-thread.js).
+const PRIORITY_SIBLING = 5;
 
 function watchedZones(env = process.env, lifecycles = LIFECYCLES) {
   const raw = env.DOMAINSCOUT_DROP_WATCH_ZONES;
@@ -200,6 +203,7 @@ function createRegistryDropWatch({
   computeQuality = null,
   recordDropEvent = null,
   dropUniverse = null,
+  markSiblings = null,
   lookbackDays = 3,
 } = {}) {
   if (!db) throw new Error('registry drop watch needs a database');
@@ -501,7 +505,7 @@ function createRegistryDropWatch({
       while (Date.now() - started < budgetMs) {
         if (zone.cooldownUntil > now()) break;
         let rows = [];
-        for (const priority of [PRIORITY_PENDING_DELETE, PRIORITY_DEPARTURE, PRIORITY_RECHECK, PRIORITY_BACKLOG]) {
+        for (const priority of [PRIORITY_PENDING_DELETE, PRIORITY_DEPARTURE, PRIORITY_RECHECK, PRIORITY_SIBLING, PRIORITY_BACKLOG]) {
           rows = dueRows.all(tld, priority, iso(now()), 20);
           if (rows.length) break;
         }
@@ -538,8 +542,35 @@ function createRegistryDropWatch({
     return { tld, ...tally };
   }
 
+  // Once per observed zone day: names whose label is live in another observed
+  // zone are moved to the front of the backlog and their sibling fact recorded.
+  const siblingRuns = new Map();
+  function startSiblingMarks() {
+    if (!markSiblings) return;
+    for (const tld of zones) {
+      if (siblingRuns.has(tld) || (state[tld].siblingsRetryAt || 0) > now()) continue;
+      const day = db.prepare("SELECT MAX(day) AS day FROM registry_drop_watch_files WHERE tld = ? AND file <> 'siblings'").get(tld)?.day;
+      if (!day || fileDone.get(tld, day, 'siblings')) continue;
+      const run = Promise.resolve()
+        .then(() => markSiblings({ tld, day, backlogPriority: PRIORITY_BACKLOG, siblingPriority: PRIORITY_SIBLING }))
+        .then((result) => {
+          markFile.run(tld, day, 'siblings', Number(result?.matched) || 0, iso(now()));
+          state[tld].siblings = { day, at: iso(now()), ...result };
+        })
+        .catch((error) => {
+          state[tld].siblings = { day, at: iso(now()), error: error.message };
+          state[tld].siblingsRetryAt = now() + 30 * 60000;
+          log.error?.(`[DropWatch] .${tld} sibling marks failed: ${error.message}`);
+        })
+        .finally(() => { siblingRuns.delete(tld); });
+      siblingRuns.set(tld, run);
+    }
+  }
+  const siblingsSettled = () => Promise.all([...siblingRuns.values()]);
+
   async function tick(options) {
     await ingestRecent();
+    startSiblingMarks();
     const results = await Promise.all(zones.map(tld => runZone(tld, options)));
     try { publishCoverage(); }
     catch (error) { log.error?.(`[DropWatch] coverage could not be published: ${error.message}`); }
@@ -568,6 +599,9 @@ function createRegistryDropWatch({
       const backlog = db.prepare(
         'SELECT COUNT(*) AS total FROM registry_drop_watch WHERE tld = ? AND closed_at IS NULL AND next_check_at <= ? AND priority = ?',
       ).get(tld, nowIso, PRIORITY_BACKLOG);
+      const siblingFirst = db.prepare(
+        'SELECT COUNT(*) AS total FROM registry_drop_watch WHERE tld = ? AND closed_at IS NULL AND next_check_at <= ? AND priority = ?',
+      ).get(tld, nowIso, PRIORITY_SIBLING);
       const released = db.prepare(
         "SELECT COUNT(*) AS total FROM registry_drop_watch WHERE tld = ? AND closed_reason = 'released' AND closed_at >= ?",
       ).get(tld, iso(now() - 7 * DAY_MS));
@@ -584,7 +618,9 @@ function createRegistryDropWatch({
         watching: stages,
         releasedLast7Days: released.total,
         dueNow: due.total,
-        firstLookBacklog: backlog.total,
+        firstLookBacklog: backlog.total + siblingFirst.total,
+        firstLookSiblingsFirst: siblingFirst.total,
+        siblings: state[tld].siblings || null,
         lastZoneDay: lastFile?.day || null,
         lastCheckAt: zone.lastCheckAt,
         lastError: zone.lastError,
@@ -595,7 +631,7 @@ function createRegistryDropWatch({
     return { ok: Object.values(out).every(zone => zone.ok), zones: out };
   }
 
-  return { zones, ingestFile, ingestRecent, runZone, tick, health, computeHealth, publishCoverage };
+  return { zones, ingestFile, ingestRecent, runZone, tick, health, computeHealth, publishCoverage, siblingsSettled };
 }
 
 module.exports = {
