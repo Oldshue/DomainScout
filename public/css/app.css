@@ -1046,6 +1046,12 @@ tbody tr:hover .row-actions { opacity: 1; }
 /* ── Responsive ── */
 @media (max-width: 900px) {
   .col-age, .col-wb, .col-dns, .col-auction-end { display: none; }
+  /* The cells go with their headers: hiding only the headers shifted every
+     value one or more columns to the left of its title. */
+  #domain-table tr:not(.table-status-row) td:nth-child(6),
+  #domain-table tr:not(.table-status-row) td:nth-child(7),
+  #domain-table tr:not(.table-status-row) td:nth-child(8),
+  #domain-table tr:not(.table-status-row) td:nth-child(11) { display: none; }
 }
 
 /* ── Live auction bids/price (practically-live via warmed-browser fetch) ── */
@@ -1573,3 +1579,28 @@ a.kw-ext:hover, a.kw-ext:focus-visible { color: var(--text); border-color: var(-
 @media (min-width: 641px) and (max-width: 1399px) { .stream-tab { padding: 0 7px; } .stream-nav-divider { margin: 0 2px; } }
 .filter-more .taken-in-status.inactive { display: none; }
 @media (max-width: 640px) { #last-run { display: none; } }
+
+/* Phone: the names table keeps the columns a decision needs (name, extensions,
+   price and the two dates). Thirteen fixed-share columns on a 390px screen cut
+   every name to its first letter. The rest of a row is in its detail view. */
+@media (max-width: 640px) {
+  #domain-table th:nth-child(2), #domain-table tr:not(.table-status-row) td:nth-child(2),
+  #domain-table th:nth-child(3), #domain-table tr:not(.table-status-row) td:nth-child(3),
+  #domain-table th:nth-child(4), #domain-table tr:not(.table-status-row) td:nth-child(4),
+  #domain-table th:nth-child(6), #domain-table tr:not(.table-status-row) td:nth-child(6),
+  #domain-table th:nth-child(7), #domain-table tr:not(.table-status-row) td:nth-child(7),
+  #domain-table th:nth-child(8), #domain-table tr:not(.table-status-row) td:nth-child(8),
+  #domain-table th:nth-child(12), #domain-table tr:not(.table-status-row) td:nth-child(12),
+  #domain-table th:nth-child(13), #domain-table tr:not(.table-status-row) td:nth-child(13) { display: none !important; }
+  /* On a phone the auction close is kept: it is the date auctions are judged by. */
+  #domain-table th.col-auction-end { display: table-cell; }
+  #domain-table tr:not(.table-status-row) td:nth-child(11) { display: table-cell; }
+  #domain-table .col-domain { width: 36%; }
+  #domain-table .col-tlds { width: 10%; }
+  #domain-table .col-price { width: 15%; }
+  #domain-table .col-drops { width: 21%; }
+  #domain-table .col-auction-end { width: 18%; }
+  #domain-table thead th { padding: 8px 5px; letter-spacing: 0; overflow: hidden; }
+  #domain-table td { padding: 9px 5px; white-space: normal; }
+  #domain-table .domain-cell-name { white-space: normal; overflow-wrap: anywhere; }
+}
