@@ -20,7 +20,7 @@
  *       movement tape (ns/movement.jsonl, ns-observed/<tld>/movement.jsonl);
  *       a domain of a zone WITH zone data that is not recent (a renewal) is
  *       never a launch;
- *   (b) for configured zone-less zones (default ai, io, sh, si) the domain is
+ *   (b) for configured zone-less zones (default ai, io, sh, si, co) the domain is
  *       seen in CT for the first time, once 7 days of tailing have warmed up
  *       the first-seen store.
  *
@@ -148,7 +148,7 @@ function resolveCtConfig(env = process.env) {
     timeoutMs: num(env, 'DOMAINSCOUT_CT_TIMEOUT_MS', 20000, 100, 120000),
     windowDays: Math.trunc(num(env, 'DOMAINSCOUT_CT_LAUNCH_WINDOW_DAYS', 14, 1, 90)),
     warmupDays: num(env, 'DOMAINSCOUT_CT_WARMUP_DAYS', 7, 0, 365),
-    zonelessZones: (env.DOMAINSCOUT_CT_ZONELESS_ZONES === undefined ? ['ai', 'io', 'sh', 'si'] : csv(env.DOMAINSCOUT_CT_ZONELESS_ZONES))
+    zonelessZones: (env.DOMAINSCOUT_CT_ZONELESS_ZONES === undefined ? ['ai', 'io', 'sh', 'si', 'co'] : csv(env.DOMAINSCOUT_CT_ZONELESS_ZONES))
       .map(zone => zone.toLowerCase().replace(/^\.+/, '')),
     firstSeenMax: Math.trunc(num(env, 'DOMAINSCOUT_CT_FIRST_SEEN_MAX', 3000000, 10, 1e9)),
     // All-zone first-seen rule: a first CT sighting on ANY zone is a launch once

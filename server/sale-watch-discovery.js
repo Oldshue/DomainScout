@@ -450,6 +450,8 @@ const RDAP_BUILTIN_BASES = Object.freeze({
   com: 'https://rdap.verisign.com/com/v1/',
   net: 'https://rdap.verisign.com/net/v1/',
   org: 'https://rdap.publicinterestregistry.org/rdap/',
+  // Not in the IANA bootstrap file; rdap.org answers 404 for every .co name.
+  co: 'https://rdap.registry.co/co/',
 });
 const RDAP_BOOTSTRAP_TTL_MS = 86400000;
 const RDAP_BOOTSTRAP_RETRY_MS = 300000;

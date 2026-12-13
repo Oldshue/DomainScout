@@ -18,6 +18,10 @@ const REGISTRY_RDAP_BASES = {
   '.ai': 'https://rdap.identitydigital.services/rdap/domain/',
   '.dev': 'https://pubapi.registry.google/rdap/domain/',
   '.app': 'https://pubapi.registry.google/rdap/domain/',
+  // .co is absent from the IANA RDAP bootstrap file, so rdap.org answers 404
+  // for every .co name, registered or not. The registry's own server is the
+  // only reader that can tell a name in redemption from a released one.
+  '.co': 'https://rdap.registry.co/co/domain/',
 };
 const WHOIS_AVAILABILITY_SERVERS = {
   '.com': 'whois.verisign-grs.com',

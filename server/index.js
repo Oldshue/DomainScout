@@ -9791,6 +9791,33 @@ const observedZoneSupervisor = require('./observed-zones').createObservedZoneSup
   universeDir: universeLane.directory,
 });
 require('./observed-zones').registerObservedZoneRoutes(app, observedZoneSupervisor);
+// ── Registry drop watch ────────────────────────────────────────────────────────
+// Names that leave an observed zone are followed through the registry's expiry
+// lifecycle (expired, redemption, pending delete, released) and shown in the
+// Pending and Dropped views (server/registry-drop-watch.js).
+const registryDropWatch = require('./registry-drop-watch').createRegistryDropWatch({
+  db,
+  universeDir: universeLane.directory,
+  computeQuality: require('./domain-quality').computeDomainQuality,
+  recordDropEvent: require('./drop-universe').recordDropEvent,
+});
+app.get('/api/drop-watch/status', (_req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json(registryDropWatch.health());
+});
+if (registryDropWatch.zones.length && process.env.DOMAINSCOUT_DROP_WATCH_ENABLED !== '0') {
+  let dropWatchBusy = false;
+  const dropWatchTick = () => {
+    if (dropWatchBusy) return;
+    dropWatchBusy = true;
+    registryDropWatch.tick()
+      .catch(error => console.error('[DropWatch] tick failed:', error.message))
+      .finally(() => { dropWatchBusy = false; });
+  };
+  setInterval(dropWatchTick, 60_000).unref();
+  setTimeout(dropWatchTick, 90_000).unref();
+  console.log(`[DropWatch] watching ${registryDropWatch.zones.map(tld => '.' + tld).join(', ')}`);
+}
 if (process.env.DOMAINSCOUT_UNIVERSE_PULL_ENABLED === '1' && observedZoneSupervisor.zones.length) {
   const runObserved = label => observedZoneSupervisor.runAll()
     .then(results => { const started = results.filter(r => r.started); if (started.length || label === 'scheduled') console.log(`[ObservedZones] ${label}: ${JSON.stringify(results)}`); })
@@ -10634,7 +10661,7 @@ function saleWatchBackfillHealth() {
 }
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, service: 'domainscout', now: new Date().toISOString(), uptimeSeconds: Math.round(process.uptime()), dbMaintenance: require('./db-maintenance-child').dbMaintenanceState(), saleWatchMigration: RECON_ENABLED ? saleWatchMigration.migrationState() : { status: 'disabled' }, saleWatchBackfill: saleWatchBackfillHealth(), auctionVenues: auctionVenueHealth(), marketSiblingScan: marketSiblingScanHealth(), dbReadLanes: _dbReadPool.laneDepths() });
+  res.json({ ok: true, service: 'domainscout', now: new Date().toISOString(), uptimeSeconds: Math.round(process.uptime()), dbMaintenance: require('./db-maintenance-child').dbMaintenanceState(), saleWatchMigration: RECON_ENABLED ? saleWatchMigration.migrationState() : { status: 'disabled' }, saleWatchBackfill: saleWatchBackfillHealth(), auctionVenues: auctionVenueHealth(), dropWatch: registryDropWatch.health(), marketSiblingScan: marketSiblingScanHealth(), dbReadLanes: _dbReadPool.laneDepths() });
 });
 
 // Unknown API paths answer JSON, never the SPA shell, so token clients can tell real endpoints from misses.

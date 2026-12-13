@@ -69,6 +69,12 @@ const ENDPOINTS = [
     response: 'JSON { venue, stream, running, coverage, inventory }. `inventory` carries status, current, serveable, count, generatedAt, verifiedAt, ageMs, maxAgeMs, reason and lastAttempt. `coverage` distinguishes the complete expired/user auction board from the paced flagged-name-only fallback, and states that registration expiry, pending-delete, registry drop and available-to-register inventory are separate DomainScout datasets.',
   },
   {
+    path: '/api/drop-watch/status',
+    summary: 'Registry drop watch health: names that left an observed zone (e.g. .co, where registrars may no longer auction expired names) followed through the registry lifecycle until release.',
+    params: [],
+    response: 'JSON { ok, zones: { <tld>: { ok, reason, watching: { expired, redemption, "pending-delete", registered, new }, releasedLast7Days, dueNow, firstLookBacklog, lastZoneDay, lastCheckAt, lastError, cooldownUntil } } }. The watched names themselves are rows of the `pending-delete` stream (source "Registry Drop Watch"): `lifecycle_stage` is expired (still renewable), redemption or pending-delete, `auction_end` is the estimated release time, `registry_expiry` the expiry the registry recorded. Released names move to `just-dropped`.',
+  },
+  {
     path: '/api/name-research',
     summary: 'Unique base names matching a search term, ranked by cross-TLD registration count (zone index plus internal DB).',
     params: [
@@ -571,6 +577,7 @@ const ASKS = {
   "/api/stats": "How many names each inventory stream holds right now.",
   "/api/namecheap-inventory": "Whether the complete Namecheap auction board is current, how many rows it has, its true as-of time and its last refresh error.",
   "/api/dynadot-inventory": "Whether the complete Dynadot auction board is configured and current, how many rows it has, its true as-of time and its coverage limits.",
+  "/api/drop-watch/status": "Expired names being followed to their release at the registry (.co): how many are in each stage and whether the watch is current. The names are the pending-delete stream.",
   "/api/name-research": "Names containing a word, ranked by how many extensions each is registered in. Example: term=inference",
   "/api/tlds-check": "Which extensions one name is registered in. Example: baseName=openinference",
   "/api/tlds-lookup-full": "Which of every extension that exists one name is registered in (slower; may answer queued).",
