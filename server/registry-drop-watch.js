@@ -45,7 +45,10 @@ const LIFECYCLES = Object.freeze({
     graceDays: 42,
     redemptionDays: 30,
     pendingDeleteDays: 5,
-    minIntervalMs: 600,
+    // Measured 2026-12-13: the registry answered 66 lookups a second from eight
+    // parallel requests with no refusal. One at a time with this pause is about
+    // four a second (some 350,000 names a day); a 429 or 403 still parks the zone.
+    minIntervalMs: 120,
   }),
 });
 
