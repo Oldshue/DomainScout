@@ -49,9 +49,10 @@ const LIFECYCLES = Object.freeze({
     // parallel requests with no refusal. One at a time with this pause is about
     // four a second (some 350,000 names a day); a 429 or 403 still parks the zone.
     minIntervalMs: 120,
-    // Measured from production 2026-12-13: one lane does about two lookups a
-    // second. Four lanes is about eight, an eighth of what the registry answered.
-    concurrency: 4,
+    // Measured from production 2026-12-13: one lane (about two lookups a second)
+    // ran for an hour with no refusal; four lanes drew a 429 within minutes and
+    // the 15-minute park cost more than the lanes gained. One lane.
+    concurrency: 1,
   }),
 });
 
