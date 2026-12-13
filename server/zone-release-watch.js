@@ -54,6 +54,7 @@ const LADDERS = Object.freeze({
 });
 // labelPriority at or under this is a short clean label.
 const PRIME_PRIORITY = 39;
+const QUEUE_FILE = 'zone_release_watch.2.db';
 // A name whose required look was never made this long after it fell due leaves
 // the list, counted as lapsed in the day's figures and in health.
 const LAPSE_DAYS = 80;
@@ -105,19 +106,21 @@ function ensureSchema(queue) {
   queue.pragma('journal_mode = WAL');
   queue.pragma('synchronous = NORMAL');
   queue.pragma('busy_timeout = 5000');
-  // The list is keyed by name, so writes land all over it: a small page cache
-  // turned every batch of new names into disk reads.
   queue.pragma('cache_size = -131072');
   // Fewer, larger checkpoints: on the production volume a checkpoint after
   // every few batches made one tape day take two minutes to read.
   queue.pragma('wal_autocheckpoint = 16000');
   queue.exec(`
+    -- Kept in the order names left their zones, so a tape day is appended in
+    -- one place. (Keyed by name alone, every new name landed on a different
+    -- page of a list of millions: on the production volume one tape day took
+    -- seven minutes to write.)
     CREATE TABLE IF NOT EXISTS watch (
-      domain TEXT PRIMARY KEY,
+      left_day TEXT NOT NULL,
+      domain TEXT NOT NULL,
       tld TEXT NOT NULL,
       registry TEXT NOT NULL,
       kind TEXT NOT NULL,
-      left_day TEXT NOT NULL,
       state TEXT NOT NULL,
       prio INTEGER NOT NULL,
       due_at INTEGER NOT NULL,
@@ -125,10 +128,13 @@ function ensureSchema(queue) {
       unknowns INTEGER NOT NULL DEFAULT 0,
       seen_registered INTEGER NOT NULL DEFAULT 0,
       released_day TEXT,
-      checked_at INTEGER
+      checked_at INTEGER,
+      PRIMARY KEY (left_day, domain)
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS watch_pick ON watch(registry, state, prio, due_at);
     CREATE INDEX IF NOT EXISTS watch_due ON watch(state, due_at);
+    -- Names shown as released are found by name when they come back to a zone.
+    CREATE INDEX IF NOT EXISTS watch_shown ON watch(domain) WHERE state = 'released';
     CREATE TABLE IF NOT EXISTS watch_counts (
       tld TEXT NOT NULL, registry TEXT NOT NULL, state TEXT NOT NULL, n INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY (tld, registry, state)
@@ -184,7 +190,13 @@ function createZoneReleaseWatch({
   if (!db) throw new Error('zone release watch needs the main database');
   if (!dropUniverse) throw new Error('zone release watch needs the drop ledger');
   if (typeof check !== 'function') throw new Error('zone release watch needs the availability checker');
-  const queue = queueDb || new Database(path.join(dataDir, 'zone_release_watch.db'));
+  const queue = queueDb || new Database(path.join(dataDir, QUEUE_FILE));
+  if (!queueDb) {
+    // The first list was kept in name order (see the schema); it is rebuilt from the tape.
+    for (const old of ['zone_release_watch.db', 'zone_release_watch.db-wal', 'zone_release_watch.db-shm']) {
+      try { fs.rmSync(path.join(dataDir, old), { force: true }); } catch (_) { /* left in place */ }
+    }
+  }
   ensureSchema(queue);
 
   const excluded = new Set(excludeTlds.map(tld => String(tld).replace(/^\./, '').toLowerCase()));
@@ -224,25 +236,21 @@ function createZoneReleaseWatch({
   }
 
   // ── watch list statements ────────────────────────────────────────────────
-  const getRow = queue.prepare('SELECT * FROM watch WHERE domain = ?');
+  const getShown = queue.prepare("SELECT * FROM watch WHERE state = 'released' AND domain = ?");
   const insertRow = queue.prepare(`
-    INSERT INTO watch (domain, tld, registry, kind, left_day, state, prio, due_at)
-    VALUES (@domain, @tld, @registry, @kind, @left_day, @state, @prio, @due_at)
-    ON CONFLICT(domain) DO UPDATE SET
-      registry = excluded.registry, kind = excluded.kind, left_day = excluded.left_day, state = excluded.state,
-      prio = excluded.prio, due_at = excluded.due_at, checks = 0, unknowns = 0, seen_registered = 0,
-      released_day = NULL, checked_at = NULL
-    WHERE excluded.left_day > watch.left_day
+    INSERT INTO watch (left_day, domain, tld, registry, kind, state, prio, due_at)
+    VALUES (@left_day, @domain, @tld, @registry, @kind, @state, @prio, @due_at)
+    ON CONFLICT(left_day, domain) DO NOTHING
   `);
-  const deleteRow = queue.prepare('DELETE FROM watch WHERE domain = ?');
+  const deleteRow = queue.prepare('DELETE FROM watch WHERE left_day = ? AND domain = ?');
   const setWaiting = queue.prepare(`
-    UPDATE watch SET state = 'waiting', due_at = @due_at, checks = checks + 1, seen_registered = 1, checked_at = @now WHERE domain = @domain
+    UPDATE watch SET state = 'waiting', due_at = @due_at, checks = checks + 1, seen_registered = 1, checked_at = @now WHERE left_day = @left_day AND domain = @domain
   `);
   const setUnknown = queue.prepare(`
-    UPDATE watch SET state = @state, due_at = @due_at, unknowns = unknowns + 1, checked_at = @now WHERE domain = @domain
+    UPDATE watch SET state = @state, due_at = @due_at, unknowns = unknowns + 1, checked_at = @now WHERE left_day = @left_day AND domain = @domain
   `);
   const setReleased = queue.prepare(`
-    UPDATE watch SET state = 'released', released_day = @day, due_at = @forget_at, checks = checks + 1, checked_at = @now WHERE domain = @domain
+    UPDATE watch SET state = 'released', released_day = @day, due_at = @forget_at, checks = checks + 1, checked_at = @now WHERE left_day = @left_day AND domain = @domain
   `);
   const pickDue = queue.prepare(`
     SELECT * FROM watch WHERE registry = ? AND state = 'due' ORDER BY prio, due_at LIMIT ?
@@ -251,16 +259,16 @@ function createZoneReleaseWatch({
     SELECT * FROM watch WHERE registry = ? AND state = 'early' ORDER BY prio, due_at LIMIT ?
   `);
   const promote = queue.prepare(`
-    UPDATE watch SET state = 'due' WHERE domain IN (
-      SELECT domain FROM watch WHERE state = ? AND due_at <= ? LIMIT 1000
+    UPDATE watch SET state = 'due' WHERE (left_day, domain) IN (
+      SELECT left_day, domain FROM watch WHERE state = ? AND due_at <= ? LIMIT 1000
     )
   `);
   const forgetReleased = queue.prepare(`
-    DELETE FROM watch WHERE domain IN (
-      SELECT domain FROM watch WHERE state = 'released' AND due_at <= ? LIMIT 1000
+    DELETE FROM watch WHERE (left_day, domain) IN (
+      SELECT left_day, domain FROM watch WHERE state = 'released' AND due_at <= ? LIMIT 1000
     )
   `);
-  const lapsedRows = queue.prepare("SELECT domain, tld FROM watch WHERE state = 'due' AND due_at <= ? LIMIT 1000");
+  const lapsedRows = queue.prepare("SELECT left_day, domain, tld FROM watch WHERE state = 'due' AND due_at <= ? LIMIT 1000");
   const registriesWithWork = queue.prepare(`
     SELECT DISTINCT registry FROM watch_counts WHERE state IN ('due', 'early') AND n > 0
   `);
@@ -432,19 +440,22 @@ function createZoneReleaseWatch({
     return rows;
   }
 
-  // A name that is back in the zone is registered: off the list, and if it had
-  // been shown as released it is marked taken.
+  // A name shown as released that is back in a zone has been registered: it
+  // is marked taken at once. (A name not yet looked at that is back in its
+  // zone is answered "registered" by its registry at its look: finding it
+  // here by name would mean keeping the whole list in name order.)
   function applyAdds(day, items) {
     const retaken = [];
     const returned = new Map();
     queue.transaction(() => {
       for (const { label, tld } of items) {
         const domain = `${label}.${tld}`;
-        const row = getRow.get(domain);
-        if (!row || row.left_day >= day) continue;
-        deleteRow.run(domain);
-        returned.set(tld, (returned.get(tld) || 0) + 1);
-        if (row.state === 'released') retaken.push({ domain, tld, releasedDay: row.released_day });
+        for (const row of getShown.all(domain)) {
+          if ((row.released_day || row.left_day) >= day) continue;
+          deleteRow.run(row.left_day, domain);
+          returned.set(tld, (returned.get(tld) || 0) + 1);
+          retaken.push({ domain, tld, releasedDay: row.released_day });
+        }
       }
       for (const [tld, count] of returned) bumpStat.returned.run(day, tld, count);
     })();
@@ -545,6 +556,35 @@ function createZoneReleaseWatch({
     return days;
   }
 
+  // A list that starts empty (first start, or rebuilt) learns the names this
+  // lane already shows from the ledger, so one that comes back to its zone is
+  // still marked taken.
+  function seedShown() {
+    if (getMeta.get('shown_seeded')) return 0;
+    const rows = db.prepare(`
+      SELECT domain, tld, SUBSTR(source_event_at, 1, 10) AS day FROM drop_events
+      WHERE source = ? AND registration_available = 1 AND released_at IS NOT NULL
+    `).all(SOURCE);
+    const add = queue.prepare(`
+      INSERT INTO watch (left_day, domain, tld, registry, kind, state, prio, due_at, released_day, checks)
+      VALUES (@day, @domain, @tld, @registry, 'tape', 'released', @prio, @due_at, @day, 1)
+      ON CONFLICT(left_day, domain) DO NOTHING
+    `);
+    queue.transaction(() => {
+      for (const row of rows) {
+        const tld = String(row.tld || '').replace(/^\./, '');
+        if (!DAY.test(row.day) || !tld || excluded.has(tld)) continue;
+        add.run({
+          day: row.day, domain: row.domain, tld, registry: registryFor(tld),
+          prio: labelPriority(row.domain.slice(0, -(tld.length + 1))),
+          due_at: Math.floor((Date.parse(`${row.day}T00:00:00.000Z`) + RELEASED_KEEP_DAYS * DAY_MS) / 1000),
+        });
+      }
+      setMeta.run('shown_seeded', iso(now()));
+    })();
+    return rows.length;
+  }
+
   // ── checks ───────────────────────────────────────────────────────────────
   // Short steps, at most once a second within a pass: this runs between
   // lookups and must not hold the thread.
@@ -565,7 +605,7 @@ function createZoneReleaseWatch({
       const today = dayOf(now());
       const byTld = new Map();
       queue.transaction(() => {
-        for (const row of rows) { deleteRow.run(row.domain); byTld.set(row.tld, (byTld.get(row.tld) || 0) + 1); }
+        for (const row of rows) { deleteRow.run(row.left_day, row.domain); byTld.set(row.tld, (byTld.get(row.tld) || 0) + 1); }
         for (const [tld, count] of byTld) bumpStat.lapsed.run(today, tld, count);
       })();
       if (rows.length < 1000) break;
@@ -623,10 +663,10 @@ function createZoneReleaseWatch({
         bumpStat.registered.run(today, row.tld, 1);
         if (next == null) {
           // Still registered at the end of the ladder: the watch ends, counted.
-          deleteRow.run(row.domain);
+          deleteRow.run(row.left_day, row.domain);
           bumpStat.ended.run(today, row.tld, 1);
         } else {
-          setWaiting.run({ domain: row.domain, due_at: Math.floor(next / 1000), now: nowMs });
+          setWaiting.run({ left_day: row.left_day, domain: row.domain, due_at: Math.floor(next / 1000), now: nowMs });
         }
       })();
       return 'registered';
@@ -653,7 +693,7 @@ function createZoneReleaseWatch({
     queue.transaction(() => {
       bumpStat.unknown.run(today, row.tld, 1);
       setUnknown.run({
-        domain: row.domain, now: nowMs,
+        left_day: row.left_day, domain: row.domain, now: nowMs,
         // An early look that got no answer is not repeated: the name waits for
         // its required look.
         state: 'waiting',
@@ -705,7 +745,7 @@ function createZoneReleaseWatch({
     }
     queue.transaction(() => {
       for (const { row, at, day } of items) {
-        setReleased.run({ domain: row.domain, day, now: at, forget_at: Math.floor((at + RELEASED_KEEP_DAYS * DAY_MS) / 1000) });
+        setReleased.run({ left_day: row.left_day, domain: row.domain, day, now: at, forget_at: Math.floor((at + RELEASED_KEEP_DAYS * DAY_MS) / 1000) });
         bumpStat.checked.run(day, row.tld, 1);
         bumpStat.released.run(day, row.tld, 1);
       }
@@ -863,6 +903,7 @@ function createZoneReleaseWatch({
         state.registryList = `not loaded: ${error.message}`;
         log.error?.(`[ZoneReleaseWatch] registry list not loaded: ${error.message}`);
       }
+      timed('shown names', seedShown);
       timed('registry groups', rekeyRegistries);
       // The tape is read while checks run, so names read in this pass (and
       // names whose time has come) are picked up by the registries' loops.
