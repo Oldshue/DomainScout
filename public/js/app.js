@@ -631,13 +631,15 @@ const app = {
     const expired = String(state.stream || '').match(/^_expired(\d+)$/);
     if (expired) {
       const blocked = state.expiredCoverage?.complete === false;
+      // A drop source that began inside the window covers it from its first day.
+      const coveredFrom = (state.expiredCoverage?.partialWindowTlds || []).map(item => item.coveredFrom).sort().at(-1);
       const window = state.expiredCoverage?.windowStart && state.expiredCoverage?.windowEnd
-        ? ` · ${state.expiredCoverage.windowStart}–${state.expiredCoverage.windowEnd}`
+        ? ` · ${coveredFrom || state.expiredCoverage.windowStart}–${state.expiredCoverage.windowEnd}`
         : '';
       el.className = `view-scope ${blocked ? 'blocked' : 'expired'}`;
       el.textContent = blocked
         ? `Expired · ${expired[1]} complete drop days${tld}${window} · BLOCKED (no partial names)`
-        : `Expired · ${expired[1]} complete drop days${tld}${window} · confirmed registerable only`;
+        : `Expired · ${coveredFrom ? 'every drop day on record' : `${expired[1]} complete drop days`}${tld}${window} · confirmed registerable only`;
       return;
     }
     if (state.stream === 'pending-delete') {
@@ -2525,7 +2527,9 @@ const app = {
         const confirmed = new Date(availableAt);
         const dateStr = confirmed.toLocaleDateString([], { month: 'short', day: 'numeric', year: '2-digit' });
         const timeStr = confirmed.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-        dropsCell = `<span style="color:var(--accent);font-size:11px;font-weight:600" title="Confirmed available ${dateStr} at ${timeStr}">${dateStr}</span>`;
+        // Registry drop watch rows say whether the release itself was seen.
+        const seen = { released: ['Released', 'The registry released this name'], 'released-earlier': ['Already free', 'The registry had let this name go before DomainScout first looked; the release day was not seen'] }[d.lifecycle_stage];
+        dropsCell = `<span style="color:var(--accent);font-size:11px;font-weight:600" title="${seen ? `${seen[1]} · ` : ''}Confirmed available ${dateStr} at ${timeStr}">${dateStr}${seen ? `<br><span style="font-weight:400;color:var(--muted)">${seen[0]}</span>` : ''}</span>`;
       }
     } else if (this.isExpiringView()) {
       const expiringAt = this.expiringAt(d);

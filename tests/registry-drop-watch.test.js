@@ -147,9 +147,18 @@ test('names that left the zone are followed from redemption to release', async (
   // Held for another reason: watched, never shown as expiring.
   assert.equal(r.row('held.co', 'pending-delete'), undefined);
   assert.equal(r.watched('held.co').stage, 'registered');
-  // The registry had already let this one go before the first look: no release date is known.
+  // The registry had already let this one go before the first look: it is free
+  // today and the row says its release day was not seen.
   assert.equal(r.watched('longgone.co').closed_reason, 'not-registered');
-  assert.equal(r.row('longgone.co', 'just-dropped'), undefined);
+  const longgone = r.row('longgone.co', 'just-dropped');
+  assert.equal(longgone.lifecycle_stage, 'released-earlier');
+  assert.equal(longgone.registration_available, 1);
+  assert.equal(longgone.drop_date, '2026-12-13');
+  assert.equal(r.events.length, 1);
+  assert.equal(r.events[0].domain, 'longgone.co');
+  assert.equal(r.events[0].registrationAvailable, true);
+  assert.equal(r.events[0].sourceEventAt, '2026-12-13T00:00:00.000Z');
+  assert.match(r.events[0].priorRegisteredEvidence, /recorded by DomainScout as a registered name before 2026-12-13/);
   assert.equal(r.watched('bad name.co'), undefined);
   // Fresh departures are asked for before the first-look backlog.
   assert.deepEqual(r.asked.slice(0, 3).sort(), ['acadex.co', 'checkstack.co', 'held.co']);
@@ -167,11 +176,15 @@ test('names that left the zone are followed from redemption to release', async (
   assert.equal(r.row('checkstack.co', 'pending-delete'), undefined);
   const dropped = r.row('checkstack.co', 'just-dropped');
   assert.equal(dropped.drop_date, '2026-12-14');
-  assert.equal(dropped.registration_available, null);
+  assert.equal(dropped.registration_available, 1);
+  assert.equal(dropped.lifecycle_stage, 'released');
+  assert.equal(dropped.availability_checked_at, '2026-12-14T06:00:00.000Z');
   assert.equal(r.watched('checkstack.co').closed_reason, 'released');
-  assert.equal(r.events.length, 1);
-  assert.equal(r.events[0].domain, 'checkstack.co');
-  assert.match(r.events[0].priorRegisteredEvidence, /pending-delete on 2026-12-13/);
+  assert.equal(r.events.length, 2);
+  assert.equal(r.events[1].domain, 'checkstack.co');
+  assert.equal(r.events[1].sourceEventAt, '2026-12-14T00:00:00.000Z');
+  assert.equal(r.events[1].releasedAt, '2026-12-14T06:00:00.000Z');
+  assert.match(r.events[1].priorRegisteredEvidence, /pending-delete on 2026-12-13/);
 
   const health = r.watch.computeHealth();
   assert.equal(health.zones.co.watching.redemption, 1);

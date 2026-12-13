@@ -9799,7 +9799,7 @@ const registryDropWatch = require('./registry-drop-watch').createRegistryDropWat
   db,
   universeDir: universeLane.directory,
   computeQuality: require('./domain-quality').computeDomainQuality,
-  recordDropEvent: require('./drop-universe').recordDropEvent,
+  dropUniverse: require('./drop-universe'),
 });
 app.get('/api/drop-watch/status', (_req, res) => {
   res.set('Cache-Control', 'no-store');
