@@ -3498,7 +3498,7 @@ registerSaleWatchRoutes(app, {
   ledgerLoader: (query) => (RECON_ENABLED ? (saleWatchMigration.assertMigrationReady(), dbReadQuery(null, query, 20000, 'sale-watch', 'sale-watch.ledger')) : null),
   ledgerTrendLoader: (query) => (RECON_ENABLED ? (saleWatchMigration.assertMigrationReady(), dbReadQuery(null, query, 20000, 'sale-watch', 'sale-watch.ledger-trend')) : null),
   ledgerRisingLoader: (query) => (RECON_ENABLED ? (saleWatchMigration.assertMigrationReady(), dbReadQuery(null, query, 20000, 'sale-watch', 'sale-watch.ledger-rising')) : null),
-  dailySnapshot: { serve: (q) => (RECON_ENABLED ? saleWatchDailySnapshot.serve(q) : null), freshnessCheck: () => (RECON_ENABLED ? saleWatchDailySnapshot.freshnessCheck() : null) },
+  dailySnapshot: { serve: (q) => (RECON_ENABLED ? saleWatchDailySnapshot.serve(q) : null), serveTrends: (q) => (RECON_ENABLED ? saleWatchDailySnapshot.serveTrends(q) : null), freshnessCheck: () => (RECON_ENABLED ? saleWatchDailySnapshot.freshnessCheck() : null) },
   insightDailyLoader: (query) => (RECON_ENABLED ? (saleWatchMigration.assertMigrationReady(), Promise.resolve(dbReadQuery(null, query, 20000, 'sale-watch', 'sale-watch.daily')).then(page => (page && page.status !== 'pending' ? saleWatchDailyExtensionEnricher().enrich(page) : page))) : null),
   insightWriter: (payload) => (RECON_ENABLED
     ? (saleWatchMigration.assertMigrationReady(), require('./sale-watch-insights').writeInsightsOffThread(path.join(DATA_BASE_PATH, 'sale_watch.db'), payload))
