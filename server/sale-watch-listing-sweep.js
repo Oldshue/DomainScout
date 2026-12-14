@@ -106,7 +106,7 @@ const DEFAULTS = Object.freeze({
   // names a minute at 256, about 150,000 at the cap. The client holds exactly `concurrency` connections.
   // New connections are a second limit: opened hundreds in one second, many handshakes are reset even
   // below the cap; opened 8 to 25 a second, 2-6% are. The client opens at most openRate a second.
-  budgetMs: 8 * 60000, concurrency: 256, minConcurrency: 4, batch: 1000, timeoutMs: 8000, openRate: 16,
+  budgetMs: 8 * 60000, concurrency: 64, minConcurrency: 4, batch: 1000, timeoutMs: 8000, openRate: 16,
   // A new pass starts no sooner than this after the last one started.
   // Owner 2026-12-01: as fast as possible. Passes run back to back; the front's own refusals (halved
   // rate, blocked flag) are the only brake.

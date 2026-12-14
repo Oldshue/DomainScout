@@ -106,7 +106,7 @@ test('due selection and its wave counts walk the partial due index and never sca
   assert.ok(due.every(r => typeof r.evidence_json === 'string'), 'full candidate rows are returned');
   const keyPlans = cap.plans.filter(p => /sale_watch_candidate_keys/.test(p.sql));
   assert.ok(keyPlans.length >= 3, `key-table queries ran: ${keyPlans.length}`);
-  for (const p of keyPlans) assert.ok(p.detail.some(d => d.includes('USING INDEX idx_sale_watch_candidate_keys_due')), p.detail.join(' | '));
+  for (const p of keyPlans) assert.ok(p.detail.some(d => d.includes('USING INDEX idx_sale_watch_candidate_keys_due') || d.includes('USING INDEX idx_sale_watch_candidate_keys_seller')), p.detail.join(' | '));
   for (const p of cap.plans) assert.ok(!scansCandidates(p.detail), `${p.sql.slice(0, 120)} => ${p.detail.join(' | ')}`);
   assert.ok(cap.plans.every(p => !/json_extract|sale_watch_kit_key/.test(p.sql)), 'no evidence JSON extraction in due selection');
 

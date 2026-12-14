@@ -158,8 +158,8 @@ const REQUEUE_ROWS_PER_SWEEP = 4000;
 const REQUEUE_MAX_MS = 120000;
 const META_REQUEUE = 'rdap_failed_reread';
 const REQUEUE_VERSION = 1;
-/** The sweep stops starting reads this long after it began (its stage has 20 minutes). */
-const DEFAULT_MAX_MS = 14 * 60 * 1000;
+/** The sweep stops starting reads this long after it began (leaves plenty of budget for probes). */
+const DEFAULT_MAX_MS = 7 * 60 * 1000;
 
 function requeueState(db) {
   try {
