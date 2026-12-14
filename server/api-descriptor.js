@@ -289,6 +289,55 @@ const ENDPOINTS = [
     response: 'JSON { mode, range, rows, evidence } with a receipted completeness object describing source coverage for the range.',
   },
   {
+    path: '/api/sale-watch/daily/trends',
+    summary: 'Fast in-memory reverse-engineering rollup over recent DNS-detected end-user sales (14, 30, or 90 days): breakout segmented words, suffix/prefix roots ([Word]+Root formulas), semantic themes, and recent hand-registrations that already converted into real branded businesses. Example: window=30&tape=aftermarket&soldOnly=1&tld=com',
+    params: [
+      { name: 'window', type: 'integer', required: false, description: 'Window in days: 14, 30, or 90. Default 30.' },
+      { name: 'tape', type: 'string', required: false, description: 'aftermarket (default), builder, or all.' },
+      { name: 'soldOnly', type: 'boolean', required: false, description: '1 (default) keeps only sold names; 0 also includes leads.' },
+      { name: 'tld', type: 'string', required: false, description: 'Optional bare extension filter, e.g. com or ai.' },
+      { name: 'recentRegYears', type: 'integer', required: false, description: 'How many recent registration years count as a recent hand-reg sale (1-15). Default 3.' },
+      { name: 'minCount', type: 'integer', required: false, description: 'Minimum sales required for a word/suffix/prefix/theme row (1-20). Default 2.' },
+      { name: 'limit', type: 'integer', required: false, description: 'Max rows per section (1-100). Default 30.' },
+    ],
+    response: 'JSON { schema: "domainscout.sale-watch-daily-trends/v1", from, to, windowDays, totals, topWords, topSuffixes, topPrefixes, topThemes, recentHandRegSales }. Filters out spam/kit rows and glue stop words.',
+  },
+  {
+    path: '/api/sale-watch/daily',
+    summary: 'Fast in-memory daily feed of DNS-detected end-user domain sales (14, 30, or 90 days), newest first, with original registration date, marketplace venue, segmented words, cross-TLD count, and scraped buyer website title/copy. Use tape=aftermarket for real aftermarket sales or scope=ledger&verdict=sold for full departure ledger.',
+    params: [
+      { name: 'window', type: 'integer', required: false, description: 'Window in days: 14 (default), 30, or 90.' },
+      { name: 'tape', type: 'string', required: false, description: 'aftermarket, builder, noise, or all (default).' },
+      { name: 'scope', type: 'string', required: false, description: 'leads (default in-memory snapshot) or ledger (complete departure ledger).' },
+      { name: 'verdict', type: 'string', required: false, description: 'With scope=ledger: comma-separated verdicts such as sold or lead.' },
+      { name: 'q', type: 'string', required: false, description: 'Optional search term matching domain, segmented words, buyer title, or theme.' },
+      { name: 'cursor', type: 'string', required: false, description: 'Opaque pagination.nextCursor from the previous page.' },
+    ],
+    response: 'JSON { schema: "domainscout.sale-watch-daily/v1", from, to, windowDays, days: [{ day, counts, sold, rows: [{ domain, reportDate, tier, derived: { tape, registeredDate, sold, soldReason, venue, words, otherExtensions }, buyerTitle, siteText, search }] }], pagination }.',
+  },
+  {
+    path: '/api/sale-watch/daily/evidence',
+    summary: 'Full stored DNS/RDAP/site evidence for one domain from the Sale Watch daily feed.',
+    params: [
+      { name: 'domain', type: 'string', required: true, description: 'Lowercase domain name, e.g. storybind.com.' },
+    ],
+    response: 'JSON forensic evidence record for that domain, or 404 if not stored.',
+  },
+  {
+    path: '/api/sale-watch/trend/rising',
+    summary: 'Precomputed rising words in sold domains across the Sale Watch ledger (last 7 days vs prior 21 days).',
+    params: [],
+    response: 'JSON { schema: "domainscout.sale-watch-trend-rising/v1", to, days, recentDays, priorDays, soldNames: { recent, prior }, words: [{ word, recent, prior, priorPerWindow, rise, ratio }] }.',
+  },
+  {
+    path: '/api/sale-watch/trend',
+    summary: '90-day daily sold, lead, and moved count series for one exact word in the Sale Watch ledger. Example: q=compute',
+    params: [
+      { name: 'q', type: 'string', required: true, description: 'Single keyword of 2 to 40 letters or digits, e.g. compute.' },
+    ],
+    response: 'JSON { schema: "domainscout.sale-watch-trend/v1", q, days, from, to, byDay: [{ day, sold, lead, moved, expired, total }] }.',
+  },
+  {
     path: '/api/sale-watch/freshness',
     summary: 'Sale Watch freshness contract: one verdict (current | degraded | stale) for whether the Probably sold page is current, plus the parts it was derived from. Read-only, token-authenticated like the other agent reads, answered from cheap indexed reads in the off-main db-read worker. The Probably sold status line and the out-of-process watchdog (bin/sale-watch-watchdog.js) read this same contract.',
     params: [],
@@ -599,6 +648,11 @@ const ASKS = {
   "/api/domainlab/trending": "Words trending in newly registered names right now.",
   "/api/domainlab/term/:term": "Registration history of one exact word across extensions.",
   "/api/zone-intelligence": "Names that appeared or disappeared between two days of zone files.",
+  "/api/sale-watch/daily/trends": "Breakout keywords, prefix/suffix roots, themes, and recent hand-reg aftermarket sales from the fast in-memory Sale Watch snapshot. Example: window=30&tape=aftermarket&soldOnly=1&tld=com",
+  "/api/sale-watch/daily": "Fast in-memory daily feed of recent DNS-detected aftermarket sales with original registration dates, buyer site copy, and segmented words. Example: window=14&tape=aftermarket",
+  "/api/sale-watch/daily/evidence": "Full stored DNS, RDAP, and buyer-site evidence for one domain in the Sale Watch feed.",
+  "/api/sale-watch/trend/rising": "Keywords rising fastest in sold domains over the last 7 days versus the prior 21 days.",
+  "/api/sale-watch/trend": "90-day daily sold and lead count history for one exact keyword in Sale Watch. Example: q=compute",
   "/api/sale-watch/freshness": "Whether the sold-names data is current.",
   "/api/sale-watch": "Names that look sold to an end user recently.",
   "/api/sale-watch/candidates": "This week's candidates for names that were sold, with the evidence for each.",
@@ -623,6 +677,7 @@ for (const endpoint of ENDPOINTS) if (ASKS[endpoint.path]) endpoint.ask = ASKS[e
 // two routes share.
 const COUNTED_BY = {
   "/api/public/live-sites": { path: "/api/live-keywords", carry: ["zone"], needs: "zone", what: "which words these sites use in their names and on their pages, counted across the whole day" },
+  "/api/sale-watch/daily": { path: "/api/sale-watch/daily/trends", carry: ["window", "tape"], what: "top keywords, suffix/prefix roots, themes, and recent hand-reg aftermarket sales across the full window" },
 };
 for (const endpoint of ENDPOINTS) if (COUNTED_BY[endpoint.path]) endpoint.countedBy = COUNTED_BY[endpoint.path];
 
