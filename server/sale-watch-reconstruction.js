@@ -1992,11 +1992,15 @@ function sellerFirstCheckSql(cutoff) {
 
 // Indexed due selection (2026-11-07: wave 1162 was killed on a cold page cache
 // while the legacy query read every due row's evidence_json overflow pages and
-// parsed it in JS). Same tiers and ordering as the legacy query below, read
-// from the narrow trigger-maintained key table through its partial due index:
-// likely-sale and portfolio-kit keys are precomputed columns; evidence is read
-// only for a row whose probe_priority is still NULL (the indexer drains those),
-// and full candidate rows are fetched by primary key for the chosen domains.
+// parsed it in JS; 2026-12-14: waves 2451 & 2453 hit the 55-min kill limit
+// while unbounded scans of idx_sale_watch_candidate_keys_due did hundreds of
+// thousands of random WITHOUT ROWID lookups before LIMIT). Now:
+//   1. Urgent recent seller departures (Afternic, HugeDomains, Atom, etc.) are
+//      drawn directly from the tiny partial seller index first.
+//   2. The general due index scan is strictly bounded (newest-due slice for
+//      priority ranking, oldest-due slice for remainder fill) so selectDue
+//      always finishes in sub-second time regardless of total backlog size.
+const DUE_KEY_SCAN_MIN = 30000;
 function selectDueFromKeys(db, { nowDay, cappedLimit, recentCutoff, sellerCutoff }) {
   const K = require('./sale-watch-candidate-keys');
   const T = K.TABLE;
@@ -2005,28 +2009,73 @@ function selectDueFromKeys(db, { nowDay, cappedLimit, recentCutoff, sellerCutoff
   const kitLift = KIT_FIRST_PROBE_PRIORITY - FIRST_PROBE_PRIORITY;
   const priorityLimit = Math.max(1, Math.ceil(cappedLimit * 0.9));
   const priorityExpr = `COALESCE(k.probe_priority, (SELECT sale_watch_probe_priority(c.evidence_json, c.state, c.probe_count, c.domain) FROM sale_watch_candidates c WHERE c.domain = k.domain))`;
-  const dueSql = `SELECT k.domain, k.next_probe_at, k.probe_count, k.exit_observed_day, k.last_stream, k.likely_ev, k.kit_key, k.seller_dep AS _seller, (k.ev_valid = 1 AND k.sig_ev = 1) AS _sig, ${priorityExpr} AS _p
-    FROM ${T} k INDEXED BY idx_${T}_due WHERE ${K.keyDueSql('k')} AND k.next_probe_at <= @now`;
   const urgentTierExpr = `CASE WHEN _seller = 1 AND exit_observed_day >= @seller AND (COALESCE(probe_count,0) = 0 OR _sig = 1) THEN 0
     WHEN _eff < 5 AND NOT (_eff BETWEEN ${kitLo} AND ${kitHi}) AND (likely_ev = 1 OR (exit_observed_day >= @recent AND COALESCE(probe_count,0) = 0 AND last_stream IN ('zone-seller-departure','historical-departure'))) THEN 1 ELSE 2 END`;
   const rankedLegacyTierExpr = `CASE WHEN last_stream = 'historical-departure' AND likely_ev = 0 THEN 1 ELSE 0 END`;
   const firstCheckExpr = sellerFirstCheckSql('@seller');
-  const prioritizedDomains = db.prepare(`WITH due AS (${dueSql}),
+
+  // Step 1: Urgent recent seller departures via the small partial seller index.
+  const sellerScanCap = Math.max(priorityLimit * 4, DUE_KEY_SCAN_MIN);
+  const urgentSellerDomains = db.prepare(`WITH seller_due AS (
+      SELECT k.domain, k.next_probe_at, k.probe_count, k.exit_observed_day, k.last_stream, k.likely_ev, k.kit_key,
+        k.seller_dep AS _seller, (k.ev_valid = 1 AND k.sig_ev = 1) AS _sig, ${priorityExpr} AS _p
+      FROM ${T} k INDEXED BY idx_${T}_seller
+      WHERE ${K.keySellerSql('k')} AND k.exit_observed_day >= @seller AND k.next_probe_at IS NOT NULL AND k.next_probe_at <= @now
+        AND (COALESCE(k.probe_count,0) = 0 OR (k.ev_valid = 1 AND k.sig_ev = 1))
+      ORDER BY k.exit_observed_day DESC, k.domain
+      LIMIT @sellerScanCap
+    ),
     kits AS (SELECT *, CASE WHEN _p BETWEEN ${kitLo} AND ${kitHi} THEN ROW_NUMBER() OVER (
       PARTITION BY CASE WHEN _p BETWEEN ${kitLo} AND ${kitHi} THEN COALESCE(kit_key, domain) ELSE NULL END
-      ORDER BY _p, exit_observed_day DESC, domain) END AS _kit_rank FROM due),
+      ORDER BY _p, exit_observed_day DESC, domain) END AS _kit_rank FROM seller_due),
     ranked AS (SELECT *, CASE WHEN _kit_rank <= ${KIT_SAMPLE_PER_BATCH} THEN _p - ${kitLift} ELSE _p END AS _eff FROM kits)
     SELECT domain FROM ranked
-    ORDER BY ${urgentTierExpr}, ${firstCheckExpr}, ${rankedLegacyTierExpr}, _eff, CASE WHEN _eff <= 2 THEN exit_observed_day ELSE '' END DESC, next_probe_at, domain LIMIT @limit`)
-    .all({ now: nowDay, recent: recentCutoff, seller: sellerCutoff, limit: priorityLimit }).map(r => r.domain);
+    ORDER BY ${urgentTierExpr}, ${firstCheckExpr}, ${rankedLegacyTierExpr}, _eff, CASE WHEN _eff <= 2 THEN exit_observed_day ELSE '' END DESC, next_probe_at, domain
+    LIMIT @limit`)
+    .all({ now: nowDay, recent: recentCutoff, seller: sellerCutoff, sellerScanCap, limit: priorityLimit }).map(r => r.domain);
+
+  let prioritizedDomains = urgentSellerDomains;
+  if (prioritizedDomains.length < priorityLimit) {
+    const need = priorityLimit - prioritizedDomains.length;
+    const dueScanCap = Math.max(priorityLimit * 6, DUE_KEY_SCAN_MIN);
+    const chosenSet = new Set(prioritizedDomains);
+    const dueSql = `SELECT k.domain, k.next_probe_at, k.probe_count, k.exit_observed_day, k.last_stream, k.likely_ev, k.kit_key, k.seller_dep AS _seller, (k.ev_valid = 1 AND k.sig_ev = 1) AS _sig, ${priorityExpr} AS _p
+      FROM ${T} k INDEXED BY idx_${T}_due WHERE ${K.keyDueSql('k')} AND k.next_probe_at <= @now
+      ORDER BY k.next_probe_at DESC
+      LIMIT @dueScanCap`;
+    const generalDomains = db.prepare(`WITH due AS (${dueSql}),
+      kits AS (SELECT *, CASE WHEN _p BETWEEN ${kitLo} AND ${kitHi} THEN ROW_NUMBER() OVER (
+        PARTITION BY CASE WHEN _p BETWEEN ${kitLo} AND ${kitHi} THEN COALESCE(kit_key, domain) ELSE NULL END
+        ORDER BY _p, exit_observed_day DESC, domain) END AS _kit_rank FROM due),
+      ranked AS (SELECT *, CASE WHEN _kit_rank <= ${KIT_SAMPLE_PER_BATCH} THEN _p - ${kitLift} ELSE _p END AS _eff FROM kits)
+      SELECT domain FROM ranked
+      ORDER BY ${urgentTierExpr}, ${firstCheckExpr}, ${rankedLegacyTierExpr}, _eff, CASE WHEN _eff <= 2 THEN exit_observed_day ELSE '' END DESC, next_probe_at, domain
+      LIMIT @limit`)
+      .all({ now: nowDay, recent: recentCutoff, seller: sellerCutoff, dueScanCap, limit: priorityLimit + chosenSet.size }).map(r => r.domain);
+    for (const d of generalDomains) {
+      if (prioritizedDomains.length >= priorityLimit) break;
+      if (!chosenSet.has(d)) { chosenSet.add(d); prioritizedDomains.push(d); }
+    }
+    void need;
+  }
+
   const fetch = db.prepare('SELECT * FROM sale_watch_candidates WHERE domain = ?');
   const rowsFor = domains => domains.map(d => fetch.get(d)).filter(Boolean);
   const prioritized = rowsFor(prioritizedDomains);
   if (prioritized.length >= cappedLimit) return prioritized;
-  const remainderDomains = db.prepare(`SELECT k.domain FROM ${T} k INDEXED BY idx_${T}_due
-    WHERE ${K.keyDueSql('k')} AND k.next_probe_at <= @now AND k.domain NOT IN (SELECT value FROM json_each(@chosen))
-    ORDER BY CASE WHEN k.last_stream = 'historical-departure' THEN 1 ELSE 0 END, k.next_probe_at, k.domain LIMIT @limit`)
-    .all({ now: nowDay, chosen: JSON.stringify(prioritizedDomains), limit: cappedLimit - prioritized.length }).map(r => r.domain);
+  const remNeed = cappedLimit - prioritized.length;
+  const remScanCap = Math.max(cappedLimit * 4, DUE_KEY_SCAN_MIN);
+  const remainderDomains = db.prepare(`WITH rem AS (
+      SELECT k.domain, k.last_stream, k.next_probe_at FROM ${T} k INDEXED BY idx_${T}_due
+      WHERE ${K.keyDueSql('k')} AND k.next_probe_at <= @now
+      ORDER BY k.next_probe_at ASC
+      LIMIT @remScanCap
+    )
+    SELECT domain FROM rem
+    WHERE domain NOT IN (SELECT value FROM json_each(@chosen))
+    ORDER BY CASE WHEN last_stream = 'historical-departure' THEN 1 ELSE 0 END, next_probe_at, domain
+    LIMIT @limit`)
+    .all({ now: nowDay, remScanCap, chosen: JSON.stringify(prioritizedDomains), limit: remNeed }).map(r => r.domain);
   return [...prioritized, ...rowsFor(remainderDomains)];
 }
 
