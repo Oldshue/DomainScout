@@ -296,6 +296,7 @@ const ENDPOINTS = [
       { name: 'tape', type: 'string', required: false, description: 'aftermarket (default), builder, or all.' },
       { name: 'soldOnly', type: 'boolean', required: false, description: '1 (default) keeps only sold names; 0 also includes leads.' },
       { name: 'tld', type: 'string', required: false, description: 'Optional bare extension filter, e.g. com or ai.' },
+      { name: 'theme', type: 'string', required: false, description: 'Optional semantic theme filter, e.g. ai, developer, security, finance.' },
       { name: 'recentRegYears', type: 'integer', required: false, description: 'How many recent registration years count as a recent hand-reg sale (1-15). Default 3.' },
       { name: 'minCount', type: 'integer', required: false, description: 'Minimum sales required for a word/suffix/prefix/theme row (1-20). Default 2.' },
       { name: 'limit', type: 'integer', required: false, description: 'Max rows per section (1-100). Default 30.' },
