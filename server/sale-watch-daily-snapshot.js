@@ -13,6 +13,7 @@
 const fs = require('fs');
 const path = require('path');
 const ins = require('./sale-watch-insights');
+const dailyTrends = require('./sale-watch-daily-trends');
 
 const SNAPSHOT_FILE = 'sale-watch-daily-snapshot.json';
 const REFRESH_INTERVAL_MS = 5 * 60 * 1000;
@@ -168,7 +169,19 @@ function createDailySnapshotStore({ file, build, enrich = null, now = Date.now, 
     return page;
   }
 
-  return { loadFromFile, refresh, start, stop, serve, freshnessCheck, current: () => state.snapshot, _state: state };
+  /** Answers GET /api/sale-watch/daily/trends from memory. rawQuery is req.query. */
+  function serveTrends(rawQuery = {}) {
+    const s = state.snapshot;
+    if (!s) {
+      void refresh('first-request');
+      return { schema: dailyTrends.TRENDS_SCHEMA, status: 'pending', producer: 'started', detail: 'No Sale Watch snapshot exists yet; the producer is building the first one' };
+    }
+    const summary = dailyTrends.summarizeDailyTrends(s, rawQuery, { ErrorCtor: ins.InsightQueryError, now });
+    summary.snapshot = { generatedAt: s.generatedAt, ledgerVersion: s.ledgerVersion, windowDays: s.windowDays || null, refreshing: !!state.running, failures: state.failures };
+    return summary;
+  }
+
+  return { loadFromFile, refresh, start, stop, serve, serveTrends, freshnessCheck, current: () => state.snapshot, _state: state };
 }
 
 // ── one snapshot per window (14 / 30 / 90 days) ────────────────────────────
@@ -242,6 +255,20 @@ function createDailySnapshotSet({ dir = null, build, enrich = null, windows = in
       building: { windowDays: want, note: `building ${want}-day view; showing the ${have}-day view meanwhile` } };
   }
 
+  function serveTrends(rawQuery = {}) {
+    const defaultWin = windows.includes(30) ? 30 : primaryDays;
+    const rawWin = rawQuery && rawQuery.window;
+    const want = rawWin === undefined || rawWin === '' || rawWin === null ? defaultWin : parseWindow(rawWin, windows);
+    const st = stores.get(want);
+    if (st && st.current()) return { ...st.serveTrends(rawQuery), windowDays: want, requestedWindow: want, windows: available() };
+    const have = [...windows].reverse().find(d => stores.get(d).current());
+    if (!have) return primary.serveTrends(rawQuery);
+    if (want !== primaryDays && st && !st._state.running && !chain) void refreshSecondaries('requested');
+    const summary = stores.get(have).serveTrends({ ...rawQuery, window: undefined });
+    return { ...summary, windowDays: have, requestedWindow: want, windows: available(),
+      building: { windowDays: want, note: `building ${want}-day view; showing the ${have}-day view meanwhile` } };
+  }
+
   function freshnessCheck() {
     const check = primary.freshnessCheck();
     const others = windows.slice(1).map(d => { const c = stores.get(d).freshnessCheck(); return `${d}d ${c.status}: ${c.detail}`; });
@@ -254,7 +281,7 @@ function createDailySnapshotSet({ dir = null, build, enrich = null, windows = in
     refreshSecondaries,
     start: () => primary.start(),
     stop: () => { for (const st of stores.values()) st.stop(); },
-    serve, freshnessCheck, available,
+    serve, serveTrends, freshnessCheck, available,
     current: (days = primaryDays) => (stores.get(days) ? stores.get(days).current() : null),
     store: (days) => stores.get(days),
   };

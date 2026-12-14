@@ -1329,6 +1329,22 @@ function registerSaleWatchInsightRoutes(app, options = {}) {
     } catch (error) { unavailable(res, DAILY_SCHEMA, error); }
   });
 
+  // Pure in-memory reverse-engineering summary over the daily snapshot:
+  // breakout segmented words, [Word]+Root suffixes/prefixes, semantic themes,
+  // and recent hand-registrations that already converted into end-user sales.
+  app.get('/api/sale-watch/daily/trends', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const dailyTrends = require('./sale-watch-daily-trends');
+    try {
+      if (!options.dailySnapshot || typeof options.dailySnapshot.serveTrends !== 'function') {
+        throw new Error('Sale Watch daily snapshot is not configured on this deployment');
+      }
+      const summary = options.dailySnapshot.serveTrends(req.query || {});
+      if (summary && summary.status === 'pending') { res.set('Retry-After', '5'); return res.status(503).json({ ...summary, retryAfterMs: 5000 }); }
+      res.json(summary);
+    } catch (error) { unavailable(res, dailyTrends.TRENDS_SCHEMA, error); }
+  });
+
   // Expanded-row evidence, on demand: one primary-key read in the Sale Watch
   // read lane (options.dailyEvidenceLoader({ domain })), cached in a small LRU.
   const evidenceCache = new Map();
