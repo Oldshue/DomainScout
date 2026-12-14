@@ -41,7 +41,7 @@ function readSnapshotFile(file) {
     // A pre-lead-semantics file called transfers and branded launches "sold".
     // Drop it so deployment rebuilds truthful labels from stored evidence.
     if (s.rows.some(r => r && r.derived && !(r.discovery || r.reconstruction || r.assessment)
-      && (typeof r.derived.lead !== 'boolean' || !Object.prototype.hasOwnProperty.call(r.derived, 'leadReason')))) return null;
+      && (typeof r.derived.lead !== 'boolean' || (r.derived.lead && !Object.prototype.hasOwnProperty.call(r.derived, 'leadReason'))))) return null;
     // A file written before slim rows (2026-11-12 OOM) carries every row's
     // evidence; slim it once on load so the fat rows never stay resident.
     if (s.rows.some(r => r && (r.discovery || r.reconstruction || r.assessment))) s.rows = s.rows.map(r => (r && (r.discovery || r.reconstruction || r.assessment) ? ins.slimRow(r) : r));

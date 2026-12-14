@@ -55,7 +55,9 @@ function normalizeTrendsQuery(raw = {}, ErrorCtor = Error) {
   if (limit === null) throw new ErrorCtor('limit: must be an integer from 1 to 100');
   const minCount = parseIntInRange(raw.minCount, 1, 20, 2);
   if (minCount === null) throw new ErrorCtor('minCount: must be an integer from 1 to 20');
-  return { tape, soldOnly, tld: tldRaw || '', recentRegYears, limit, minCount };
+  const theme = String(raw.theme || '').trim().toLowerCase();
+  if (theme && !/^[a-z0-9-]{2,32}$/.test(theme)) throw new ErrorCtor('theme: must be a theme token like ai, developer, or security');
+  return { tape, soldOnly, tld: tldRaw || '', theme, recentRegYears, limit, minCount };
 }
 
 function shapeExample(row) {
@@ -142,6 +144,8 @@ function summarizeDailyTrends(snapshot, rawQuery = {}, { ErrorCtor = Error, now 
     if (query.soldOnly ? !d.sold : (!d.sold && !d.lead)) continue;
     const ext = String(d.extension || row.domain.split('.').pop() || '').toLowerCase();
     if (query.tld && ext !== query.tld) continue;
+    const rowThemes = typeof s.theme === 'string' ? s.theme.split(/\s+/).map(t => t.trim().toLowerCase()).filter(Boolean) : [];
+    if (query.theme && !rowThemes.includes(query.theme)) continue;
 
     matchedRows++;
     if (row.reportDate) days.add(row.reportDate);
