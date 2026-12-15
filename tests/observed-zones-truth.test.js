@@ -363,3 +363,42 @@ test('listing sweep universe refuses an observed capture that queried nothing', 
   assert.match(source, /captureShortfall\(run\.stats\)/);
   assert.match(oz.captureShortfall({ rosterSize: null, queried: 0 }), /no names queried/);
 });
+
+test('supervisor runAll runs observed zones sequentially by default, caps child heap, and drains queued zones on exit', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'observed-sup-seq-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const env = { DOMAINSCOUT_OBSERVED_ZONES: 'si,ai,io', NODE_OPTIONS: '--max-old-space-size=4096' };
+  const now = () => new Date('2026-12-02T10:50:00Z');
+  const spawned = [];
+  const children = [];
+  const supervisor = oz.createObservedZoneSupervisor({
+    dataDir: dir, universeDir: dir, env, now, leaseManager: fakeLeases(), killImpl: () => {}, log: { log() {}, error() {} },
+    spawnImpl: (_cmd, args, opts) => {
+      spawned.push({ tld: args[1], nodeOptions: opts?.env?.NODE_OPTIONS || '' });
+      const c = fakeChild();
+      children.push(c);
+      return c;
+    },
+  });
+
+  const first = await supervisor.runAll();
+  assert.equal(spawned.length, 1);
+  assert.equal(spawned[0].tld, 'si');
+  assert.match(spawned[0].nodeOptions, /--max-old-space-size=1024/);
+  assert.doesNotMatch(spawned[0].nodeOptions, /4096/);
+  assert.equal(first[0].started, true);
+  assert.equal(first[1].queued, true);
+  assert.equal(first[2].queued, true);
+
+  // Exiting .si automatically starts queued .ai
+  await children[0].emit('exit', 0, null);
+  await new Promise(r => setImmediate(r));
+  assert.equal(spawned.length, 2);
+  assert.equal(spawned[1].tld, 'ai');
+
+  // Exiting .ai automatically starts queued .io
+  await children[1].emit('exit', 0, null);
+  await new Promise(r => setImmediate(r));
+  assert.equal(spawned.length, 3);
+  assert.equal(spawned[2].tld, 'io');
+});

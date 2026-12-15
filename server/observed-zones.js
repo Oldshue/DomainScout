@@ -1144,8 +1144,33 @@ function createObservedZoneSupervisor({ dataDir, universeDir, env = process.env,
   const config = observedConfig(env);
   const policy = { maxHeartbeatAgeMs: 5 * 60000, terminationGraceMs: 10000, maxRunAgeMs: config.runTimeoutMs };
   const lane = tld => `observed-zone-${tld}`;
+  const maxConcurrent = Math.max(1, parseInt(env.DOMAINSCOUT_OBSERVED_ZONES_CONCURRENCY || '1', 10) || 1);
+  const workerHeapMb = Math.max(256, parseInt(env.DOMAINSCOUT_OBSERVED_ZONE_HEAP_MB || '1024', 10) || 1024);
+  const pendingQueue = [];
+  let draining = false;
 
   function running(tld) { return !!leases.inspect(lane(tld), policy); }
+  function activeCount() { return config.zones.filter(z => running(z)).length; }
+  function workerNodeOptions(rawOptions) {
+    const cleaned = String(rawOptions || '').replace(/--max-old-space-size=\d+/g, '').trim();
+    return `${cleaned ? `${cleaned} ` : ''}--max-old-space-size=${workerHeapMb}`;
+  }
+  async function drainQueue() {
+    if (draining) return;
+    draining = true;
+    try {
+      while (pendingQueue.length && activeCount() < maxConcurrent) {
+        const nextTld = pendingQueue.shift();
+        try {
+          await runZone({ tld: nextTld });
+        } catch (error) {
+          log.error?.(`[ObservedZones] queued .${nextTld} failed to start: ${error.message}`);
+        }
+      }
+    } finally {
+      draining = false;
+    }
+  }
 
   async function runZone({ tld: rawTld, force = false } = {}) {
     const tld = normalizeTld(rawTld);
@@ -1162,7 +1187,14 @@ function createObservedZoneSupervisor({ dataDir, universeDir, env = process.env,
     try {
       const child = spawnImpl(process.execPath, [path.join(__dirname, 'observed-zone-worker.js'), tld, day, force ? 'force' : ''], {
         detached: true,
-        env: { ...env, DOMAINSCOUT_DATA_DIR: dataDir, DOMAINSCOUT_UNIVERSE_DIR: universeDir, DOMAINSCOUT_REFRESH_LEASE_PATH: lease.filePath, DOMAINSCOUT_REFRESH_LEASE_TOKEN: lease.token },
+        env: {
+          ...env,
+          NODE_OPTIONS: workerNodeOptions(env.NODE_OPTIONS),
+          DOMAINSCOUT_DATA_DIR: dataDir,
+          DOMAINSCOUT_UNIVERSE_DIR: universeDir,
+          DOMAINSCOUT_REFRESH_LEASE_PATH: lease.filePath,
+          DOMAINSCOUT_REFRESH_LEASE_TOKEN: lease.token,
+        },
         stdio: ['ignore', 'inherit', 'inherit'],
       });
       leases.activate(lane(tld), lease.token, child.pid, { processGroup: true });
@@ -1183,12 +1215,14 @@ function createObservedZoneSupervisor({ dataDir, universeDir, env = process.env,
           else if (h.status !== 'failed') await writeJsonFile(healthFile(dataDir, tld), { ...h, status: 'failed', failureReason: error, finishedAt: new Date(now()).toISOString() }).catch(() => {});
         }
         leases.release(lane(tld), lease.token);
+        await drainQueue();
       };
       child.once('error', error => finish(error.message));
       child.once('exit', (code, signal) => finish(code === 0 ? null : `Observed zone worker exited ${signal || code}`));
       return { started: true, tld, day, pid: child.pid };
     } catch (error) {
       leases.release(lane(tld), lease.token);
+      drainQueue();
       throw error;
     }
   }
@@ -1204,8 +1238,19 @@ function createObservedZoneSupervisor({ dataDir, universeDir, env = process.env,
 
   async function runAll() {
     const results = [];
+    const day = expectedDay(new Date(now()));
     for (const tld of config.zones) {
-      try { results.push(await runZone({ tld })); }
+      try {
+        if (running(tld)) { results.push({ skipped: 'running', tld, day }); continue; }
+        const health = await readJsonFile(healthFile(dataDir, tld)).catch(() => null);
+        if (observedZoneVerdict(health, day).complete) { results.push({ skipped: 'complete', tld, day }); continue; }
+        if (activeCount() >= maxConcurrent) {
+          if (!pendingQueue.includes(tld)) pendingQueue.push(tld);
+          results.push({ queued: true, tld, day });
+          continue;
+        }
+        results.push(await runZone({ tld }));
+      }
       catch (error) { log.error?.(`[ObservedZones] .${tld} failed to start: ${error.message}`); results.push({ tld, error: error.message }); }
     }
     return results;

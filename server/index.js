@@ -10039,7 +10039,8 @@ if (process.env.DOMAINSCOUT_UNIVERSE_PULL_ENABLED === '1' && observedZoneSupervi
   // Retry a failed/missing day; runZone skips a TLD whose day is already good
   // or whose worker is still running.
   cron.schedule(process.env.DOMAINSCOUT_OBSERVED_ZONES_RETRY_CRON || '50 */2 * * *', () => runObserved('retry'), { timezone: 'UTC' });
-  setTimeout(() => runObserved('boot-recovery'), 45_000).unref();
+  const bootRecoveryDelayMs = Math.max(45_000, parseInt(process.env.DOMAINSCOUT_OBSERVED_ZONES_BOOT_DELAY_MS || '180000', 10) || 180_000);
+  setTimeout(() => runObserved('boot-recovery'), bootRecoveryDelayMs).unref();
 } else {
   console.log('[ObservedZones] schedule disabled (requires DOMAINSCOUT_UNIVERSE_PULL_ENABLED=1 and a non-empty DOMAINSCOUT_OBSERVED_ZONES)');
 }
