@@ -58,7 +58,7 @@ function readPageExtensionEvidence(db, params = {}, { lookupIndexed = null } = {
       SELECT base_name, source
       FROM base_tld_counts
       WHERE base_name IN (${placeholders})
-        AND source IN ('nameverse-complete', ?, ?)
+        AND (source = 'nameverse-complete' OR source = ? OR source = ?)
     `).all(...batch, completeSource, observedSource);
     const receiptCandidates = [];
     const observedCandidates = [];
