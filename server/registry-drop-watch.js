@@ -208,6 +208,7 @@ function createRegistryDropWatch({
   recordDropEvent = null,
   dropUniverse = null,
   markSiblings = null,
+  readQuery = null,
   lookbackDays = 3,
 } = {}) {
   if (!db) throw new Error('registry drop watch needs a database');
@@ -584,23 +585,35 @@ function createRegistryDropWatch({
     const results = await Promise.all(zones.map(tld => runZone(tld, options)));
     try { publishCoverage(); }
     catch (error) { log.error?.(`[DropWatch] coverage could not be published: ${error.message}`); }
-    try { healthCache = { at: now(), value: computeHealth() }; } catch (_) {}
+    try {
+      const value = typeof readQuery === 'function' ? await computeHealthAsync() : computeHealth();
+      healthCache = { at: now(), value };
+    } catch (_) {}
     return results;
   }
 
-  // /api/health is read often; keep health reads off the critical HTTP path
-  // when nonBlocking is requested so cold SQLite counts never stall requests.
+  // /api/health is read often; when readQuery is provided, health counts run
+  // off the main thread in a read-only SQLite worker so /api/health never
+  // stalls interactive HTTP requests for 15-25s on cold disk scans.
   let healthCache = null;
-  let healthRefreshTimer = null;
+  let healthRefreshInFlight = false;
   function health({ nonBlocking = false } = {}) {
     if (healthCache && now() - healthCache.at < 60000) return healthCache.value;
     if (nonBlocking) {
-      if (!healthRefreshTimer) {
-        healthRefreshTimer = setTimeout(() => {
-          healthRefreshTimer = null;
-          try { healthCache = { at: now(), value: computeHealth() }; } catch (_) {}
-        }, 0);
-        healthRefreshTimer.unref?.();
+      if (!healthRefreshInFlight) {
+        healthRefreshInFlight = true;
+        if (typeof readQuery === 'function') {
+          computeHealthAsync()
+            .then(value => { healthCache = { at: now(), value }; })
+            .catch(() => {})
+            .finally(() => { healthRefreshInFlight = false; });
+        } else {
+          const timer = setTimeout(() => {
+            try { healthCache = { at: now(), value: computeHealth() }; } catch (_) {}
+            finally { healthRefreshInFlight = false; }
+          }, 0);
+          timer.unref?.();
+        }
       }
       return healthCache ? healthCache.value : { ok: true, pending: true, zones: {} };
     }
@@ -609,67 +622,96 @@ function createRegistryDropWatch({
     return value;
   }
 
+  const HEALTH_STAGE_SQL = `
+    SELECT stage,
+           COUNT(*) AS total,
+           SUM(CASE WHEN next_check_at <= @nowIso AND priority < @backlogPriority THEN 1 ELSE 0 END) AS due_total,
+           MIN(CASE WHEN next_check_at <= @nowIso AND priority < @backlogPriority THEN next_check_at END) AS due_oldest,
+           SUM(CASE WHEN next_check_at <= @nowIso AND priority = @backlogPriority THEN 1 ELSE 0 END) AS backlog_total,
+           SUM(CASE WHEN next_check_at <= @nowIso AND priority = @siblingPriority THEN 1 ELSE 0 END) AS sibling_total
+    FROM registry_drop_watch
+    WHERE tld = @tld AND closed_at IS NULL
+    GROUP BY stage
+  `;
+  const HEALTH_RELEASED_SQL = `
+    SELECT COUNT(*) AS total
+    FROM registry_drop_watch
+    WHERE tld = @tld AND closed_reason = 'released' AND closed_at >= @sinceIso
+  `;
+  const HEALTH_LAST_FILE_SQL = `
+    SELECT day, MAX(ingested_at) AS at
+    FROM registry_drop_watch_files
+    WHERE tld = @tld
+    GROUP BY day
+    ORDER BY day DESC
+    LIMIT 1
+  `;
+
+  function buildZoneHealth(tld, stageRows, releasedRow, lastFile) {
+    const stages = {};
+    let dueTotal = 0;
+    let dueOldest = null;
+    let backlogTotal = 0;
+    let siblingTotal = 0;
+    for (const row of stageRows || []) {
+      stages[row.stage] = row.total;
+      dueTotal += Number(row.due_total || 0);
+      backlogTotal += Number(row.backlog_total || 0);
+      siblingTotal += Number(row.sibling_total || 0);
+      if (row.due_oldest && (!dueOldest || row.due_oldest < dueOldest)) dueOldest = row.due_oldest;
+    }
+    const due = { total: dueTotal, oldest: dueOldest };
+    const released = { total: Number(releasedRow?.total || 0) };
+    const zone = state[tld];
+    const lateMs = due.oldest ? now() - Date.parse(due.oldest) : 0;
+    const zoneDayLate = !lastFile || lastFile.day < new Date(now() - 2 * DAY_MS).toISOString().slice(0, 10);
+    // Urgent names (release checks, fresh departures, rechecks) more than six
+    // hours overdue, or no zone day read for two days, is a lane that is down.
+    const ok = lateMs <= 6 * HOUR_MS && !zoneDayLate;
+    return {
+      ok,
+      reason: ok ? null : (zoneDayLate ? `no observed .${tld} day read since ${lastFile?.day || 'ever'}` : `${due.total} checks overdue, oldest by ${Math.round(lateMs / HOUR_MS)} h`),
+      watching: stages,
+      releasedLast7Days: released.total,
+      dueNow: due.total,
+      firstLookBacklog: backlogTotal + siblingTotal,
+      firstLookSiblingsFirst: siblingTotal,
+      siblings: state[tld].siblings || null,
+      lastZoneDay: lastFile?.day || null,
+      lastCheckAt: zone.lastCheckAt,
+      lastError: zone.lastError,
+      cooldownUntil: zone.cooldownUntil > now() ? iso(zone.cooldownUntil) : null,
+      running: zone.running,
+    };
+  }
+
   function computeHealth() {
     const nowIso = iso(now());
+    const sinceIso = iso(now() - 7 * DAY_MS);
     const out = {};
     for (const tld of zones) {
-      const stageRows = db.prepare(`
-        SELECT stage,
-               COUNT(*) AS total,
-               SUM(CASE WHEN next_check_at <= ? AND priority < ? THEN 1 ELSE 0 END) AS due_total,
-               MIN(CASE WHEN next_check_at <= ? AND priority < ? THEN next_check_at END) AS due_oldest,
-               SUM(CASE WHEN next_check_at <= ? AND priority = ? THEN 1 ELSE 0 END) AS backlog_total,
-               SUM(CASE WHEN next_check_at <= ? AND priority = ? THEN 1 ELSE 0 END) AS sibling_total
-        FROM registry_drop_watch
-        WHERE tld = ? AND closed_at IS NULL
-        GROUP BY stage
-      `).all(
-        nowIso, PRIORITY_BACKLOG,
-        nowIso, PRIORITY_BACKLOG,
-        nowIso, PRIORITY_BACKLOG,
-        nowIso, PRIORITY_SIBLING,
-        tld,
-      );
-      const stages = {};
-      let dueTotal = 0;
-      let dueOldest = null;
-      let backlogTotal = 0;
-      let siblingTotal = 0;
-      for (const row of stageRows) {
-        stages[row.stage] = row.total;
-        dueTotal += Number(row.due_total || 0);
-        backlogTotal += Number(row.backlog_total || 0);
-        siblingTotal += Number(row.sibling_total || 0);
-        if (row.due_oldest && (!dueOldest || row.due_oldest < dueOldest)) dueOldest = row.due_oldest;
-      }
-      const due = { total: dueTotal, oldest: dueOldest };
-      const backlog = { total: backlogTotal };
-      const siblingFirst = { total: siblingTotal };
-      const released = db.prepare(
-        "SELECT COUNT(*) AS total FROM registry_drop_watch WHERE tld = ? AND closed_reason = 'released' AND closed_at >= ?",
-      ).get(tld, iso(now() - 7 * DAY_MS));
-      const lastFile = db.prepare('SELECT day, MAX(ingested_at) AS at FROM registry_drop_watch_files WHERE tld = ? GROUP BY day ORDER BY day DESC LIMIT 1').get(tld);
-      const zone = state[tld];
-      const lateMs = due.oldest ? now() - Date.parse(due.oldest) : 0;
-      const zoneDayLate = !lastFile || lastFile.day < new Date(now() - 2 * DAY_MS).toISOString().slice(0, 10);
-      // Urgent names (release checks, fresh departures, rechecks) more than six
-      // hours overdue, or no zone day read for two days, is a lane that is down.
-      const ok = lateMs <= 6 * HOUR_MS && !zoneDayLate;
-      out[tld] = {
-        ok,
-        reason: ok ? null : (zoneDayLate ? `no observed .${tld} day read since ${lastFile?.day || 'ever'}` : `${due.total} checks overdue, oldest by ${Math.round(lateMs / HOUR_MS)} h`),
-        watching: stages,
-        releasedLast7Days: released.total,
-        dueNow: due.total,
-        firstLookBacklog: backlog.total + siblingFirst.total,
-        firstLookSiblingsFirst: siblingFirst.total,
-        siblings: state[tld].siblings || null,
-        lastZoneDay: lastFile?.day || null,
-        lastCheckAt: zone.lastCheckAt,
-        lastError: zone.lastError,
-        cooldownUntil: zone.cooldownUntil > now() ? iso(zone.cooldownUntil) : null,
-        running: zone.running,
-      };
+      const stageRows = db.prepare(HEALTH_STAGE_SQL).all({
+        nowIso, backlogPriority: PRIORITY_BACKLOG, siblingPriority: PRIORITY_SIBLING, tld,
+      });
+      const released = db.prepare(HEALTH_RELEASED_SQL).get({ tld, sinceIso });
+      const lastFile = db.prepare(HEALTH_LAST_FILE_SQL).get({ tld });
+      out[tld] = buildZoneHealth(tld, stageRows, released, lastFile);
+    }
+    return { ok: Object.values(out).every(zone => zone.ok), zones: out };
+  }
+
+  async function computeHealthAsync() {
+    if (typeof readQuery !== 'function') return computeHealth();
+    const nowIso = iso(now());
+    const sinceIso = iso(now() - 7 * DAY_MS);
+    const out = {};
+    for (const tld of zones) {
+      const stageRows = await readQuery(HEALTH_STAGE_SQL, {
+        nowIso, backlogPriority: PRIORITY_BACKLOG, siblingPriority: PRIORITY_SIBLING, tld,
+      });
+      const releasedRows = await readQuery(HEALTH_RELEASED_SQL, { tld, sinceIso });
+      const lastFileRows = await readQuery(HEALTH_LAST_FILE_SQL, { tld });
+      out[tld] = buildZoneHealth(tld, stageRows, releasedRows?.[0], lastFileRows?.[0]);
     }
     return { ok: Object.values(out).every(zone => zone.ok), zones: out };
   }
