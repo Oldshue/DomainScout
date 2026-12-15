@@ -133,16 +133,37 @@ function selectedTldCandidatePositions(index, compiled) {
   // than a second O(snapshot rows) Map and measured far below the JSON parse/map-build
   // cold path. It is provider-neutral: source extensions and evidence sets are data.
   const positions = [];
-  for (let position = 0; position < index.compactRows.length; position += 1) {
-    const tuple = index.compactRows[position];
-    const rowTld = String(tuple?.[tldColumn] || '').toLowerCase();
-    if (!compiled.tldSet.has(rowTld)) continue;
-    const domain = String(tuple?.[domainColumn] || '').toLowerCase();
-    const dot = domain.indexOf('.');
-    const base = dot === -1 ? domain : domain.slice(0, dot);
-    const matches = compiled.takenInBaseSets.map(set => set.has(base));
-    if (compiled.takenInMatch === 'any' ? matches.some(Boolean) : matches.every(Boolean)) {
-      positions.push(position);
+  const sets = compiled.takenInBaseSets;
+  const singleSet = sets.length === 1 ? sets[0] : null;
+  const matchAny = compiled.takenInMatch === 'any';
+  const rows = index.compactRows;
+  for (let position = 0; position < rows.length; position += 1) {
+    const tuple = rows[position];
+    const rawTld = tuple?.[tldColumn];
+    if (typeof rawTld !== 'string') continue;
+    if (!compiled.tldSet.has(rawTld) && !compiled.tldSet.has(rawTld.toLowerCase())) continue;
+    const rawDomain = tuple?.[domainColumn];
+    if (typeof rawDomain !== 'string') continue;
+    const dot = rawDomain.indexOf('.');
+    const rawBase = dot === -1 ? rawDomain : rawDomain.slice(0, dot);
+    let hasUpper = false;
+    for (let idx = 0; idx < rawBase.length; idx += 1) {
+      const code = rawBase.charCodeAt(idx);
+      if (code >= 65 && code <= 90) { hasUpper = true; break; }
+    }
+    const base = hasUpper ? rawBase.toLowerCase() : rawBase;
+    if (singleSet) {
+      if (singleSet.has(base)) positions.push(position);
+    } else if (matchAny) {
+      for (let s = 0; s < sets.length; s += 1) {
+        if (sets[s].has(base)) { positions.push(position); break; }
+      }
+    } else {
+      let ok = true;
+      for (let s = 0; s < sets.length; s += 1) {
+        if (!sets[s].has(base)) { ok = false; break; }
+      }
+      if (ok) positions.push(position);
     }
   }
   return positions;

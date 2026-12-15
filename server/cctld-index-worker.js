@@ -110,6 +110,11 @@ function refreshCctldIndex(db, { chunkBases = CHUNK_BASES, pauseMs = CHUNK_PAUSE
     db.exec('CREATE INDEX IF NOT EXISTS idx_tld_check_cache_checked_at ON tld_check_cache(checked_at)');
   if (!hasObject.get('index', 'idx_sibling_tld_status_checked_at'))
     db.exec('CREATE INDEX IF NOT EXISTS idx_sibling_tld_status_checked_at ON sibling_tld_status(checked_at)');
+  // Partial covering index over positive sibling rows (~1% of the table) so
+  // interactive selected-TLD views (.com taken in .ai) read recent positives
+  // without tens of thousands of random primary-key seeks.
+  if (!hasObject.get('index', 'idx_sibling_tld_status_taken_checked'))
+    db.exec("CREATE INDEX IF NOT EXISTS idx_sibling_tld_status_taken_checked ON sibling_tld_status(tld, checked_at, base_name) WHERE status = 'taken'");
   if (!db.prepare('PRAGMA table_info(cctld_index_state)').all().some(column => column.name === 'source_tail_rows'))
     db.exec('ALTER TABLE cctld_index_state ADD COLUMN source_tail_rows INTEGER');
 
