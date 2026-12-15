@@ -1256,7 +1256,7 @@ const fileCacheBudget = process.env.RAILWAY_VOLUME_MOUNT_PATH ? startFileCacheBu
     if (names.includes('live-feed-public-store') && file.includes(`${path.sep}sites${path.sep}public-feed-v2.sqlite`)) return true;
     return false;
   },
-  thresholdBytes: Math.max(2 * 1024 ** 3, Number(process.env.DOMAINSCOUT_FILE_CACHE_BUDGET_BYTES) || 4 * 1024 ** 3),
+  thresholdBytes: Math.max(1 * 1024 ** 3, Number(process.env.DOMAINSCOUT_FILE_CACHE_BUDGET_BYTES) || 4 * 1024 ** 3),
 }) : null;
 const GODADDY_REFRESH_MAX_OLD_SPACE_MB = childHeapCeilingMb({
   explicit: process.env.DOMAINSCOUT_GODADDY_REFRESH_MAX_OLD_SPACE_MB,
@@ -9003,9 +9003,11 @@ cron.schedule('0 */6 * * *', () => {
 // This is a provider snapshot refresh (files, not the SQLite corpus), so it follows
 // the same default-on gate as GoDaddy's. It used to sit behind the opt-in heavy
 // discovery gate, which left the cloud refreshing Namecheap only on restart.
+const NAMECHEAP_REFRESH_EVERY_HOURS = Math.max(1, Math.min(24, parseInt(process.env.DOMAINSCOUT_NAMECHEAP_REFRESH_EVERY_HOURS || '1', 10) || 1));
 cron.schedule('10 * * * *', () => {
   if (!BACKGROUND_BULK_REFRESH_ENABLED) return;
   if (process.env.DOMAINSCOUT_DISABLE_SCRAPE_CRON === '1') return;
+  if (NAMECHEAP_REFRESH_EVERY_HOURS > 1 && (new Date().getUTCHours() % NAMECHEAP_REFRESH_EVERY_HOURS) !== 0) return;
   const result = startScrapeWorker('namecheap-hourly-current-inventory', { namecheapOnly: true });
   if (!result.ok) console.log(`[Namecheap] Hourly refresh skipped — ${result.message}`);
 });
@@ -9245,7 +9247,13 @@ cron.schedule('50 4 * * *', () => {
   // Sale Watch tables, and on this thread they left every request unanswered until they finished.
   try {
     saleWatchMigration.assertMigrationReady();
-    require('./db-jobs').runDbJob('sale-watch-retention', { args: { saleWatchDbPath: path.join(DATA_BASE_PATH, 'sale_watch.db') }, timeoutMs: 6 * 60 * 60_000 })
+    require('./db-jobs').runDbJob('sale-watch-retention', {
+      args: {
+        saleWatchDbPath: path.join(DATA_BASE_PATH, 'sale_watch.db'),
+        universeDir: process.env.DOMAINSCOUT_UNIVERSE_DIR || path.join(DATA_BASE_PATH, 'universe'),
+      },
+      timeoutMs: 6 * 60 * 60_000,
+    })
       .then(done => (done.ok
         ? console.log(`[SaleWatchRecon] retention: ${JSON.stringify(done.result)}`)
         : console.warn('[SaleWatchRecon] retention failed:', done.error)));
@@ -9423,14 +9431,16 @@ function getRegClustersZoneDb() {
 // pool, so the child gets a pool sized to its concurrency.
 const SITE_SWEEP_ENABLED = RECON_ENABLED && process.env.DOMAINSCOUT_SALE_WATCH_SITE_SWEEP !== '0';
 const SITE_SWEEP_CONCURRENCY = Math.max(1, Math.min(256, parseInt(process.env.DOMAINSCOUT_SALE_WATCH_SITE_SWEEP_CONCURRENCY || '128', 10) || 128));
+const SITE_SWEEP_BUDGET_MS = Math.max(60_000, Math.min(20 * 60_000, parseInt(process.env.DOMAINSCOUT_SALE_WATCH_SITE_SWEEP_BUDGET_MS || String(8 * 60_000), 10) || (8 * 60_000)));
+const SITE_SWEEP_PAUSE_MS = Math.max(5000, Math.min(30 * 60_000, parseInt(process.env.DOMAINSCOUT_SALE_WATCH_SITE_SWEEP_PAUSE_MS || '5000', 10) || 5000));
 async function runSiteSweepLoop() {
   for (;;) {
-    let pauseMs = 5000;
+    let pauseMs = SITE_SWEEP_PAUSE_MS;
     try {
       saleWatchMigration.assertMigrationReady();
       const result = await require('./db-jobs').runDbJob('sale-watch-site-sweep', {
-        args: { saleWatchDbPath: path.join(DATA_BASE_PATH, 'sale_watch.db'), budgetMs: 8 * 60_000, concurrency: SITE_SWEEP_CONCURRENCY },
-        timeoutMs: 12 * 60_000,
+        args: { saleWatchDbPath: path.join(DATA_BASE_PATH, 'sale_watch.db'), budgetMs: SITE_SWEEP_BUDGET_MS, concurrency: SITE_SWEEP_CONCURRENCY },
+        timeoutMs: Math.max(12 * 60_000, SITE_SWEEP_BUDGET_MS + 4 * 60_000),
         env: { ...process.env, UV_THREADPOOL_SIZE: String(Math.min(128, SITE_SWEEP_CONCURRENCY)) },
       });
       // runDbJob answers { ok, result }: the sweep's counts are in result.

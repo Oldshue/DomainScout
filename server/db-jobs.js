@@ -56,11 +56,27 @@ const JOBS = {
   // other request unanswered meanwhile.
   'sale-watch-retention': async (_domainsDb, args) => {
     const Database = require('better-sqlite3');
+    const retention = require('./sale-watch-retention');
+    const envDays = (name, fallback, min = 7) => {
+      const n = parseInt(process.env[name], 10);
+      return Number.isFinite(n) && n >= min ? n : fallback;
+    };
     const db = new Database(args.saleWatchDbPath, { fileMustExist: true });
     try {
       db.pragma('busy_timeout = 30000');
       require('./sale-watch-reconstruction').configureSaleWatchDb(db);
-      return require('./sale-watch-retention').runSaleWatchRetention(db);
+      const dbResult = retention.runSaleWatchRetention(db, {
+        keepDroppedDays: envDays('DOMAINSCOUT_SALE_WATCH_KEEP_DROPPED_DAYS', retention.DEFAULT_KEEP_DROPPED_DAYS, 7),
+        keepExhaustedDays: envDays('DOMAINSCOUT_SALE_WATCH_KEEP_EXHAUSTED_DAYS', retention.DEFAULT_KEEP_EXHAUSTED_DAYS, 14),
+        keepProbeObservationDays: envDays('DOMAINSCOUT_SALE_WATCH_KEEP_PROBE_DAYS', retention.DEFAULT_KEEP_PROBE_OBSERVATION_DAYS, 14),
+        keepMovementObservationDays: envDays('DOMAINSCOUT_SALE_WATCH_KEEP_MOVEMENT_DAYS', retention.DEFAULT_KEEP_MOVEMENT_OBSERVATION_DAYS, 30),
+      });
+      const universeSites = args.universeDir
+        ? retention.pruneOldUniverseSites(args.universeDir, {
+            keepDays: envDays('DOMAINSCOUT_LIVE_SITES_KEEP_DAYS', retention.DEFAULT_LIVE_SITES_KEEP_DAYS, 7),
+          })
+        : null;
+      return { ...dbResult, universeSites };
     } finally {
       try { db.close(); } catch { /* advisory */ }
     }

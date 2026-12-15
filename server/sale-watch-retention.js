@@ -43,6 +43,18 @@ const DEFAULT_KEEP_DROPPED_DAYS = 30;
 const DEFAULT_KEEP_EXHAUSTED_DAYS = 120;
 const DEFAULT_KEEP_PROBE_OBSERVATION_DAYS = 180;
 const DEFAULT_KEEP_MOVEMENT_OBSERVATION_DAYS = 365;
+const DEFAULT_LIVE_SITES_KEEP_DAYS = 14;
+const PRUNABLE_SITES_ENTRIES = [
+  'public-feed-v2.sqlite',
+  'public-feed-v2.sqlite-wal',
+  'public-feed-v2.sqlite-shm',
+  'public-feed-reader-v1',
+  'public-feed-v1.jsonl',
+  'public-feed-v1.meta.json',
+  'ct-launches.jsonl',
+  'observations.jsonl',
+  'observations.partial.jsonl',
+];
 // Atomic writers (persistUniverseDay: `<day>.txt.gz.tmp-<pid>-<ms>`;
 // writeDiscovery: `<file>.<pid>.<ms>.tmp`) leave these behind when the process
 // dies mid-write. Anything older than this is never an in-flight write.
@@ -194,8 +206,69 @@ function runSaleWatchRetention(db, {
   };
 }
 
+/**
+ * Removes heavy per-day Live Sites artifacts (public-feed-v2.sqlite + raw
+ * ct-launches/observations JSONL, ~3 GB/day) older than `keepDays` from
+ * `<universeDir>/YYYY-MM-DD/sites/`, while preserving `summary.json`, `tape/`,
+ * `ns/`, `keywords/`, and `ct/launches.db`. Never throws.
+ */
+function pruneOldUniverseSites(universeDir, {
+  now = new Date(),
+  keepDays = DEFAULT_LIVE_SITES_KEEP_DAYS,
+  fsImpl = require('fs'),
+} = {}) {
+  const path = require('path');
+  const summary = { cutoffDay: null, prunedDays: 0, removedEntries: 0, freedBytes: 0, errors: [] };
+  if (!universeDir) return summary;
+  const days = Math.max(7, Number.isFinite(Number(keepDays)) ? Math.floor(Number(keepDays)) : DEFAULT_LIVE_SITES_KEEP_DAYS);
+  const cutoffDay = new Date(now.getTime() - days * 86400000).toISOString().slice(0, 10);
+  summary.cutoffDay = cutoffDay;
+
+  let entries = [];
+  try { entries = fsImpl.readdirSync(universeDir); } catch (err) {
+    if (err && err.code !== 'ENOENT') summary.errors.push({ dir: universeDir, error: err.message });
+    return summary;
+  }
+  for (const name of entries) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(name) || name >= cutoffDay) continue;
+    const sitesDir = path.join(universeDir, name, 'sites');
+    let dayRemoved = 0;
+    for (const rel of PRUNABLE_SITES_ENTRIES) {
+      const target = path.join(sitesDir, rel);
+      try {
+        const stat = fsImpl.statSync(target);
+        if (stat.isFile()) summary.freedBytes += stat.size;
+        fsImpl.rmSync(target, { recursive: true, force: true });
+        dayRemoved += 1;
+        summary.removedEntries += 1;
+      } catch (err) {
+        if (err && err.code !== 'ENOENT') summary.errors.push({ target, error: err.message });
+      }
+    }
+    if (dayRemoved > 0) summary.prunedDays += 1;
+  }
+  // Sweep stale partial CT health temp files (>1h old).
+  const ctDir = path.join(universeDir, 'ct');
+  try {
+    for (const name of fsImpl.readdirSync(ctDir)) {
+      if (!/^health\.json\..+\.part$/.test(name)) continue;
+      const file = path.join(ctDir, name);
+      try {
+        const stat = fsImpl.statSync(file);
+        if (stat.isFile() && now.getTime() - stat.mtimeMs >= DEFAULT_TEMP_FILE_MAX_AGE_MS) {
+          summary.freedBytes += stat.size;
+          fsImpl.rmSync(file, { force: true });
+          summary.removedEntries += 1;
+        }
+      } catch (_) {}
+    }
+  } catch (_) {}
+  return summary;
+}
+
 module.exports = {
   runSaleWatchRetention,
+  pruneOldUniverseSites,
   sweepStaleTempFiles,
   DEFAULT_TEMP_FILE_MAX_AGE_MS,
   deleteInBatches,
@@ -204,4 +277,5 @@ module.exports = {
   DEFAULT_KEEP_EXHAUSTED_DAYS,
   DEFAULT_KEEP_PROBE_OBSERVATION_DAYS,
   DEFAULT_KEEP_MOVEMENT_OBSERVATION_DAYS,
+  DEFAULT_LIVE_SITES_KEEP_DAYS,
 };
