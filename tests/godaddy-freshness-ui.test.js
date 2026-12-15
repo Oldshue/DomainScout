@@ -197,7 +197,8 @@ test('cache-backed GoDaddy filters divert before SQLite query planning', () => {
   assert.match(worker, /extensionLowerBoundForRow\(row, metadata\)/);
   assert.match(worker, /sortValuesByBase: msg\.sortBy === 'tlds_taken'/);
   assert.match(server, /FROM cctld_taken_idx positive_idx/);
-  assert.match(server, /GROUP BY evidence\.tld, evidence\.base_name/);
+  assert.match(server, /loadSharedTakenPositiveSets/);
+  assert.match(server, /setsByTld\[row\.tld\]\.add\(row\.base_name\)/);
   assert.match(server, /reapplySortBy: opts\.sortBy === 'tlds_taken' \? 'tlds_taken' : null/);
   assert.doesNotMatch(
     server,

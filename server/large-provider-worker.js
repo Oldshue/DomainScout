@@ -11,6 +11,32 @@ const {
 const { scanLargeProviderIndex } = require('./large-provider-scan');
 const { buildExplicitSiblingEvidence } = require('./sibling-evidence');
 
+const EVIDENCE_SET_CACHE_MAX = 16;
+const _evidenceSetCache = new Map();
+
+function getOrStoreEvidenceSets(takenInEvidence) {
+  const tlds = takenInEvidence.tlds;
+  const cacheKey = takenInEvidence.evidenceCacheKey || null;
+  if (takenInEvidence.useCachedSets && cacheKey) {
+    const cached = _evidenceSetCache.get(cacheKey);
+    if (!cached) return null;
+    // Refresh LRU position
+    _evidenceSetCache.delete(cacheKey);
+    _evidenceSetCache.set(cacheKey, cached);
+    return cached;
+  }
+  const sets = tlds.map(tld => new Set(takenInEvidence.baseNamesByTld?.[tld] || []));
+  if (cacheKey) {
+    if (_evidenceSetCache.has(cacheKey)) _evidenceSetCache.delete(cacheKey);
+    _evidenceSetCache.set(cacheKey, sets);
+    if (_evidenceSetCache.size > EVIDENCE_SET_CACHE_MAX) {
+      const oldest = _evidenceSetCache.keys().next().value;
+      if (oldest !== undefined) _evidenceSetCache.delete(oldest);
+    }
+  }
+  return sets;
+}
+
 parentPort.on('message', (msg) => {
   const { id } = msg || {};
   try {
@@ -29,14 +55,20 @@ parentPort.on('message', (msg) => {
       parentPort.postMessage({ id, ok: true, ...result });
       return;
     }
-    const evidence = msg.takenInEvidence && Array.isArray(msg.takenInEvidence.tlds)
-      ? {
-          tlds: msg.takenInEvidence.tlds,
-          sets: msg.takenInEvidence.tlds.map(tld => new Set(msg.takenInEvidence.baseNamesByTld?.[tld] || [])),
-          baseMetadata: msg.takenInEvidence.baseMetadata || {},
-          coverageComplete: msg.takenInEvidence.coverageComplete === true,
-        }
-      : null;
+    let evidence = null;
+    if (msg.takenInEvidence && Array.isArray(msg.takenInEvidence.tlds)) {
+      const sets = getOrStoreEvidenceSets(msg.takenInEvidence);
+      if (!sets) {
+        parentPort.postMessage({ id, ok: false, error: 'evidence-cache-miss' });
+        return;
+      }
+      evidence = {
+        tlds: msg.takenInEvidence.tlds,
+        sets,
+        baseMetadata: msg.takenInEvidence.baseMetadata || {},
+        coverageComplete: msg.takenInEvidence.coverageComplete === true,
+      };
+    }
     const { total, pageRows, generatedAt } = buildPageFromIndex(index, msg.query, {
       sortBy: msg.sortBy,
       sortDir: msg.sortDir,

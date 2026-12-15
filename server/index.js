@@ -4469,6 +4469,7 @@ function getGoDaddyWorker() {
     _gdWorkerPending.clear();
     _gdWorkerReadyByStream.clear();
     _gdWorkerWarmingByStream.clear();
+    _gdWorkerLoadedEvidenceKeys.clear();
     _gdWorker = null; // respawn on next use
   };
   w.on('message', (m) => {
@@ -4494,6 +4495,7 @@ function recycleGoDaddyQueryWorker(streams) {
   _gdWorker = null;
   _gdWorkerReadyByStream.clear();
   _gdWorkerWarmingByStream.clear();
+  _gdWorkerLoadedEvidenceKeys.clear();
   for (const [, pending] of _gdWorkerPending) {
     clearTimeout(pending.timer);
     pending.reject(new Error('godaddy-worker-refresh-recycle'));
@@ -4544,10 +4546,14 @@ const MARKET_POSITIVE_EVIDENCE_TTL_MS = Math.max(
 );
 const TAKEN_PROJECTION_CACHE_TTL_MS = Math.max(
   5_000,
-  Math.min(60_000, Number(process.env.DOMAINSCOUT_TAKEN_PROJECTION_CACHE_TTL_MS) || 30_000)
+  Math.min(15 * 60_000, Number(process.env.DOMAINSCOUT_TAKEN_PROJECTION_CACHE_TTL_MS) || 5 * 60_000)
 );
 const TAKEN_PROJECTION_CACHE_MAX = 32;
 const _takenProjectionCache = new Map();
+const _takenTldPositiveCache = new Map();
+const _takenTldPositiveInFlight = new Map();
+const _gdWorkerLoadedEvidenceKeys = new Set();
+const GD_WORKER_EVIDENCE_CACHE_MAX = 16;
 // Bounded per-name extension evidence for the selected-TLD market view (see
 // buildSelectedTldBaseMetadata below). Kept small and cheap; never probes the whole
 // inventory.
@@ -4690,6 +4696,76 @@ async function buildSelectedTldBaseMetadata(bases, universe, tlds) {
 // while other lanes are reading the same disk, it has taken over 15 s, and at
 // 15 s every such request failed as "could not be indexed".
 const TAKEN_PROJECTION_READ_MS = Math.max(15_000, Number(process.env.DOMAINSCOUT_TAKEN_PROJECTION_READ_MS) || 75_000);
+async function loadSharedTakenPositiveSets(tlds, materializedPositiveIndexReady, cutoff) {
+  const sharedKey = `${[...tlds].sort().join(',')}::${materializedPositiveIndexReady ? 'indexed' : 'unindexed'}`;
+  const cached = _takenTldPositiveCache.get(sharedKey);
+  if (cached && Date.now() - cached.cachedAt < TAKEN_PROJECTION_CACHE_TTL_MS) return cached.value;
+  const inFlight = _takenTldPositiveInFlight.get(sharedKey);
+  if (inFlight) return inFlight;
+
+  const promise = (async () => {
+    const cutoffSpace = cutoff.replace('T', ' ').slice(0, 19);
+    const params = { takenProjectionCutoff: cutoff, takenProjectionCutoffSpace: cutoffSpace };
+    const placeholders = tlds.map((tld, index) => {
+      params[`takenProjection${index}`] = tld;
+      return `@takenProjection${index}`;
+    }).join(',');
+
+    // Two index-only scans in parallel avoid a 100k+ row SQLite UNION ALL + GROUP BY + ORDER BY
+    // temp B-tree; sibling_tld_status uses the partial covering index over status='taken'.
+    const [indexedRows, stateRows, siblingRows] = await Promise.all([
+      materializedPositiveIndexReady
+        ? dbReadQuery(`
+            SELECT positive_idx.tld, positive_idx.base_name
+            FROM cctld_taken_idx positive_idx
+            WHERE positive_idx.tld IN (${placeholders})
+          `, params, TAKEN_PROJECTION_READ_MS, 'interactive')
+        : Promise.resolve([]),
+      materializedPositiveIndexReady
+        ? dbReadQuery(`SELECT refreshed_at, rebuilt_at FROM cctld_index_state WHERE singleton = 1`, {}, 5_000, 'interactive').catch(() => [])
+        : Promise.resolve([]),
+      dbReadQuery(`
+        SELECT status.tld, status.base_name, status.checked_at
+        FROM sibling_tld_status status
+        WHERE status.tld IN (${placeholders})
+          AND status.status = 'taken'
+          AND status.checked_at >= @takenProjectionCutoffSpace
+          AND datetime(status.checked_at) >= datetime(@takenProjectionCutoff)
+      `, params, TAKEN_PROJECTION_READ_MS, 'interactive'),
+    ]);
+
+    const setsByTld = Object.fromEntries(tlds.map(tld => [tld, new Set()]));
+    for (const row of indexedRows) {
+      if (setsByTld[row.tld]) setsByTld[row.tld].add(row.base_name);
+    }
+    let latestCheckedAt = String(stateRows?.[0]?.refreshed_at || stateRows?.[0]?.rebuilt_at || '');
+    for (const row of siblingRows) {
+      if (setsByTld[row.tld]) setsByTld[row.tld].add(row.base_name);
+      const checkedAt = String(row.checked_at || '');
+      if (checkedAt > latestCheckedAt) latestCheckedAt = checkedAt;
+    }
+    const baseNamesByTld = {};
+    let knownPositiveCount = 0;
+    for (const tld of tlds) {
+      const list = [...setsByTld[tld]];
+      baseNamesByTld[tld] = list;
+      knownPositiveCount += list.length;
+    }
+    const value = { baseNamesByTld, latestCheckedAt, knownPositiveCount };
+    if (_takenTldPositiveCache.size >= TAKEN_PROJECTION_CACHE_MAX) {
+      const oldest = _takenTldPositiveCache.keys().next().value;
+      if (oldest !== undefined) _takenTldPositiveCache.delete(oldest);
+    }
+    _takenTldPositiveCache.set(sharedKey, { cachedAt: Date.now(), value });
+    return value;
+  })().finally(() => {
+    _takenTldPositiveInFlight.delete(sharedKey);
+  });
+
+  _takenTldPositiveInFlight.set(sharedKey, promise);
+  return promise;
+}
+
 async function loadTakenInEvidenceProjection(query, { stream, meta } = {}) {
   if (!query?.takenIn) return null;
   const tlds = normalizeTakenInTlds(query.takenIn);
@@ -4709,42 +4785,19 @@ async function loadTakenInEvidenceProjection(query, { stream, meta } = {}) {
   const cutoffMs = Date.now() - MARKET_POSITIVE_EVIDENCE_TTL_MS;
   const cutoff = new Date(cutoffMs).toISOString();
   const coverage = completeMarketSiblingCoverage(query, stream, meta, cutoffMs);
-  const params = { takenProjectionCutoff: cutoff };
-  const placeholders = tlds.map((tld, index) => {
-    params[`takenProjection${index}`] = tld;
-    return `@takenProjection${index}`;
-  }).join(',');
-  const indexedProjection = materializedPositiveIndexReady
-    ? `SELECT positive_idx.tld, positive_idx.base_name,
-             COALESCE(state.refreshed_at, state.rebuilt_at, @takenProjectionCutoff) AS checked_at
-       FROM cctld_taken_idx positive_idx
-       LEFT JOIN cctld_index_state state ON state.singleton = 1
-       WHERE positive_idx.tld IN (${placeholders})`
-    : `SELECT NULL AS tld, NULL AS base_name, NULL AS checked_at WHERE 0`;
-  const rows = await dbReadQuery(`
-    SELECT evidence.tld, evidence.base_name, MAX(evidence.checked_at) AS checked_at
-    FROM (
-      ${indexedProjection}
-      UNION ALL
-      SELECT status.tld, status.base_name, status.checked_at
-      FROM sibling_tld_status status
-      WHERE status.tld IN (${placeholders})
-        AND status.status = 'taken'
-        AND datetime(status.checked_at) >= datetime(@takenProjectionCutoff)
-    ) evidence
-    GROUP BY evidence.tld, evidence.base_name
-    ORDER BY evidence.tld, evidence.base_name
-  `, params, TAKEN_PROJECTION_READ_MS, 'interactive');
-  const baseNamesByTld = Object.fromEntries(tlds.map(tld => [tld, []]));
-  for (const row of rows) {
-    if (baseNamesByTld[row.tld]) baseNamesByTld[row.tld].push(row.base_name);
-  }
-  const latestCheckedAt = rows.reduce((latest, row) => (
-    String(row.checked_at || '') > latest ? String(row.checked_at) : latest
-  ), '');
+  const { baseNamesByTld, latestCheckedAt, knownPositiveCount } = await loadSharedTakenPositiveSets(
+    tlds, materializedPositiveIndexReady, cutoff
+  );
   const universe = getSupportedTldUniverse();
-  const selectedTldBases = [...new Set(rows.map(row => row.base_name).filter(Boolean))];
-  const baseMetadata = await buildSelectedTldBaseMetadata(selectedTldBases, universe, tlds);
+  let baseMetadata = {};
+  if (knownPositiveCount > 0 && knownPositiveCount <= SELECTED_TLD_METADATA_MAX) {
+    const uniqueBases = new Set();
+    for (const tld of tlds) {
+      for (const base of baseNamesByTld[tld]) if (base) uniqueBases.add(base);
+    }
+    baseMetadata = await buildSelectedTldBaseMetadata([...uniqueBases], universe, tlds);
+  }
+  const evidenceRevision = `${knownPositiveCount}:${latestCheckedAt || Math.floor(cutoffMs / 300_000)}`;
   const projection = {
     tlds,
     baseNamesByTld,
@@ -4754,8 +4807,9 @@ async function loadTakenInEvidenceProjection(query, { stream, meta } = {}) {
     coverage,
     evidenceMode: policy.evidenceMode,
     evidenceCheckedAfter: cutoff,
-    evidenceRevision: `${rows.length}:${latestCheckedAt || Math.floor(cutoffMs / 300_000)}`,
-    knownPositiveCount: rows.length,
+    evidenceRevision,
+    evidenceCacheKey: `${[...tlds].sort().join(',')}::${evidenceRevision}`,
+    knownPositiveCount,
   };
   setTakenProjectionCache(projectionCacheKey, projection);
   return projection;
@@ -4788,7 +4842,21 @@ async function serveGoDaddyViaWorker(req, res, opts) {
       return res.json(cached);
     }
     traceGoDaddy('serve-before-worker', `stream=${stream} sort=${opts.sortBy}:${opts.sortDir} page=${opts.pageNum} limit=${opts.limitNum}`);
-    const result = await goDaddyWorkerQuery({
+    const buildWorkerEvidencePayload = (forceFull = false) => {
+      if (!takenInEvidence) return null;
+      const cacheKey = takenInEvidence.evidenceCacheKey;
+      if (!forceFull && cacheKey && _gdWorkerLoadedEvidenceKeys.has(cacheKey)) {
+        return {
+          tlds: takenInEvidence.tlds,
+          evidenceCacheKey: cacheKey,
+          useCachedSets: true,
+          baseMetadata: takenInEvidence.baseMetadata,
+          coverageComplete: takenInEvidence.coverageComplete,
+        };
+      }
+      return takenInEvidence;
+    };
+    const dispatchWorker = (forceFull = false) => goDaddyWorkerQuery({
       stream,
       query: req.query,
       sortBy: opts.sortBy,
@@ -4803,8 +4871,21 @@ async function serveGoDaddyViaWorker(req, res, opts) {
       // cannot cross their end time while the request is being assembled.
       nowMs: Math.max(liveSnapshot.nowMs, Date.now()),
       maxAgeMs: liveSnapshot.maxAgeMs,
-      takenInEvidence,
+      takenInEvidence: buildWorkerEvidencePayload(forceFull),
     });
+    let result = await dispatchWorker(false);
+    if (result && !result.ok && result.error === 'evidence-cache-miss' && takenInEvidence?.evidenceCacheKey) {
+      _gdWorkerLoadedEvidenceKeys.delete(takenInEvidence.evidenceCacheKey);
+      result = await dispatchWorker(true);
+    }
+    if (result && result.ok && takenInEvidence?.evidenceCacheKey) {
+      _gdWorkerLoadedEvidenceKeys.delete(takenInEvidence.evidenceCacheKey);
+      _gdWorkerLoadedEvidenceKeys.add(takenInEvidence.evidenceCacheKey);
+      if (_gdWorkerLoadedEvidenceKeys.size > GD_WORKER_EVIDENCE_CACHE_MAX) {
+        const oldestKey = _gdWorkerLoadedEvidenceKeys.values().next().value;
+        if (oldestKey !== undefined) _gdWorkerLoadedEvidenceKeys.delete(oldestKey);
+      }
+    }
     traceGoDaddy('serve-after-worker', `ok=${result && result.ok} total=${result && result.total} rows=${result && Array.isArray(result.pageRows) ? result.pageRows.length : -1}`);
     if (!result || result.missing) {
       const error = new Error('provider snapshot index is missing');
