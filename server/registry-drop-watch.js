@@ -376,13 +376,13 @@ function createRegistryDropWatch({
   }
 
   let coveragePublishedAt = 0;
-  function publishCoverage({ force = false } = {}) {
+  function publishCoverage({ force = false, zoneHealth = null } = {}) {
     if (!dropUniverse || !zones.length) return null;
     const nowMs = now();
     if (!force && nowMs - coveragePublishedAt < 5 * 60000) return null;
     coveragePublishedAt = nowMs;
     const today = iso(nowMs).slice(0, 10);
-    const zoneHealth = computeHealth();
+    const resolvedHealth = zoneHealth || computeHealth();
     const starts = [];
     for (const tld of zones) {
       const first = db.prepare('SELECT MIN(day) AS day FROM registry_drop_watch_files WHERE tld = ?').get(tld)?.day;
@@ -396,11 +396,11 @@ function createRegistryDropWatch({
       for (let ms = Date.parse(`${first > floor ? first : floor}T00:00:00.000Z`); ms <= nowMs; ms += DAY_MS) publishReceipt(tld, iso(ms).slice(0, 10));
     }
     if (!starts.length) return null;
-    const down = zones.filter(tld => !zoneHealth.zones[tld].ok);
+    const down = zones.filter(tld => !resolvedHealth.zones[tld].ok);
     dropUniverse.recordDropSourceStatus({
       source: SOURCE, provider: PROVIDER, lastUpdate: today, availableFrom: starts.sort()[0], checkedAt: iso(nowMs),
       status: down.length ? 'error' : 'ok',
-      error: down.length ? down.map(tld => `.${tld}: ${zoneHealth.zones[tld].reason}`).join('; ') : null,
+      error: down.length ? down.map(tld => `.${tld}: ${resolvedHealth.zones[tld].reason}`).join('; ') : null,
     });
     return { ok: !down.length, zones: starts.length };
   }
@@ -583,12 +583,13 @@ function createRegistryDropWatch({
     await ingestRecent();
     startSiblingMarks();
     const results = await Promise.all(zones.map(tld => runZone(tld, options)));
-    try { publishCoverage(); }
-    catch (error) { log.error?.(`[DropWatch] coverage could not be published: ${error.message}`); }
+    let zoneHealth = null;
     try {
-      const value = typeof readQuery === 'function' ? await computeHealthAsync() : computeHealth();
-      healthCache = { at: now(), value };
+      zoneHealth = typeof readQuery === 'function' ? await computeHealthAsync() : computeHealth();
+      healthCache = { at: now(), value: zoneHealth };
     } catch (_) {}
+    try { publishCoverage({ zoneHealth }); }
+    catch (error) { log.error?.(`[DropWatch] coverage could not be published: ${error.message}`); }
     return results;
   }
 

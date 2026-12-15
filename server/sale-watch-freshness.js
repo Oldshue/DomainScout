@@ -155,12 +155,27 @@ function readSellerBacklog(db, nowMs) {
   let day = null;
   let arrivedMs = NaN;
   if (admissions) {
-    const rows = db.prepare(`SELECT k.exit_observed_day AS day, a.admitted_at AS admittedAt FROM ${T} k INDEXED BY ${index}
-      LEFT JOIN ${SELLER_ADMISSIONS_TABLE} a ON a.domain = k.domain WHERE ${where} ORDER BY k.exit_observed_day, k.domain LIMIT ${SELLER_BACKLOG_ADMISSION_ROWS}`).all({ cutoff });
-    for (const row of rows) {
+    const stmt = db.prepare(`SELECT k.exit_observed_day AS day, a.admitted_at AS admittedAt FROM ${T} k INDEXED BY ${index}
+      LEFT JOIN ${SELLER_ADMISSIONS_TABLE} a ON a.domain = k.domain WHERE ${where} ORDER BY k.exit_observed_day, k.domain LIMIT ${SELLER_BACKLOG_ADMISSION_ROWS}`);
+    const deadlineMs = Date.now() + 2500;
+    let scanned = 0;
+    let earliestDay = null;
+    let timedOut = false;
+    for (const row of stmt.iterate({ cutoff })) {
+      if (!earliestDay) earliestDay = row.day;
+      // Rows are ordered by exit_observed_day ASC and arrivalOf(d, a) >= Date.parse(d).
+      // Once the calendar day itself is already >= our earliest known arrival, no
+      // later row can produce an earlier arrival.
+      const dayStartMs = row.day ? Date.parse(`${row.day}T00:00:00Z`) : NaN;
+      if (Number.isFinite(arrivedMs) && Number.isFinite(dayStartMs) && dayStartMs >= arrivedMs) break;
       const ms = arrivalOf(row.day, row.admittedAt);
       if (!Number.isFinite(ms)) { day = row.day; arrivedMs = NaN; break; }
       if (!Number.isFinite(arrivedMs) || ms < arrivedMs) { arrivedMs = ms; day = row.day; }
+      if (++scanned % 64 === 0 && Date.now() > deadlineMs) { timedOut = true; break; }
+    }
+    if (timedOut && earliestDay) {
+      day = earliestDay;
+      arrivedMs = arrivalOf(earliestDay, null);
     }
   } else {
     const oldest = db.prepare(`SELECT k.exit_observed_day AS day FROM ${T} k INDEXED BY ${index} WHERE ${where} ORDER BY k.exit_observed_day, k.domain LIMIT 1`).get({ cutoff });

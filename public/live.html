@@ -161,7 +161,9 @@ a{color:#0645ad;font-weight:600;text-decoration:none;word-break:break-all}
     // Why the row matched when q hit only the page text (feed sends snippet then).
     line('s', s.snippet);
     line('d', s.description);
-    line('m', [s.day, s.zone ? '.' + String(s.zone).replace(/^\./, '') : ''].filter(Boolean).join(' · '));
+    var stamp = s.observedAt && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(String(s.observedAt))
+      ? String(s.observedAt).slice(0, 16).replace('T', ' ') + ' UTC' : s.day;
+    line('m', [stamp, s.zone ? '.' + String(s.zone).replace(/^\./, '') : ''].filter(Boolean).join(' · '));
     return li;
   }
   function refreshEmpty() {

@@ -40,7 +40,9 @@ const FRESHNESS_SCHEMA = 'domainscout.sale-watch-freshness/v1';
 const HEALTH_ROUTE = '/api/health';
 
 // ── Bounds ──────────────────────────────────────────────────────────────
-const FETCH_TIMEOUT_MS = 20000;
+// Exceeds the server's 15s freshness dbReadQuery timeout so a slow read returns
+// its valid readPending JSON contract rather than aborting as "unreachable".
+const FETCH_TIMEOUT_MS = 30000;
 /** Attempts per observation before the route counts as not answering. */
 const OBSERVE_ATTEMPTS = 3;
 const OBSERVE_RETRY_MS = 20000;
