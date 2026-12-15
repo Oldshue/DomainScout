@@ -9889,6 +9889,7 @@ const registryDropWatch = require('./registry-drop-watch').createRegistryDropWat
   universeDir: universeLane.directory,
   computeQuality: require('./domain-quality').computeDomainQuality,
   dropUniverse: require('./drop-universe'),
+  readQuery: DB_READ_WORKER_ENABLED ? (sql, params) => dbReadQuery(sql, params, 30_000, 'analytics') : null,
   // Off the main thread: reads the other observed zones' rosters (a million names each).
   markSiblings: ({ tld, backlogPriority, siblingPriority }) => new Promise((resolve, reject) => {
     const { Worker } = require('node:worker_threads');
