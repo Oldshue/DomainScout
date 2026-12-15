@@ -1292,6 +1292,20 @@ function createCtLaunchDetector(options = {}) {
    */
   async function applyRead(reader, entries, { advance, held, aborted = () => false }) {
     const items = parseEntries(entries);
+    // Check unreadability across the whole read before applying slices: when
+    // applySlice is smaller than UNREADABLE_MIN_SLICE (e.g. 4 < 8), per-slice
+    // checks alone would never trigger on an all-unreadable read.
+    let readUnreadable = 0;
+    for (const item of items) if (!item) readUnreadable += 1;
+    if (mostlyUnreadable(readUnreadable, entries.length)) {
+      counters.entries += entries.length;
+      counters.parseErrors += readUnreadable;
+      if (reader) {
+        reader.entries += entries.length;
+        reader.parseErrors += readUnreadable;
+      }
+      throw new Error(`${readUnreadable} of ${entries.length} entries from ${entries[0].index} could not be read; ${held}`);
+    }
     const domains = [];
     for (const item of items) if (item) for (const d of item.domains) domains.push(d);
     if (indexReady) await prewarm(domains);
