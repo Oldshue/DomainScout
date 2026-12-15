@@ -224,6 +224,28 @@ function enqueueNameverseRefresh(database, baseName, ord = -1) {
   `).run(clean, Number.isFinite(Number(ord)) ? Number(ord) : -1).changes > 0;
 }
 
+function enqueueNameverseRefreshBatch(database, items) {
+  if (!Array.isArray(items) || items.length === 0) return 0;
+  ensureNameverseCoverageSchema(database);
+  const stmt = database.prepare(`
+    INSERT INTO tld_work_queue (base_name, ord) VALUES (?, ?)
+    ON CONFLICT(base_name) DO UPDATE SET next_attempt_at = 0, ord = MIN(COALESCE(tld_work_queue.ord, 0), excluded.ord)
+    WHERE excluded.ord < COALESCE(tld_work_queue.ord, 0)
+  `);
+  let queued = 0;
+  const runBatch = database.transaction((batch) => {
+    for (const item of batch) {
+      const clean = normalizeBaseName(item?.baseName ?? item);
+      if (!clean) continue;
+      const ord = Number.isFinite(Number(item?.ord)) ? Number(item.ord) : -1;
+      stmt.run(clean, ord);
+      queued += 1;
+    }
+  });
+  runBatch(items);
+  return queued;
+}
+
 // Concrete positive evidence is useful before every extension has answered. The
 // whole-root receipt remains unpublished until complete; this reader cannot mark
 // coverage complete or turn an unknown into a negative.
@@ -574,6 +596,7 @@ module.exports = {
   decodeCheckedWaves,
   encodeCheckedWaves,
   enqueueNameverseRefresh,
+  enqueueNameverseRefreshBatch,
   ensureNameverseCoverageSchema,
   evaluateCoverageReceipt,
   normalizeUniverse,

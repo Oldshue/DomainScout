@@ -123,7 +123,7 @@ const { readPageExtensionEvidence } = require('./page-extension-evidence');
 const PAGE_EVIDENCE_READ_BASES = 250;
 const PAGE_EVIDENCE_READ_MS = 45000;
 const { parseResearchQuery } = require('./research-query');
-const { enqueueNameverseRefresh, projectCoverageReceipt, readPositiveProgress, readPositiveProgressReceipts } = require('./nameverse-coverage');
+const { enqueueNameverseRefresh, enqueueNameverseRefreshBatch, projectCoverageReceipt, readPositiveProgress, readPositiveProgressReceipts } = require('./nameverse-coverage');
 const { buildTldAccuracyStatus } = require('./tld-accuracy-status');
 const { forcedRefreshPending } = require('./tlds-lookup-response');
 const { matchesTldWorkerIdentity } = require('./tld-worker-lock-identity');
@@ -1938,7 +1938,7 @@ function applyPageExtensionEvidence(domains, evidence, universe) {
       ? `nameverse:${projection.receipt.universeVersion || 'legacy'}`
       : (indexedRow ? 'indexed-extension-evidence' : 'row-extension-evidence');
   }
-  queueReceiptsForRows(domains, { band: -700000, max: Math.min(RESEARCH_RECEIPT_QUEUE_MAX, 250), label: 'PageEvidence' });
+  queueReceiptsForRows(domains, { band: -700000, max: Math.min(RESEARCH_RECEIPT_QUEUE_MAX, 250), label: 'PageEvidence', defer: true });
   return domains;
 }
 
@@ -4217,7 +4217,7 @@ function hydrateGoDaddyCacheRowsForUi(rows, stream, generatedAt, { hydrateDb = t
       // Live GoDaddy browsing must stay responsive while long CZDS writers hold the
       // SQLite lock. Saved/seen metadata is useful, but it is not worth blocking an
       // inventory page; fall back to cache-only rows when the DB is busy.
-      db.pragma('busy_timeout = 75');
+      db.pragma('busy_timeout = 25');
       dbRows = db.prepare(`
         SELECT id, domain, saved, seen, skipped, notes, discovered_at, base_name,
                tlds_taken, tlds_checked_at, wayback_snapshots, wayback_first, wayback_last,
@@ -7290,7 +7290,7 @@ function getCachedTldCheck(baseName) {
 const researchHydrationQueue = new Set();
 const researchReceiptQueueMemo = new Map();
 const RESEARCH_RECEIPT_QUEUE_MAX = Math.max(0, parseInt(process.env.DOMAINSCOUT_RESEARCH_RECEIPT_QUEUE_MAX || '250', 10));
-function queueReceiptsForRows(rows, { band = -800000, max = RESEARCH_RECEIPT_QUEUE_MAX, label = 'Research' } = {}) {
+function queueReceiptsForRows(rows, { band = -800000, max = RESEARCH_RECEIPT_QUEUE_MAX, label = 'Research', defer = false } = {}) {
   if (!Array.isArray(rows) || rows.length === 0) return 0;
   const candidates = rows
     .filter(row => row.tlds_verified !== true && (row.base_name || domainBaseName(row.domain)))
@@ -7302,19 +7302,38 @@ function queueReceiptsForRows(rows, { band = -800000, max = RESEARCH_RECEIPT_QUE
       if (now - ts >= 10 * 60_000) researchReceiptQueueMemo.delete(base);
     }
   }
-  let queued = 0;
-  try {
-    candidates.forEach((base, i) => {
-      const lastEnqueued = researchReceiptQueueMemo.get(base) || 0;
-      if (now - lastEnqueued < 10 * 60_000) return;
-      enqueueNameverseRefresh(db, base, band + i); // research band: -800000 + i
-      researchReceiptQueueMemo.set(base, now);
-      queued += 1;
-    });
-  } catch (err) {
-    console.warn(`[${label}] receipt enqueue failed:`, err.message);
+  const batch = [];
+  candidates.forEach((base, i) => {
+    const lastEnqueued = researchReceiptQueueMemo.get(base) || 0;
+    if (now - lastEnqueued < 10 * 60_000) return;
+    researchReceiptQueueMemo.set(base, now);
+    batch.push({ baseName: base, ord: band + i }); // research band: -800000 + i
+  });
+  if (batch.length === 0) return 0;
+
+  const flushBatch = (nonBlocking) => {
+    try {
+      if (nonBlocking) db.pragma('busy_timeout = 25');
+      return enqueueNameverseRefreshBatch(db, batch);
+    } catch (err) {
+      if (nonBlocking && /busy|locked/i.test(String(err && err.message))) {
+        for (const item of batch) researchReceiptQueueMemo.delete(item.baseName);
+        return 0;
+      }
+      console.warn(`[${label}] receipt enqueue failed:`, err.message);
+      return 0;
+    } finally {
+      if (nonBlocking) {
+        try { db.pragma('busy_timeout = 15000'); } catch (_) {}
+      }
+    }
+  };
+
+  if (defer) {
+    setImmediate(() => flushBatch(true));
+    return batch.length;
   }
-  return queued;
+  return flushBatch(false);
 }
 function queueResearchHydration(baseName) {
   const cleanBase = normalizeBaseNameInput(baseName);

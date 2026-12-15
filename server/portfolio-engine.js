@@ -391,14 +391,18 @@ async function refreshGridState(db, opts = {}) {
  * 'multi-day', so a one-day spike can't masquerade as sustained demand.
  * Never throws.
  */
-function classSignals(zoneDb, classId) {
+function classSignals(zoneDb, classId, sharedWindow = null) {
   const empty = { totalRegs: 0, activeDays: 0, maxDayShare: 0, slope: 0, burstFlag: false, demandBasis: 'multi-day' };
   try {
     const tokens = DEMAND_TOKENS[classId] || [];
     if (!tokens.length) return empty;
 
-    const maxDayRow = zoneDb.prepare("SELECT MAX(report_date) AS day FROM zone_daily_tokens WHERE tld = 'com'").get();
-    const endDay = (maxDayRow && maxDayRow.day) || new Date().toISOString().slice(0, 10);
+    let endDay = sharedWindow && sharedWindow.endDay;
+    if (!endDay) {
+      const maxDayRow = zoneDb.prepare("SELECT MAX(report_date) AS day FROM zone_daily_tokens WHERE tld = 'com'").get();
+      endDay = (maxDayRow && maxDayRow.day) || new Date().toISOString().slice(0, 10);
+      if (sharedWindow) sharedWindow.endDay = endDay;
+    }
     const startDay = dateMinusDays(endDay, 29);
     const first10End = dateMinusDays(startDay, -9);
     const last10Start = dateMinusDays(endDay, 9);
@@ -413,15 +417,18 @@ function classSignals(zoneDb, classId) {
       GROUP BY report_date
     `).all(startDay, endDay, ...likeParams);
 
-    const totalRows = zoneDb.prepare(`
-      SELECT stat_date, SUM(new_count) AS total
-      FROM zone_daily_stats
-      WHERE tld = 'com' AND stat_date >= ? AND stat_date <= ?
-      GROUP BY stat_date
-    `).all(startDay, endDay);
-
-    const totalByDay = new Map();
-    for (const row of totalRows) totalByDay.set(row.stat_date, row.total || 0);
+    let totalByDay = sharedWindow && sharedWindow.totalByDay;
+    if (!totalByDay) {
+      const totalRows = zoneDb.prepare(`
+        SELECT stat_date, SUM(new_count) AS total
+        FROM zone_daily_stats
+        WHERE tld = 'com' AND stat_date >= ? AND stat_date <= ?
+        GROUP BY stat_date
+      `).all(startDay, endDay);
+      totalByDay = new Map();
+      for (const row of totalRows) totalByDay.set(row.stat_date, row.total || 0);
+      if (sharedWindow) sharedWindow.totalByDay = totalByDay;
+    }
 
     let totalRegs = 0;
     let activeDays = 0;
@@ -561,8 +568,10 @@ async function buildBoard(db, zoneDb, opts = {}) {
     const classSummaries = [];
     const availableCells = [];
     const nearestBuiltByClass = new Map();
+    const sharedDemandWindow = {};
 
     for (const cls of CLASSES) {
+      await new Promise((resolve) => setImmediate(resolve));
       const rows = byClass.get(cls.id) || [];
       const totalCells = cls.candidates.length;
       const checkedFraction = totalCells > 0 ? rows.length / totalCells : 0;
@@ -634,7 +643,7 @@ async function buildBoard(db, zoneDb, opts = {}) {
       else if (stageConsumption < 0.4 && activeFront >= 0.3) refinedLabel = 'FORMING-HOT';
       const displayStage = refinedLabel || baseStage;
 
-      const demand = classSignals(zoneDb, cls.id);
+      const demand = classSignals(zoneDb, cls.id, sharedDemandWindow);
       // Stage 9: demand for a theme means how many of its recent
       // registrations became built sites, not just how many registered.
       // Never throws; null when site-evidence is unavailable or the class

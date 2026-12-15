@@ -1379,12 +1379,45 @@ const app = {
   // ── Search ──
   onSearch() {
     clearTimeout(searchTimeout);
+    const input = document.getElementById('search-input');
+    const nextQ = input ? input.value.trim() : '';
+    const modeEl = document.getElementById('search-mode');
+    const nextMode = modeEl ? modeEl.value : state.searchMode;
+    if (nextQ !== state.q || nextMode !== state.searchMode) {
+      const resultCount = document.getElementById('result-count');
+      if (resultCount) resultCount.textContent = nextQ ? `Searching "${nextQ}"…` : 'Updating…';
+    }
     searchTimeout = setTimeout(() => {
       state.q = document.getElementById('search-input').value.trim();
       state.searchMode = document.getElementById('search-mode').value;
       state.page = 1;
       this.loadDomains();
-    }, 300);
+    }, 180);
+  },
+
+  onSearchImmediate() {
+    clearTimeout(searchTimeout);
+    const input = document.getElementById('search-input');
+    const modeEl = document.getElementById('search-mode');
+    state.q = input ? input.value.trim() : '';
+    state.searchMode = modeEl ? modeEl.value : 'contains';
+    state.page = 1;
+    this.loadDomains();
+  },
+
+  onSearchKeydown(e) {
+    if (!e) return;
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      this.onSearchImmediate();
+    } else if (e.key === 'Escape') {
+      const input = document.getElementById('search-input');
+      if (input && input.value) {
+        e.preventDefault();
+        input.value = '';
+        this.onSearchImmediate();
+      }
+    }
   },
 
   // ── Filters ──
@@ -1851,6 +1884,8 @@ const app = {
       // Same evidence scope (pagination, sort, or a non-sibling filter) can retain safe
       // context while its next page loads because every visible row already satisfies it.
       tbody.style.opacity = '0.35';
+      const resultCount = document.getElementById('result-count');
+      if (resultCount && state.q) resultCount.textContent = `Searching "${state.q}"…`;
     }
     const tableWrap = preserveViewport ? document.querySelector('.table-wrap') : null;
     const preservedScrollTop = tableWrap ? tableWrap.scrollTop : null;

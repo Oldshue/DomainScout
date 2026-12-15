@@ -68,7 +68,12 @@ function startFileCacheBudget(options = {}) {
   const busyRetryMs = Math.max(15_000, Number(options.busyRetryMs) || 60_000);
   let timer = null, stopped = false, first = true, lastReleaseAt = -Infinity;
   // Every release counts, whoever asked for it (a finished provider query too).
+  // Enforce minReleaseGapMs on every caller (including post-provider-query) so
+  // rapid interactive searches cannot trigger back-to-back DONTNEED evictions
+  // that trash hot SQLite page cache right under the user's next keystroke.
   const run = async reason => {
+    const wait = lastReleaseAt + minReleaseGapMs - now();
+    if (wait > 0) return { ran: false, reason: 'cooldown', waitMs: wait };
     const result = await budget.run(reason);
     if (result?.ran) lastReleaseAt = now();
     return result;
