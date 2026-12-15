@@ -50,22 +50,30 @@ function readPageExtensionEvidence(db, params = {}, { lookupIndexed = null } = {
   for (let i = 0; i < bases.length; i += BATCH) {
     const batch = bases.slice(i, i + BATCH);
     const placeholders = batch.map(() => '?').join(',');
-    // Most provider-page labels have never received a whole-root Nameverse receipt.
-    // Randomly probing the 27GB receipt table for every miss made a cold 250-row page
-    // spend seconds on disk seeks. Completion already publishes into the compact
-    // base_tld_counts projection atomically, so use that covering table to identify
-    // the tiny receipt-bearing subset before touching tld_check_cache. This preserves
-    // every exact receipt while making the common all-miss page bounded and quick.
-    const receiptCandidates = db.prepare(`
-      SELECT base_name
+    // Single lookup into compact base_tld_counts splits receipt-bearing bases
+    // from in-progress observed bases in one pass instead of probing the table twice.
+    const completeSource = `nameverse:${universe.version}`;
+    const observedSource = `nameverse-observed:${universe.version}`;
+    const countRows = db.prepare(`
+      SELECT base_name, source
       FROM base_tld_counts
       WHERE base_name IN (${placeholders})
-        AND (source = 'nameverse-complete' OR source = ?)
-    `).all(...batch, `nameverse:${universe.version}`).map(row => row.base_name);
+        AND source IN ('nameverse-complete', ?, ?)
+    `).all(...batch, completeSource, observedSource);
+    const receiptCandidates = [];
+    const observedCandidates = [];
+    for (const row of countRows) {
+      if (row.source === observedSource) observedCandidates.push(row.base_name);
+      else receiptCandidates.push(row.base_name);
+    }
     if (receiptCandidates.length) {
       const receiptPlaceholders = receiptCandidates.map(() => '?').join(',');
+      // Project only the columns rowToCoverageReceipt reads — omitting
+      // checked_waves_json avoids pulling large overflow-page blobs per row.
       const rows = db.prepare(`
-        SELECT *
+        SELECT base_name, count, taken_json, all_count, checked_at,
+               universe_id, universe_version, checked_count, total_count,
+               completed_at, coverage_status, evidence_json, failures_json
         FROM tld_check_cache INDEXED BY sqlite_autoindex_tld_check_cache_1
         WHERE universe_id = ?
           AND universe_version = ?
@@ -77,8 +85,10 @@ function readPageExtensionEvidence(db, params = {}, { lookupIndexed = null } = {
       `).all(universe.id, universe.version, universe.count, ...receiptCandidates);
       for (const row of rows) receipts[row.base_name] = row;
     }
-    for (const [base, tlds] of readPositiveProgress(db, batch, universe)) {
-      supplemental[base] = [...tlds];
+    if (observedCandidates.length) {
+      for (const [base, tlds] of readPositiveProgress(db, observedCandidates, universe)) {
+        supplemental[base] = [...tlds];
+      }
     }
     // Whole-root evidence above is fenced by the current resolver semantics.
     // The legacy inverted index also contains receipts from older semantics;

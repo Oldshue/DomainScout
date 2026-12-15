@@ -584,13 +584,26 @@ function createRegistryDropWatch({
     const results = await Promise.all(zones.map(tld => runZone(tld, options)));
     try { publishCoverage(); }
     catch (error) { log.error?.(`[DropWatch] coverage could not be published: ${error.message}`); }
+    try { healthCache = { at: now(), value: computeHealth() }; } catch (_) {}
     return results;
   }
 
-  // /api/health is read often; the counts are recomputed at most twice a minute.
+  // /api/health is read often; keep health reads off the critical HTTP path
+  // when nonBlocking is requested so cold SQLite counts never stall requests.
   let healthCache = null;
-  function health() {
-    if (healthCache && now() - healthCache.at < 30000) return healthCache.value;
+  let healthRefreshTimer = null;
+  function health({ nonBlocking = false } = {}) {
+    if (healthCache && now() - healthCache.at < 60000) return healthCache.value;
+    if (nonBlocking) {
+      if (!healthRefreshTimer) {
+        healthRefreshTimer = setTimeout(() => {
+          healthRefreshTimer = null;
+          try { healthCache = { at: now(), value: computeHealth() }; } catch (_) {}
+        }, 0);
+        healthRefreshTimer.unref?.();
+      }
+      return healthCache ? healthCache.value : { ok: true, pending: true, zones: {} };
+    }
     const value = computeHealth();
     healthCache = { at: now(), value };
     return value;
@@ -600,18 +613,38 @@ function createRegistryDropWatch({
     const nowIso = iso(now());
     const out = {};
     for (const tld of zones) {
-      const stages = Object.fromEntries(db.prepare(
-        'SELECT stage, COUNT(*) AS total FROM registry_drop_watch WHERE tld = ? AND closed_at IS NULL GROUP BY stage',
-      ).all(tld).map(row => [row.stage, row.total]));
-      const due = db.prepare(
-        'SELECT COUNT(*) AS total, MIN(next_check_at) AS oldest FROM registry_drop_watch WHERE tld = ? AND closed_at IS NULL AND next_check_at <= ? AND priority < ?',
-      ).get(tld, nowIso, PRIORITY_BACKLOG);
-      const backlog = db.prepare(
-        'SELECT COUNT(*) AS total FROM registry_drop_watch WHERE tld = ? AND closed_at IS NULL AND next_check_at <= ? AND priority = ?',
-      ).get(tld, nowIso, PRIORITY_BACKLOG);
-      const siblingFirst = db.prepare(
-        'SELECT COUNT(*) AS total FROM registry_drop_watch WHERE tld = ? AND closed_at IS NULL AND next_check_at <= ? AND priority = ?',
-      ).get(tld, nowIso, PRIORITY_SIBLING);
+      const stageRows = db.prepare(`
+        SELECT stage,
+               COUNT(*) AS total,
+               SUM(CASE WHEN next_check_at <= ? AND priority < ? THEN 1 ELSE 0 END) AS due_total,
+               MIN(CASE WHEN next_check_at <= ? AND priority < ? THEN next_check_at END) AS due_oldest,
+               SUM(CASE WHEN next_check_at <= ? AND priority = ? THEN 1 ELSE 0 END) AS backlog_total,
+               SUM(CASE WHEN next_check_at <= ? AND priority = ? THEN 1 ELSE 0 END) AS sibling_total
+        FROM registry_drop_watch
+        WHERE tld = ? AND closed_at IS NULL
+        GROUP BY stage
+      `).all(
+        nowIso, PRIORITY_BACKLOG,
+        nowIso, PRIORITY_BACKLOG,
+        nowIso, PRIORITY_BACKLOG,
+        nowIso, PRIORITY_SIBLING,
+        tld,
+      );
+      const stages = {};
+      let dueTotal = 0;
+      let dueOldest = null;
+      let backlogTotal = 0;
+      let siblingTotal = 0;
+      for (const row of stageRows) {
+        stages[row.stage] = row.total;
+        dueTotal += Number(row.due_total || 0);
+        backlogTotal += Number(row.backlog_total || 0);
+        siblingTotal += Number(row.sibling_total || 0);
+        if (row.due_oldest && (!dueOldest || row.due_oldest < dueOldest)) dueOldest = row.due_oldest;
+      }
+      const due = { total: dueTotal, oldest: dueOldest };
+      const backlog = { total: backlogTotal };
+      const siblingFirst = { total: siblingTotal };
       const released = db.prepare(
         "SELECT COUNT(*) AS total FROM registry_drop_watch WHERE tld = ? AND closed_reason = 'released' AND closed_at >= ?",
       ).get(tld, iso(now() - 7 * DAY_MS));
