@@ -10920,12 +10920,17 @@ app.listen(PORT, () => {
   // Seller-DNS departures are discovered out of process so the desktop stays
   // responsive while hundreds of DNS/RDAP/web checks are adjudicated. The
   // immutable last successful file remains readable throughout each refresh.
-  buildProbableProjection('startup');
-  startSaleWatchDiscoveryScheduler({
+  // Stagger startup builds behind the GoDaddy live inventory refresh (~60-90s)
+  // so boot-time peak memory does not stack probable-projection (~1.7 GB) +
+  // discovery (~0.9 GB) on top of GoDaddy (~2 GB).
+  const probableBootDelayMs = Math.max(0, parseInt(process.env.DOMAINSCOUT_PROBABLE_BOOT_DELAY_MS || '150000', 10) || 150_000);
+  const discoveryBootDelayMs = Math.max(0, parseInt(process.env.DOMAINSCOUT_DISCOVERY_BOOT_DELAY_MS || '210000', 10) || 210_000);
+  setTimeout(() => buildProbableProjection('startup'), probableBootDelayMs).unref?.();
+  setTimeout(() => startSaleWatchDiscoveryScheduler({
     gate: heavyJobGate,
     onSeeded: () => buildProbableProjection('baseline-seed'),
     onPublished: () => { buildProbableProjection('discovery-publish'); if (RECON_ENABLED) void saleWatchDailySnapshot.refresh('discovery-publish'); },
-  });
+  }), discoveryBootDelayMs).unref?.();
 
   // Maintain the generic known-positive sibling-TLD projection out of process. A
   // request never falls back to a multi-million-row JSON scan while this projection
