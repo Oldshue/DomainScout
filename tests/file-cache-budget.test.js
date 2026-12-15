@@ -110,4 +110,7 @@ test('the launch detector\'s store is never released from under it', () => {
   const listed = ownedCacheFiles('/data', { readdirSync: () => [], statSync: () => ({ isFile: () => true }) });
   assert.ok(listed.includes(require('node:path').join('/data', 'universe', 'ct', 'launches.db')));
   assert.ok(listed.includes(require('node:path').join('/data', 'universe', 'ct', 'launches.db-wal')));
+  assert.ok(listed.includes(require('node:path').join('/data', 'zone_release_watch.2.db')));
+  assert.ok(listed.includes(require('node:path').join('/data', 'sale_watch_listing.db')));
+  assert.ok(listed.includes(require('node:path').join('/data', 'sale-watch-daily-rows.db')));
 });

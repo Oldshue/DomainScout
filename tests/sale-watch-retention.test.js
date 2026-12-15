@@ -236,3 +236,46 @@ test('sweepStaleTempFiles honours prefixes so a shared data dir only loses the n
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('pruneOldUniverseSites removes heavy sites files older than keepDays while preserving summaries, tapes, and recent days', () => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { pruneOldUniverseSites } = require('../server/sale-watch-retention');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sw-prune-sites-'));
+  const now = new Date('2026-12-15T05:00:00Z');
+  const write = (rel, body = 'data') => {
+    const full = path.join(dir, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, body);
+    return full;
+  };
+  try {
+    const oldDb = write('2026-11-20/sites/public-feed-v2.sqlite', 'x'.repeat(2048));
+    const oldCt = write('2026-11-20/sites/ct-launches.jsonl', 'y'.repeat(1024));
+    const oldSummary = write('2026-11-20/sites/summary.json', '{}');
+    const oldTape = write('2026-11-20/tape/departures.jsonl', 'z');
+    const recentDb = write('2026-12-10/sites/public-feed-v2.sqlite', 'keep');
+    const launchesDb = write('ct/launches.db', 'keep-ct');
+    const stalePart = write('ct/health.json.99.1.part', 'tmp');
+    const staleTime = new Date(now.getTime() - 2 * 3600 * 1000);
+    fs.utimesSync(stalePart, staleTime, staleTime);
+
+    const summary = pruneOldUniverseSites(dir, { now, keepDays: 14 });
+    assert.equal(summary.cutoffDay, '2026-12-01');
+    assert.equal(summary.prunedDays, 1);
+    assert.equal(summary.removedEntries, 3);
+    assert.equal(summary.freedBytes, 2048 + 1024 + 3);
+    assert.deepEqual(summary.errors, []);
+
+    assert.equal(fs.existsSync(oldDb), false);
+    assert.equal(fs.existsSync(oldCt), false);
+    assert.equal(fs.existsSync(stalePart), false);
+    assert.equal(fs.existsSync(oldSummary), true, 'summary.json must be preserved');
+    assert.equal(fs.existsSync(oldTape), true, 'tape/ must be preserved');
+    assert.equal(fs.existsSync(recentDb), true, 'recent day must be preserved');
+    assert.equal(fs.existsSync(launchesDb), true, 'ct/launches.db must be preserved');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

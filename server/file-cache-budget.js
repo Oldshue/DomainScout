@@ -16,14 +16,28 @@ function fileCacheBytes(readFile = fs.readFileSync) {
 }
 
 function ownedCacheFiles(dataDir, io = fs) {
-  const files = ['domains.db', 'sale_watch.db', 'zone_index.db', 'universe_summary.db', 'sale-watch-discovery.json']
-    .flatMap(name => [path.join(dataDir, name), path.join(dataDir, `${name}-wal`)]);
+  const files = [
+    'domains.db',
+    'sale_watch.db',
+    'zone_index.db',
+    'universe_summary.db',
+    'zone_release_watch.2.db',
+    'sale_watch_listing.db',
+    'sale-watch-daily-rows.db',
+    'sale_watch_probable.db',
+    'sale-watch-discovery.json',
+  ].flatMap(name => [path.join(dataDir, name), path.join(dataDir, `${name}-wal`)]);
   files.push(path.join(dataDir, 'universe', 'ct', 'launches.db'), path.join(dataDir, 'universe', 'ct', 'launches.db-wal'));
   let days = [];
   try { days = io.readdirSync(path.join(dataDir, 'universe')).filter(name => /^\d{4}-\d{2}-\d{2}$/.test(name)).sort().slice(-30); } catch (_) {}
   for (const day of days) {
     const base = path.join(dataDir, 'universe', day, 'sites');
-    files.push(path.join(base, 'public-feed-v2.sqlite'), path.join(base, 'public-feed-v2.sqlite-wal'));
+    files.push(
+      path.join(base, 'public-feed-v2.sqlite'),
+      path.join(base, 'public-feed-v2.sqlite-wal'),
+      path.join(base, 'ct-launches.jsonl'),
+      path.join(base, 'observations.jsonl'),
+    );
   }
   return files.filter(file => { try { return io.statSync(file).isFile(); } catch (_) { return false; } });
 }
