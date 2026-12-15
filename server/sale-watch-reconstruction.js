@@ -960,19 +960,13 @@ async function diffUniverseDays(db, { previousDay, day, dir }) {
  * Caps at maxPerDay (env DOMAINSCOUT_SALE_WATCH_MAX_EXITS_PER_DAY, default
  * 25000), logging loudly how many were dropped when capped.
  */
-function enqueueExitCandidates(db, { exits, day, maxPerDay } = {}) {
-  const max = Number.isFinite(maxPerDay) && maxPerDay > 0
-    ? maxPerDay
-    : (parseInt(process.env.DOMAINSCOUT_SALE_WATCH_MAX_EXITS_PER_DAY, 10) || DEFAULT_MAX_EXITS_PER_DAY);
-  const list = Array.isArray(exits) ? exits : [];
-  const capped = list.slice(0, max);
-  const dropped = list.length - capped.length;
-  if (dropped > 0) {
-    console.warn(`[SaleWatchRecon] enqueueExitCandidates: capped at ${max} for ${day} — dropped ${dropped} exits`);
-  }
+const DEFAULT_ENQUEUE_EXIT_CHUNK_SIZE = 100;
+const DEFAULT_ENQUEUE_EXIT_YIELD_MS = 25;
 
+function prepareExitCandidateUpsert(db) {
   const terminalList = [...TERMINAL_CANDIDATE_STATES];
-  const terminalPlaceholders = terminalList.map(() => '?').join(',');
+  const terminalPlaceholders = terminalList.map((_, i) => `@t${i}`).join(',');
+  const terminalParams = Object.fromEntries(terminalList.map((s, i) => [`t${i}`, s]));
   const insert = db.prepare(`
     INSERT INTO sale_watch_candidates
       (domain, first_seen_day, last_seen_day, last_stream, last_price, exit_observed_day, state, next_probe_at, probe_count, updated_at)
@@ -985,27 +979,35 @@ function enqueueExitCandidates(db, { exits, day, maxPerDay } = {}) {
         WHEN probe_count = 0 AND next_probe_at > date(COALESCE(NULLIF(exit_observed_day,''), excluded.exit_observed_day), '+1 day') THEN COALESCE(NULLIF(exit_observed_day,''), excluded.next_probe_at)
         ELSE next_probe_at END,
       updated_at = CASE WHEN state IN (${terminalPlaceholders}) THEN excluded.updated_at ELSE updated_at END
+    WHERE state IN (${terminalPlaceholders})
+       OR (probe_count = 0 AND next_probe_at > date(COALESCE(NULLIF(exit_observed_day,''), excluded.exit_observed_day), '+1 day'))
   `);
+  return { insert, terminalParams };
+}
 
-  const txn = db.transaction((domains) => {
-    for (const domain of domains) {
-      insert.run({ domain, day }, ...terminalList, ...terminalList, ...terminalList, ...terminalList, ...terminalList);
-    }
-  });
-  // better-sqlite3 binds named (@domain/@day) and positional (the repeated
-  // terminalList `?` groups) params together in a single call.
-  const runOne = db.prepare(insert.source);
-  const txn2 = db.transaction((domains) => {
-    for (const domain of domains) {
-      runOne.run({ domain, day, ...Object.fromEntries(terminalList.map((s, i) => [`t${i}`, s])) });
-    }
-  });
-  void txn; void txn2; // superseded by the simpler call below
+function sliceExitCandidates(exits, day, maxPerDay) {
+  const max = Number.isFinite(maxPerDay) && maxPerDay > 0
+    ? maxPerDay
+    : (parseInt(process.env.DOMAINSCOUT_SALE_WATCH_MAX_EXITS_PER_DAY, 10) || DEFAULT_MAX_EXITS_PER_DAY);
+  const list = Array.isArray(exits) ? exits : [];
+  const capped = list.slice(0, max);
+  const dropped = list.length - capped.length;
+  if (dropped > 0) {
+    console.warn(`[SaleWatchRecon] enqueueExitCandidates: capped at ${max} for ${day} — dropped ${dropped} exits`);
+  }
+  return { capped, dropped };
+}
+
+function enqueueExitCandidates(db, { exits, day, maxPerDay } = {}) {
+  const { capped, dropped } = sliceExitCandidates(exits, day, maxPerDay);
+  const { insert, terminalParams } = prepareExitCandidateUpsert(db);
 
   let queued = 0;
   const simpleTxn = db.transaction((domains) => {
+    const params = { ...terminalParams, day, domain: '' };
     for (const domain of domains) {
-      insert.run({ domain, day }, ...terminalList, ...terminalList, ...terminalList, ...terminalList, ...terminalList);
+      params.domain = domain;
+      insert.run(params);
       queued += 1;
     }
   });
@@ -1013,6 +1015,48 @@ function enqueueExitCandidates(db, { exits, day, maxPerDay } = {}) {
 
   console.log(`[SaleWatchRecon] enqueueExitCandidates: ${queued} exits processed for ${day}${dropped > 0 ? ` (${dropped} dropped)` : ''}`);
   return { queued, dropped, day };
+}
+
+/**
+ * Chunked async variant of enqueueExitCandidates for production passes: commits
+ * small batches (default 100 rows) and yields to the event loop between batches
+ * so a 25,000-row midnight exit diff never stalls HTTP traffic or holds the
+ * SQLite write lock for minutes.
+ */
+async function enqueueExitCandidatesChunked(db, {
+  exits,
+  day,
+  maxPerDay,
+  chunkSize = DEFAULT_ENQUEUE_EXIT_CHUNK_SIZE,
+  yieldMs = DEFAULT_ENQUEUE_EXIT_YIELD_MS,
+} = {}) {
+  const { capped, dropped } = sliceExitCandidates(exits, day, maxPerDay);
+  const { insert, terminalParams } = prepareExitCandidateUpsert(db);
+  const size = Math.max(1, Number.isFinite(chunkSize) ? Math.floor(chunkSize) : DEFAULT_ENQUEUE_EXIT_CHUNK_SIZE);
+  const pauseMs = Math.max(0, Number.isFinite(yieldMs) ? Math.floor(yieldMs) : DEFAULT_ENQUEUE_EXIT_YIELD_MS);
+
+  let queued = 0;
+  let chunks = 0;
+  const chunkTxn = db.transaction((domains, startIdx, endIdx) => {
+    const params = { ...terminalParams, day, domain: '' };
+    for (let i = startIdx; i < endIdx; i += 1) {
+      params.domain = domains[i];
+      insert.run(params);
+      queued += 1;
+    }
+  });
+
+  for (let offset = 0; offset < capped.length; offset += size) {
+    const end = Math.min(capped.length, offset + size);
+    chunkTxn(capped, offset, end);
+    chunks += 1;
+    if (end < capped.length) {
+      await new Promise(resolve => (pauseMs > 0 ? setTimeout(resolve, pauseMs) : setImmediate(resolve)));
+    }
+  }
+
+  console.log(`[SaleWatchRecon] enqueueExitCandidatesChunked: ${queued} exits processed in ${chunks} chunks for ${day}${dropped > 0 ? ` (${dropped} dropped)` : ''}`);
+  return { queued, dropped, chunks, day };
 }
 
 /**
@@ -1260,7 +1304,13 @@ async function runDailyUniversePass(db, opts = {}) {
     let enqueueResult = null;
     if (previousRow) {
       diffResult = await diffUniverseDays(db, { previousDay: previousRow.day, day, dir });
-      enqueueResult = enqueueExitCandidates(db, { exits: diffResult.exits, day, maxPerDay: opts.maxPerDay });
+      enqueueResult = await enqueueExitCandidatesChunked(db, {
+        exits: diffResult.exits,
+        day,
+        maxPerDay: opts.maxPerDay,
+        chunkSize: opts.enqueueChunkSize,
+        yieldMs: opts.enqueueYieldMs,
+      });
       console.log(`[SaleWatchRecon] runDailyUniversePass: ${day} vs ${previousRow.day}: ${diffResult.exits.length} exits, ${diffResult.entries.length} entries`);
     } else {
       console.log(`[SaleWatchRecon] runDailyUniversePass: ${day} has no prior day to diff against`);
@@ -3823,6 +3873,7 @@ module.exports = {
   persistUniverseDay,
   diffUniverseDays,
   enqueueExitCandidates,
+  enqueueExitCandidatesChunked,
   pruneUniverseDays,
   runDailyUniversePass,
   enumerateForSaleUniverse,

@@ -33,6 +33,15 @@ function extensionLowerBoundForRow(row, evidence, compactColumnIndex = null) {
   );
 }
 
+function isIsoUtcTimestamp(value) {
+  return typeof value === 'string'
+    && value.length >= 20
+    && value.charCodeAt(4) === 45
+    && value.charCodeAt(7) === 45
+    && value.charCodeAt(10) === 84
+    && value.charCodeAt(value.length - 1) === 90;
+}
+
 function compareNullableValues(a, b, dir, stringMode = false) {
   const aMissing = a === null || a === undefined || a === '';
   const bMissing = b === null || b === undefined || b === '';
@@ -40,6 +49,12 @@ function compareNullableValues(a, b, dir, stringMode = false) {
   if (aMissing) return 1;
   if (bMissing) return -1;
   if (stringMode) return String(a).localeCompare(String(b)) * dir;
+  if (typeof a === 'number' && typeof b === 'number') {
+    if (Number.isFinite(a) && Number.isFinite(b)) return (a - b) * dir;
+  }
+  if (isIsoUtcTimestamp(a) && isIsoUtcTimestamp(b)) {
+    return (a < b ? -1 : a > b ? 1 : 0) * dir;
+  }
   const aNum = typeof a === 'number' ? a : Number(a);
   const bNum = typeof b === 'number' ? b : Number(b);
   if (Number.isFinite(aNum) && Number.isFinite(bNum)) return (aNum - bNum) * dir;
@@ -187,81 +202,121 @@ function compileQueryFilter(query, options = {}) {
 // deterministic clock for the "is this auction still live" check instead of Date.now().
 function rowMatchesQuery(row, query, opts = {}) {
   const {
-    stream = '', excludeEnded = false, dateWindow = null, skipDateFilter = false, ignoreDateFilter = false,
+    excludeEnded = false, dateWindow = null, skipDateFilter = false, ignoreDateFilter = false,
     skipEndedCheck = false, nowMs,
   } = opts;
-  const effectiveNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
   const f = opts.compiled || compileQueryFilter(query);
-  const compactColumnIndex = opts.compactColumnIndex || null;
-  const field = name => rowField(row, name, compactColumnIndex);
+  const c = opts.compactColumnIndex || null;
 
   // skipEndedCheck: the caller has already excluded ended auctions (e.g. via the
   // auction_end-index binary search / override window predicate), so skip the per-row
   // Date parse.
   if (excludeEnded && !skipEndedCheck) {
-    const endMs = new Date(field('auction_end') || '').getTime();
+    const effectiveNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+    const rawEnd = c ? row[c.auction_end] : row.auction_end;
+    const endMs = new Date(rawEnd || '').getTime();
     if (!Number.isFinite(endMs) || endMs <= effectiveNowMs) return false;
   }
 
   if (dateWindow && !skipDateFilter && !ignoreDateFilter) {
-    const endMs = new Date(field('auction_end') || '').getTime();
+    const rawEnd = c ? row[c.auction_end] : row.auction_end;
+    const endMs = new Date(rawEnd || '').getTime();
     const startMs = new Date(dateWindow.start).getTime();
     const endWindowMs = new Date(dateWindow.end).getTime();
     if (!Number.isFinite(endMs) || endMs < startMs || endMs >= endWindowMs) return false;
   }
 
-  if (f.tldSet && !f.tldSet.has(field('tld'))) return false;
+  if (f.tldSet) {
+    const rowTld = c ? row[c.tld] : row.tld;
+    if (!f.tldSet.has(rowTld)) return false;
+  }
 
   if (f.q != null) {
-    const base = baseNameFromRow(row, compactColumnIndex);
-    if (f.qMode === 'starts') {
-      if (!base.startsWith(f.q)) return false;
-    } else if (f.qMode === 'ends') {
-      if (!base.endsWith(f.q)) return false;
-    } else if (!String(field('domain') || '').toLowerCase().includes(f.q)) {
-      return false;
+    const rawDomain = c ? row[c.domain] : row.domain;
+    if (f.qMode === 'contains') {
+      if (typeof rawDomain !== 'string') return false;
+      if (rawDomain.indexOf(f.q) === -1) {
+        // Provider snapshots store lowercase domains, so avoid allocating a
+        // lowercased copy unless the domain actually contains uppercase ASCII.
+        let hasUpper = false;
+        for (let idx = 0; idx < rawDomain.length; idx += 1) {
+          const code = rawDomain.charCodeAt(idx);
+          if (code >= 65 && code <= 90) { hasUpper = true; break; }
+        }
+        if (!hasUpper || rawDomain.toLowerCase().indexOf(f.q) === -1) return false;
+      }
+    } else {
+      const base = baseNameFromRow(row, c);
+      if (f.qMode === 'starts') {
+        if (!base.startsWith(f.q)) return false;
+      } else if (f.qMode === 'ends') {
+        if (!base.endsWith(f.q)) return false;
+      } else if (!String(rawDomain || '').toLowerCase().includes(f.q)) {
+        return false;
+      }
     }
   }
 
-  if (f.suffixes && f.suffixes.length && !f.suffixes.some(s => baseNameFromRow(row, compactColumnIndex).endsWith(s))) return false;
+  if (f.suffixes && f.suffixes.length) {
+    const base = baseNameFromRow(row, c);
+    if (!f.suffixes.some(s => base.endsWith(s))) return false;
+  }
 
-  if (f.maxPrice != null && (field('auction_price') == null || Number(field('auction_price')) > f.maxPrice)) return false;
-  if (f.minPrice != null && (field('auction_price') == null || Number(field('auction_price')) < f.minPrice)) return false;
-  if (f.minLength != null && Number(field('length')) < f.minLength) return false;
-  if (f.maxLength != null && Number(field('length')) > f.maxLength) return false;
-  if (f.minAge != null && (field('age_years') == null || Number(field('age_years')) < f.minAge)) return false;
-  if (f.maxAge != null && (field('age_years') == null || Number(field('age_years')) > f.maxAge)) return false;
+  if (f.maxPrice != null) {
+    const price = c ? row[c.auction_price] : row.auction_price;
+    if (price == null || Number(price) > f.maxPrice) return false;
+  }
+  if (f.minPrice != null) {
+    const price = c ? row[c.auction_price] : row.auction_price;
+    if (price == null || Number(price) < f.minPrice) return false;
+  }
+  if (f.minLength != null) {
+    const len = c ? row[c.length] : row.length;
+    if (Number(len) < f.minLength) return false;
+  }
+  if (f.maxLength != null) {
+    const len = c ? row[c.length] : row.length;
+    if (Number(len) > f.maxLength) return false;
+  }
+  if (f.minAge != null) {
+    const age = c ? row[c.age_years] : row.age_years;
+    if (age == null || Number(age) < f.minAge) return false;
+  }
+  if (f.maxAge != null) {
+    const age = c ? row[c.age_years] : row.age_years;
+    if (age == null || Number(age) > f.maxAge) return false;
+  }
   if (f.minTlds != null || f.maxTlds != null) {
-    const storedValue = field('tlds_taken');
+    const storedValue = c ? row[c.tlds_taken] : row.tlds_taken;
     const storedCount = storedValue == null ? null : Number(storedValue);
-    const base = baseNameFromRow(row, compactColumnIndex);
+    const base = baseNameFromRow(row, c);
     const evidence = f.extensionEvidenceByBase?.[base] || null;
     const evidencedExact = Number(evidence?.tldsTaken);
-    const storedLowerBound = Number(field('tlds_lower_bound'));
+    const storedLowerBound = Number(c ? row[c.tlds_lower_bound] : row.tlds_lower_bound);
     const exactCount = evidence
       ? (Number.isFinite(evidencedExact) ? evidencedExact : null)
       : (Number.isFinite(storedCount) ? storedCount : null);
     const lowerBound = evidence
-      ? extensionLowerBoundForRow(row, evidence, compactColumnIndex)
+      ? extensionLowerBoundForRow(row, evidence, c)
       : extensionLowerBoundForRow(row, {
           tldsTaken: exactCount,
           tldsLowerBound: Number.isFinite(storedLowerBound) ? storedLowerBound : null,
           tldsVerified: exactCount != null,
-        }, compactColumnIndex);
+        }, c);
     // Materialized cardinalities support both bounds. Legacy lower-bound-only rows
     // may still prove a minimum but continue to fail closed for a maximum.
     if (f.minTlds != null && lowerBound < f.minTlds) return false;
     if (f.maxTlds != null && (exactCount == null || exactCount > f.maxTlds)) return false;
   }
-  if (f.noNumbers && field('has_numbers')) return false;
-  if (f.noHyphens && field('has_hyphens')) return false;
-  if (f.hasBids && Number(field('bid_count') || 0) <= 0) return false;
+  if (f.noNumbers && (c ? row[c.has_numbers] : row.has_numbers)) return false;
+  if (f.noHyphens && (c ? row[c.has_hyphens] : row.has_hyphens)) return false;
+  if (f.hasBids && Number((c ? row[c.bid_count] : row.bid_count) || 0) <= 0) return false;
   // wayback_snapshots / dns_available are absent on GoDaddy cache rows → these exclude
   // every row (correct: GoDaddy inventory has no such data), returning empty instantly.
-  if (f.hasWayback && !(Number(field('wayback_snapshots')) > 0)) return false;
-  if (f.dnsAvailable && Number(field('dns_available')) !== 1) return false;
+  if (f.hasWayback && !(Number(c ? row[c.wayback_snapshots] : row.wayback_snapshots) > 0)) return false;
+  if (f.dnsAvailable && Number(c ? row[c.dns_available] : row.dns_available) !== 1) return false;
   if (f.takenInBaseSets) {
-    const base = baseNameFromRow(row, compactColumnIndex);
+    const base = baseNameFromRow(row, c);
     const matches = f.takenInBaseSets.map(set => set.has(base));
     if (f.takenInMatch === 'any' ? !matches.some(Boolean) : !matches.every(Boolean)) return false;
   }
@@ -632,22 +687,24 @@ function buildPageFromIndex(index, query, options) {
         }
         return { total, pageRows, generatedAt: index.generatedAt };
       }
-      // Unchanged fast path — identical cost/behavior to before overrides existed.
+      // Unchanged fast path — hoist matchOpts outside the scan loop to avoid
+      // allocating hundreds of thousands of short-lived option objects per query.
       const start = forward ? lo : hi - 1;
       const stop = forward ? hi : lo - 1;
       const step = forward ? 1 : -1;
+      const matchOpts = {
+        stream: index.stream,
+        excludeEnded,
+        dateWindow,
+        skipDateFilter: true,
+        skipEndedCheck,
+        compiled,
+        nowMs,
+        compactColumnIndex: compactFastPath ? index.compactColumnIndex : null,
+      };
       for (let i = start; i !== stop; i += step) {
         const row = compactFastPath ? entries[i] : entries[i].row;
-        if (!rowMatchesQuery(row, query, {
-          stream: index.stream,
-          excludeEnded,
-          dateWindow,
-          skipDateFilter: true,
-          skipEndedCheck,
-          compiled,
-          nowMs,
-          compactColumnIndex: compactFastPath ? index.compactColumnIndex : null,
-        })) continue;
+        if (!rowMatchesQuery(row, query, matchOpts)) continue;
         if (total >= offset && pageRows.length < limitNum) {
           pageRows.push(compactFastPath ? compactIndexRowAt(index, i) : row);
         }
@@ -665,36 +722,49 @@ function buildPageFromIndex(index, query, options) {
       pageRows.push(...merged.pageRows);
     }
   } else if (Array.isArray(index.compactRows) && !hasOverrides) {
-    const matchingPositions = [];
+    const dir = String(sortDir).toUpperCase() === 'ASC' ? 1 : -1;
+    const sortField = sortBy === 'expiring_at' ? 'auction_end' : sortBy;
+    const sortCol = index.compactColumnIndex[sortField];
+    const endCol = index.compactColumnIndex.auction_end;
+    const domainCol = index.compactColumnIndex.domain;
+    const stringSort = sortBy === 'domain';
+    const matchOpts = {
+      stream: index.stream,
+      excludeEnded,
+      dateWindow,
+      ignoreDateFilter,
+      compiled,
+      nowMs,
+      compactColumnIndex: index.compactColumnIndex,
+    };
+    // Pre-extract sort keys once per matching row (Schwartzian transform) so
+    // sorting dense contains queries (e.g. 13k+ matches by price or length)
+    // avoids O(M log M) tuple lookups and baseName slicing inside the comparator.
+    const keyedMatches = [];
     for (let position = 0; position < index.compactRows.length; position += 1) {
       const tuple = index.compactRows[position];
-      if (rowMatchesQuery(tuple, query, {
-        stream: index.stream,
-        excludeEnded,
-        dateWindow,
-        ignoreDateFilter,
-        compiled,
-        nowMs,
-        compactColumnIndex: index.compactColumnIndex,
-      })) matchingPositions.push(position);
-    }
-    const dir = String(sortDir).toUpperCase() === 'ASC' ? 1 : -1;
-    const value = (position, field) => {
-      if (field === sortBy && sortValuesByBase) {
-        const base = baseNameFromRow(index.compactRows[position], index.compactColumnIndex);
-        if (Object.prototype.hasOwnProperty.call(sortValuesByBase, base)) return sortValuesByBase[base];
+      if (!rowMatchesQuery(tuple, query, matchOpts)) continue;
+      let primaryVal = sortCol == null ? undefined : tuple[sortCol];
+      if (sortValuesByBase) {
+        const base = baseNameFromRow(tuple, index.compactColumnIndex);
+        if (Object.prototype.hasOwnProperty.call(sortValuesByBase, base)) primaryVal = sortValuesByBase[base];
       }
-      return rowField(index.compactRows[position], field, index.compactColumnIndex);
-    };
-    const sortField = sortBy === 'expiring_at' ? 'auction_end' : sortBy;
-    matchingPositions.sort((a, b) => (
-      compareNullableValues(value(a, sortField), value(b, sortField), dir, sortBy === 'domain')
-      || compareNullableValues(value(a, 'auction_end'), value(b, 'auction_end'), 1)
-      || String(value(a, 'domain') || '').localeCompare(String(value(b, 'domain') || ''))
+      keyedMatches.push({
+        position,
+        primary: primaryVal,
+        end: endCol == null ? undefined : tuple[endCol],
+        domain: domainCol == null ? '' : String(tuple[domainCol] || ''),
+      });
+    }
+    keyedMatches.sort((a, b) => (
+      compareNullableValues(a.primary, b.primary, dir, stringSort)
+      || compareNullableValues(a.end, b.end, 1)
+      || (a.domain < b.domain ? -1 : a.domain > b.domain ? 1 : 0)
     ));
-    total = matchingPositions.length;
-    for (const position of matchingPositions.slice(offset, offset + limitNum)) {
-      pageRows.push(compactIndexRowAt(index, position));
+    total = keyedMatches.length;
+    const sliceEnd = Math.min(total, offset + limitNum);
+    for (let idx = offset; idx < sliceEnd; idx += 1) {
+      pageRows.push(compactIndexRowAt(index, keyedMatches[idx].position));
     }
   } else {
     const filteredRows = [];

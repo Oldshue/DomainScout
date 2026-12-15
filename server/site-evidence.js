@@ -438,12 +438,16 @@ function sampleThemeRegistrations(zoneDb, opts = {}) {
     const endDay = (maxDayRow && maxDayRow.day) || new Date().toISOString().slice(0, 10);
     const startDay = new Date(new Date(`${endDay}T00:00:00.000Z`).getTime() - (days - 1) * DAY_MS).toISOString().slice(0, 10);
 
+    // Bound the SQL scan/sort so dense themes don't materialize and sort tens of
+    // thousands of 30-day rows just to sample a handful of unique domains.
+    const sqlLimit = Math.max(limit * 4, limit + 50);
     const rows = zoneDb.prepare(`
       SELECT base_name, report_date
       FROM zone_daily_new_names
       WHERE tld = 'com' AND report_date >= ? AND report_date <= ? AND base_name LIKE ?
       ORDER BY report_date DESC
-    `).all(startDay, endDay, pattern);
+      LIMIT ?
+    `).all(startDay, endDay, pattern, sqlLimit);
 
     const seen = new Set();
     const out = [];

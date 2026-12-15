@@ -260,7 +260,7 @@
     <main class="main">
       <div class="toolbar">
         <div class="search-wrap">
-          <select id="search-mode" class="filter-input search-mode-select" onchange="app.onSearch()">
+          <select id="search-mode" class="filter-input search-mode-select" onchange="app.onSearchImmediate()">
             <option value="contains">contains</option>
             <option value="starts">starts with</option>
             <option value="ends">ends with</option>
@@ -271,6 +271,7 @@
             id="search-input"
             placeholder="Search domains..."
             oninput="app.onSearch()"
+            onkeydown="app.onSearchKeydown(event)"
           >
         </div>
         <div id="expiry-active-label" style="font-size:11px;color:var(--accent);display:none"></div>
