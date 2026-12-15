@@ -1876,6 +1876,32 @@ function enrichPageTldCounts(domains) {
   return applyPageExtensionEvidence(domains, readPageExtensionEvidence(db, params, { lookupIndexed: batch => truth.lookupMany(batch) }), universe);
 }
 
+// Bounded in-memory LRU for per-base extension evidence so interactive typing
+// (e.g. rob -> robot -> robotics) and sort/filter toggles reuse warm evidence
+// instead of repeating 250 random disk seeks into the 27GB receipt table.
+const PAGE_EVIDENCE_BASE_CACHE_MAX = 15000;
+const PAGE_EVIDENCE_BASE_CACHE_TTL_MS = 5 * 60_000;
+const _pageEvidenceBaseCache = new Map();
+
+function getCachedBaseEvidence(cacheKey, nowMs) {
+  const entry = _pageEvidenceBaseCache.get(cacheKey);
+  if (!entry) return null;
+  if (nowMs - entry.at >= PAGE_EVIDENCE_BASE_CACHE_TTL_MS) {
+    _pageEvidenceBaseCache.delete(cacheKey);
+    return null;
+  }
+  return entry;
+}
+
+function setCachedBaseEvidence(cacheKey, entry) {
+  if (_pageEvidenceBaseCache.has(cacheKey)) _pageEvidenceBaseCache.delete(cacheKey);
+  _pageEvidenceBaseCache.set(cacheKey, entry);
+  if (_pageEvidenceBaseCache.size > PAGE_EVIDENCE_BASE_CACHE_MAX) {
+    const oldestKey = _pageEvidenceBaseCache.keys().next().value;
+    if (oldestKey !== undefined) _pageEvidenceBaseCache.delete(oldestKey);
+  }
+}
+
 // The same evidence read in a domains.db read lane: a cold page (zone summary and
 // receipt tables not in the page cache) took 5-9s of the request thread. Pages
 // larger than one read are split so no single read outgrows its time limit. A read
@@ -1886,18 +1912,46 @@ async function enrichPageTldCountsOffMain(domains) {
   if (!DB_READ_WORKER_ENABLED) return enrichPageTldCounts(domains);
   const { universe, truth, params } = pageEvidenceRequest(domains);
   const evidence = { receipts: {}, supplemental: {}, indexed: {}, indexedAsOf: params.zone.asOf, indexedError: null };
-  let indexedPending = false;
-  try {
-    for (let i = 0; i < params.bases.length; i += PAGE_EVIDENCE_READ_BASES) {
-      const part = await dbReadQuery(null, { bases: params.bases.slice(i, i + PAGE_EVIDENCE_READ_BASES), universe: params.universe, zone: params.zone }, PAGE_EVIDENCE_READ_MS, 'page-evidence', 'tld.page-evidence');
-      Object.assign(evidence.receipts, part.receipts);
-      Object.assign(evidence.supplemental, part.supplemental);
-      Object.assign(evidence.indexed, part.indexed);
-      indexedPending = indexedPending || part.indexedPending === true;
+  const cachePrefix = `${params.universe.version || ''}::${params.zone.source || ''}::${params.zone.asOf || ''}::`;
+  const nowMs = Date.now();
+  const missingBases = [];
+  for (const base of params.bases) {
+    const hit = getCachedBaseEvidence(cachePrefix + base, nowMs);
+    if (hit) {
+      if (hit.receipt) evidence.receipts[base] = hit.receipt;
+      if (hit.supplemental) evidence.supplemental[base] = hit.supplemental;
+      if (hit.indexed !== undefined) evidence.indexed[base] = hit.indexed;
+    } else {
+      missingBases.push(base);
     }
-  } catch (err) {
-    console.warn('[TLDCounts] page evidence read lane failed; reading on the request thread:', err.message);
-    return enrichPageTldCounts(domains);
+  }
+  let indexedPending = false;
+  if (missingBases.length > 0) {
+    try {
+      for (let i = 0; i < missingBases.length; i += PAGE_EVIDENCE_READ_BASES) {
+        const chunk = missingBases.slice(i, i + PAGE_EVIDENCE_READ_BASES);
+        const part = await dbReadQuery(null, { bases: chunk, universe: params.universe, zone: params.zone }, PAGE_EVIDENCE_READ_MS, 'page-evidence', 'tld.page-evidence');
+        Object.assign(evidence.receipts, part.receipts);
+        Object.assign(evidence.supplemental, part.supplemental);
+        Object.assign(evidence.indexed, part.indexed);
+        const chunkPending = part.indexedPending === true;
+        indexedPending = indexedPending || chunkPending;
+        if (!chunkPending && !part.indexedError) {
+          const cachedAt = Date.now();
+          for (const base of chunk) {
+            setCachedBaseEvidence(cachePrefix + base, {
+              at: cachedAt,
+              receipt: part.receipts[base] || null,
+              supplemental: part.supplemental[base] || null,
+              indexed: Object.prototype.hasOwnProperty.call(part.indexed, base) ? part.indexed[base] : undefined,
+            });
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[TLDCounts] page evidence read lane failed; reading on the request thread:', err.message);
+      return enrichPageTldCounts(domains);
+    }
   }
   if (indexedPending) {
     // The read lane only reads the universe summary. When zone truth is the legacy
@@ -10728,7 +10782,7 @@ function saleWatchBackfillHealth() {
 }
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, service: 'domainscout', now: new Date().toISOString(), uptimeSeconds: Math.round(process.uptime()), dbMaintenance: require('./db-maintenance-child').dbMaintenanceState(), saleWatchMigration: RECON_ENABLED ? saleWatchMigration.migrationState() : { status: 'disabled' }, saleWatchBackfill: saleWatchBackfillHealth(), auctionVenues: auctionVenueHealth(), dropWatch: registryDropWatch.health(), zoneReleaseWatch: zoneReleaseWatch.health(), marketSiblingScan: marketSiblingScanHealth(), dbReadLanes: _dbReadPool.laneDepths() });
+  res.json({ ok: true, service: 'domainscout', now: new Date().toISOString(), uptimeSeconds: Math.round(process.uptime()), dbMaintenance: require('./db-maintenance-child').dbMaintenanceState(), saleWatchMigration: RECON_ENABLED ? saleWatchMigration.migrationState() : { status: 'disabled' }, saleWatchBackfill: saleWatchBackfillHealth(), auctionVenues: auctionVenueHealth(), dropWatch: registryDropWatch.health({ nonBlocking: true }), zoneReleaseWatch: zoneReleaseWatch.health(), marketSiblingScan: marketSiblingScanHealth(), dbReadLanes: _dbReadPool.laneDepths() });
 });
 
 // Unknown API paths answer JSON, never the SPA shell, so token clients can tell real endpoints from misses.
