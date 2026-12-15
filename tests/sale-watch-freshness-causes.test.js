@@ -171,7 +171,7 @@ test('a failed first read keeps the name unread, first in line and counted by fr
   assert.equal(rdapAt('faulted-1201.com'), null);
   assert.equal(rdapAt('screen-mee.com'), null);
   // They count as unchecked from the moment they were put back, not from the day they left.
-  const aged = fresh.readSellerBacklog(db, Date.now());
+  const aged = fresh.readSellerBacklog(db, Date.parse(now));
   assert.equal(aged.unchecked, 2);
   assert.ok(Date.now() - Date.parse(aged.oldestArrivedAt) < 60000, aged.oldestArrivedAt);
   assert.ok(rdapAt('gone-404.com'), 'a 404 is an answer and stays');
