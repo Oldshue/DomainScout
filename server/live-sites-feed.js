@@ -91,7 +91,18 @@ function compareKeys(a, b) {
   return a.k < b.k ? -1 : a.k > b.k ? 1 : 0;
 }
 
+function compareWindowKeys(a, b) {
+  if (a.o !== b.o) {
+    if (a.o === null) return 1;
+    if (b.o === null) return -1;
+    return b.o - a.o;
+  }
+  if (a.d !== b.d) return b.d.localeCompare(a.d);
+  return a.k < b.k ? -1 : a.k > b.k ? 1 : 0;
+}
+
 function itemKey(item) { return { o: observedMs(item), k: item.domain }; }
+function itemWindowKey(item) { return { d: item.day || '', o: observedMs(item), k: item.domain }; }
 
 // Source days read for each window: today's (UTC, still filling) plus N whole
 // days before it, so "past day" always holds at least the last 24 hours. Read
@@ -500,6 +511,7 @@ function createLiveSitesFeed({ universeDir, healthPath = null, maxDays = 14, cac
     // a query. Deduplicate before matching, counting and applying the cursor so
     // an older name/description cannot resurface or inflate totals on later pages.
     const seenDomains = new Set();
+    const matched = [];
     for (const day of windowed) {
       const dayEntries = (await loadDay(day, !!((q && !nameOnly) || exclude))) || [];
       const dayQ = [];
@@ -512,16 +524,17 @@ function createLiveSitesFeed({ universeDir, healthPath = null, maxDays = 14, cac
       for (const item of dayQ) zoneCounts.set(item.zone, (zoneCounts.get(item.zone) || 0) + 1);
       const dayMatches = zone ? dayQ.filter(item => item.zone === zone) : dayQ;
       total += dayMatches.length;
-      if (cursor && day > cursor.d) continue;
-      for (const item of dayMatches) {
-        // Resume strictly after the cursor's (observedAt, domain) position, so rows
-        // appended meanwhile (newer ones sort before it) never shift or repeat a page.
-        if (cursor && day === cursor.d && compareKeys(itemKey(item), { o: cursor.o, k: cursor.k }) <= 0) continue;
-        if (more) break;
-        if (items.length >= limit) { more = true; break; }
-        items.push(item);
-        last = item;
-      }
+      for (const item of dayMatches) matched.push(item);
+    }
+    matched.sort((a, b) => compareWindowKeys(itemWindowKey(a), itemWindowKey(b)));
+    const cursorKey = cursor ? { d: cursor.d, o: cursor.o, k: cursor.k } : null;
+    for (const item of matched) {
+      // Resume strictly after the cursor's (observedAt, day, domain) position, so rows
+      // appended meanwhile (newer ones sort before it) never shift or repeat a page.
+      if (cursorKey && compareWindowKeys(itemWindowKey(item), cursorKey) <= 0) continue;
+      if (items.length >= limit) { more = true; break; }
+      items.push(item);
+      last = item;
     }
     const zones = [...zoneCounts].map(([z, n]) => ({ zone: z, count: n }))
       .sort((a, b) => b.count - a.count || a.zone.localeCompare(b.zone)).slice(0, MAX_ZONES);

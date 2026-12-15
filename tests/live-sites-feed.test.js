@@ -378,9 +378,40 @@ test('within a day rows are newest observedAt first, rows without observedAt las
   await writeDay(directory, '2026-10-19', [rec('2026-10-19', 'older.com', { observedAt: '2026-10-19T23:59:00.000Z' })]);
   const feed = createLiveSitesFeed({ universeDir: directory });
   const body = await feed.query({ window: '7d' });
-  assert.deepEqual(body.items.map(i => i.domain), ['mmm.com', 'zzz.com', 'bbb.com', 'aaa.com', 'noobs-a.com', 'noobs-b.com', 'older.com']);
+  assert.deepEqual(body.items.map(i => i.domain), ['mmm.com', 'zzz.com', 'bbb.com', 'aaa.com', 'older.com', 'noobs-a.com', 'noobs-b.com']);
   assert.equal(body.items.find(i => i.domain === 'noobs-a.com').observedAt, null);
   assert.deepEqual(await collect(feed, { window: '7d', limit: '2' }), body.items.map(i => i.domain));
+});
+
+test('multi-day windows merge strictly by observedAt descending across day folders and page cleanly', async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'domainscout-live-crossday-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  await writeDay(directory, '2026-12-15', [
+    rec('2026-12-15', 'newestrobotics.com', { observedAt: '2026-12-15T07:17:00.000Z' }),
+  ]);
+  await writeDay(directory, '2026-12-14', [
+    rec('2026-12-14', 'eveningrobotics.com', { observedAt: '2026-12-14T18:46:00.000Z' }),
+    rec('2026-12-14', 'midnightrobotics.com', { observedAt: '2026-12-14T00:13:00.000Z' }),
+  ]);
+  await writeDay(directory, '2026-12-13', [
+    rec('2026-12-13', 'latecrawlrobotics.com', { observedAt: '2026-12-14T16:23:00.000Z' }),
+    rec('2026-12-13', 'yesterdayrobotics.com', { observedAt: '2026-12-13T22:21:00.000Z' }),
+  ]);
+  const expected = ['newestrobotics.com', 'eveningrobotics.com', 'latecrawlrobotics.com', 'midnightrobotics.com', 'yesterdayrobotics.com'];
+  const direct = createLiveSitesFeed({ universeDir: directory });
+  const directBody = await direct.query({ window: '2d', q: 'robotics', in: 'name' });
+  assert.deepEqual(directBody.items.map(i => i.domain), expected);
+  assert.deepEqual(await collect(direct, { window: '2d', q: 'robotics', in: 'name', limit: '2' }), expected);
+
+  const { advanceDay } = require('../server/live-sites-public-store');
+  const { createPublicStoreReader } = require('../server/live-sites-feed');
+  for (const d of ['2026-12-15', '2026-12-14', '2026-12-13']) await advanceDay({ universeDir: directory, day: d });
+  const reader = createPublicStoreReader({ universeDir: directory });
+  t.after(() => reader.close());
+  const backed = createLiveSitesFeed({ universeDir: directory, publicStore: reader });
+  const backedBody = await backed.query({ window: '2d', q: 'robotics', in: 'name' });
+  assert.deepEqual(backedBody.items.map(i => i.domain), expected);
+  assert.deepEqual(await collect(backed, { window: '2d', q: 'robotics', in: 'name', limit: '2' }), expected);
 });
 
 test('cursor paging is stable when rows are appended between page loads', async t => {

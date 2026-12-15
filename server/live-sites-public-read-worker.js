@@ -87,6 +87,12 @@ function toMs(observedAt) {
   const value = Date.parse(observedAt);
   return Number.isFinite(value) ? value : null;
 }
+/** Feed order across days: newest observedAt first, undated last (newest day first), then domain. */
+function compareWindowEntries(a, aDay, b, bDay) {
+  if (a.o !== b.o) { if (a.o === null) return 1; if (b.o === null) return -1; return b.o - a.o; }
+  if (aDay !== bDay) return bDay.localeCompare(aDay);
+  return a.domain < b.domain ? -1 : a.domain > b.domain ? 1 : 0;
+}
 /** Feed order over { o: ms|null, domain }: newest first, undated last, then domain. */
 function compareEntries(a, b) {
   if (a.o !== b.o) { if (a.o === null) return 1; if (b.o === null) return -1; return b.o - a.o; }
@@ -335,12 +341,12 @@ async function resultFor(opened, view, q, exclude, onProgress = null, nameOnly =
   return shortSearchReady ? remember(results, key, result, MAX_RESULTS) : result;
 }
 
-/** Index of the first entry that sorts strictly after `key`. */
-function firstAfter(entries, key) {
+/** Index of the first entry (from `day`) that sorts strictly after `key` (from `cursorDay`). */
+function firstAfter(entries, day, key, cursorDay) {
   let low = 0, high = entries.length;
   while (low < high) {
     const middle = (low + high) >>> 1;
-    if (compareEntries(entries[middle], key) <= 0) low = middle + 1; else high = middle;
+    if (compareWindowEntries(entries[middle], day, key, cursorDay) <= 0) low = middle + 1; else high = middle;
   }
   return low;
 }
@@ -601,27 +607,39 @@ async function run({ universeDir, days, q = '', exclude = '', zone = '', cursor 
     const page = [], sourceStatus = [];
     let total = 0, more = false;
     const cursorKey = cursor ? { domain: cursor.k, o: cursor.o === null ? null : Number(cursor.o) } : null;
-    opened.forEach((value, index) => {
+    const cursorDay = cursor ? cursor.d : '';
+    const slots = opened.map((value, index) => {
       const { day } = value, { matches, zones } = result.days[index];
       sourceStatus.push({ day, sources: value.sources, freshness: freshnessFor(value, result.shortSearchReady) });
       total += zone ? (zones.get(zone) || 0) : matches.length;
-      if (more || (cursor && day > cursor.d)) return;
       const hydrate = value.memory ? null : value.db.prepare(`SELECT domain,zone,day,title,description,url,observed_at AS observedAt,${q && !nameOnly ? 'body' : 'NULL AS body'}
         FROM projection_rows WHERE rowid=?`);
-      for (let at = cursor && day === cursor.d ? firstAfter(matches, cursorKey) : 0; at < matches.length; at += 1) {
-        const entry = matches[at];
-        if (zone && entry.zone !== zone) continue;
-        if (page.length >= limit) { more = true; break; }
-        const row = value.memory
-          ? JSON.parse(entry.segment.public.toString('utf8', entry.segment.publicStart[entry.row], entry.segment.publicStart[entry.row + 1]))
-          : hydrate.get(entry.rid);
-        if (!row) continue;
-        const item = { domain: row.domain, zone: row.zone, day: row.day, title: row.title, description: row.description, url: row.url, observedAt: row.observedAt };
-        // Page text matters only when the query is not already in the name, title or description.
-        const snippet = !!q && !`${row.domain}\n${row.title}\n${row.description || ''}`.toLowerCase().includes(q);
-        page.push({ item, entry: value.memory && snippet ? entry : null, body: !value.memory && snippet ? row.body : null });
-      }
+      let at = cursorKey ? firstAfter(matches, day, cursorKey, cursorDay) : 0;
+      while (at < matches.length && zone && matches[at].zone !== zone) at += 1;
+      return { value, day, matches, hydrate, at };
     });
+    // K-way merge across days by observedAt descending so multi-day windows are
+    // strictly chronological from most recent to least recent.
+    while (true) {
+      let best = null;
+      for (const slot of slots) {
+        if (slot.at >= slot.matches.length) continue;
+        if (!best || compareWindowEntries(slot.matches[slot.at], slot.day, best.matches[best.at], best.day) < 0) best = slot;
+      }
+      if (!best) break;
+      if (page.length >= limit) { more = true; break; }
+      const entry = best.matches[best.at];
+      best.at += 1;
+      while (best.at < best.matches.length && zone && best.matches[best.at].zone !== zone) best.at += 1;
+      const row = best.value.memory
+        ? JSON.parse(entry.segment.public.toString('utf8', entry.segment.publicStart[entry.row], entry.segment.publicStart[entry.row + 1]))
+        : best.hydrate.get(entry.rid);
+      if (!row) continue;
+      const item = { domain: row.domain, zone: row.zone, day: row.day, title: row.title, description: row.description, url: row.url, observedAt: row.observedAt };
+      // Page text matters only when the query is not already in the name, title or description.
+      const snippet = !!q && !`${row.domain}\n${row.title}\n${row.description || ''}`.toLowerCase().includes(q);
+      page.push({ item, entry: best.value.memory && snippet ? entry : null, body: !best.value.memory && snippet ? row.body : null });
+    }
     const bodies = await readBodies(page.map(slot => slot.entry).filter(Boolean));
     const items = page.map(({ item, entry, body }) => {
       const text = entry ? bodies.get(entry) : body;

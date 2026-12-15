@@ -3534,7 +3534,7 @@ registerSaleWatchRoutes(app, {
     movementDir: process.env.DOMAINSCOUT_UNIVERSE_DIR || path.join(DATA_BASE_PATH, 'universe'),
     discoveryPath: SALE_WATCH_DISCOVERY_PATH,
     dataDir: DATA_BASE_PATH,
-  }, 20000, 'sale-watch-freshness', 'sale-watch.freshness')) : null),
+  }, 15000, 'sale-watch-freshness', 'sale-watch.freshness')) : null),
   waveSupervisorState: () => ({
     ...require('./sale-watch-wave-supervisor').waveSupervisorState(),
     admission: saleWatchWaveAdmissionState(),
