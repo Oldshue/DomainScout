@@ -36,7 +36,7 @@ const PROVIDER_TAPE = new Map();
 // and every REGISTRAR_DEFAULT_NAMESERVERS provider. Every other seller and
 // parking provider is 'resale marketplace or reseller'. Hosting and expiry
 // providers are known non-sale venues (noise).
-const REGISTRAR_DEFAULT_PARKING = Object.freeze(['Spaceship Parking', 'Dynadot Parking']);
+const REGISTRAR_DEFAULT_PARKING = Object.freeze(['Spaceship Parking', 'Dynadot Parking', 'Moniker', 'Moniker default']);
 for (const name of REGISTRAR_DEFAULT_PARKING) PROVIDER_TAPE.set(name.toLowerCase(), 'builder');
 function addProviders(list, tape) {
   for (const e of list || []) {

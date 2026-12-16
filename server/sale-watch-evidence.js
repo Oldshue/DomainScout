@@ -495,7 +495,7 @@ function assessSaleEntry(entry, { now = new Date(), previous = null, learnedPlat
   // HugeDomains purchase after delivery, and every DropCatch win. A name under
   // a year old there is its registrant's own catch moving to its DNS, not a
   // listing that sold (2026-11-30: 8 of 25 such departures, all 58-81 days old).
-  const accountDnsOrigin = priorNsPresent && entry.sellerNameservers.every(ns => /^ns[12]\.namebrightdns\.com$/.test(lowerHost(ns)));
+  const accountDnsOrigin = priorNsPresent && entry.sellerNameservers.every(ns => /^ns[1-4]\.namebrightdns\.com$/.test(lowerHost(ns)));
   const spaceshipOrigin = priorNsPresent && entry.sellerNameservers.every(ns => SPACESHIP_LISTING_HOST.test(lowerHost(ns)));
   const heldElsewhere = !!rdap.registrar && !rdap.error && !SPACESHIP_REGISTRAR.test(rdap.registrar);
   // A transfer still pending is not enough: the record must already sit at the

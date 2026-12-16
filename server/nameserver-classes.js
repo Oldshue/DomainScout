@@ -103,6 +103,10 @@ const REGISTRAR_DEFAULT_NAMESERVERS = Object.freeze([
   { provider: 'WebNIC default', nameserver: 'webnic.cc' },
   { provider: 'mijndomein default', nameserver: 'mijndomein.nl' },
   { provider: 'BigRock default', nameserver: 'bigrock.com' },
+  // Moniker is a registrar, not a resale marketplace: corporate portfolio moves
+  // off monikerdns.net (e.g. Nationwide Pet Insurance's 48-name transfer on
+  // 2026-12-15) are registrar moves, not aftermarket exits.
+  { provider: 'Moniker default', nameserver: 'monikerdns.net' },
 ]);
 
 const HOSTING_NAMESERVERS = Object.freeze([
@@ -279,7 +283,6 @@ const SELLER_NAMESERVERS = Object.freeze([
   { provider: 'BuyDomains', nameserver: 'ns.buydomains.com' },
   { provider: 'BuyDomains', nameserver: 'this-domain-for-sale.com' },
   { provider: 'PerfectDomain', nameserver: 'perfectdomain.com' },
-  { provider: 'Moniker', nameserver: 'monikerdns.net' },
   { provider: 'Juming', nameserver: 'juming.com' },
   // Sale inventory seen as the largest uncataloged nameserver destinations in
   // production's learned-platform table (2026-11-25); each is a marketplace,
@@ -592,6 +595,7 @@ const REGISTRAR_DNS_FAMILIES = Object.freeze([
   { suffixes: ['webnic.cc'], registrar: /web commerce communications|webnic/i },
   { suffixes: ['mijndomein.nl'], registrar: /mijndomein|metaregistrar/i },
   { suffixes: ['bigrock.com'], registrar: /bigrock|public ?domain ?registry|pdr ltd/i },
+  { suffixes: ['monikerdns.net'], registrar: /moniker/i },
 ]);
 
 /**
