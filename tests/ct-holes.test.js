@@ -147,6 +147,34 @@ test('only what exceeds the replay limit is given up, and it is counted and said
   await d.stop();
 });
 
+test('a zero-loss skip fully queued for replay is reported as a catch-up note, not degraded', async t => {
+  const dirs = await tmp(t, { 'id-a': { name: 'Log A', api: 'rfc6962', url: 'https://a.test/', position: 0, treeSize: 0, updatedAt: new Date(NOW).toISOString() } });
+  const log = pagedLog({ size: 5000 });
+  const d = make(dirs, { clientFactory: () => log.client, config: { batch: 64, maxLag: 1000, maxHoleEntries: 10000 } });
+  const tail = d.newTail({ id: 'id-a', name: 'Log A', api: 'rfc6962', url: 'https://a.test/' });
+  d.tails.set('id-a', tail);
+  await d.stepTail(tail);
+  assert.deepEqual([tail.position, tail.skipped, tail.queuedForReplay, tail.lost], [5000, 5000, 5000, 0]);
+  await fs.mkdir(path.dirname(ct.ctPaths(dirs.dataDir).health), { recursive: true });
+  await d.writeHealth();
+  const read = await ct.readCtHealth({ dataDir: dirs.dataDir, env: { DOMAINSCOUT_UNIVERSE_PULL_ENABLED: '1' }, now: () => NOW });
+  assert.notEqual(read.status, 'degraded');
+  assert.equal(read.alerts.length, 0);
+  assert.ok(read.catchUpNotes.some(a => /Log A fell 5000 entries behind; 5000 are queued for replay/.test(a)));
+  assert.notEqual(ct.publicLiveLine(read, NOW).status, 'degraded');
+  // Once past boot catch-up grace (and health refreshed), status is ok / live — never degraded.
+  const later = NOW + 35 * 60 * 1000;
+  const healthFile = ct.ctPaths(dirs.dataDir).health;
+  const raw = JSON.parse(await fs.readFile(healthFile, 'utf8'));
+  raw.updatedAt = new Date(later).toISOString();
+  await fs.writeFile(healthFile, JSON.stringify(raw));
+  const afterGrace = await ct.readCtHealth({ dataDir: dirs.dataDir, env: { DOMAINSCOUT_UNIVERSE_PULL_ENABLED: '1' }, now: () => later });
+  assert.equal(afterGrace.status, 'ok');
+  assert.equal(afterGrace.alerts.length, 0);
+  assert.equal(ct.publicLiveLine(afterGrace, later).status, 'live');
+  await d.stop();
+});
+
 test('a short backlog that is not shrinking is read, not set aside', async t => {
   const dirs = await tmp(t);
   let now = NOW;

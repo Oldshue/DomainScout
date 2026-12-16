@@ -158,7 +158,7 @@ async function readJsonSafe(file) {
 
 const CT_JOURNAL = 'ct-launches.jsonl';
 
-function createPublicStoreReader({ universeDir, deadlineMs = 12_000, stuckMs = 180_000, maxQueue = 32, workerPath = PUBLIC_STORE_WORKER, memoryDays = null, memoryRows = null } = {}) {
+function createPublicStoreReader({ universeDir, deadlineMs = 25_000, stuckMs = 180_000, maxQueue = 32, workerPath = PUBLIC_STORE_WORKER, memoryDays = null, memoryRows = null } = {}) {
   let child = null, nextId = 1, active = null, warmDays = null, heardAt = Date.now();
   const queue = [], coalesced = new Map();
   const spawn = () => {
