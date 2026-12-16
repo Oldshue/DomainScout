@@ -9315,8 +9315,22 @@ function migrationPendingReply(err, res) {
 
 cron.schedule('15 5 * * *', () => {
   if (!RECON_ENABLED) return;
-  Promise.resolve().then(() => runDailyUniversePass(getSaleWatchReconDb(), { dir: SALE_WATCH_RECON_UNIVERSE_DIR }))
-    .then(summary => {
+  // Run in an isolated child process (server/db-jobs.js) so chunked SQLite
+  // write transactions and busy_timeout waits on sale_watch.db never stall the
+  // main Express event loop or time out /api/public/live-sites.
+  Promise.resolve(afterSaleWatchMigration('daily pass', () => require('./db-jobs').runDbJob('sale-watch-daily-universe-pass', {
+    args: {
+      saleWatchDbPath: path.join(DATA_BASE_PATH, 'sale_watch.db'),
+      universeDir: SALE_WATCH_RECON_UNIVERSE_DIR,
+    },
+    timeoutMs: 2 * 60 * 60_000,
+  })))
+    .then(done => {
+      if (!done || !done.ok) {
+        console.warn('[SaleWatchRecon] daily pass failed:', done?.error || 'unknown error');
+        return;
+      }
+      const summary = done.result || {};
       console.log(`[SaleWatchRecon] daily pass: ${summary.ran ? `day ${summary.day} (${summary.exits || 0} exits, ${summary.entries || 0} entries)` : `skipped (${summary.reason})`}`);
     })
     .catch(err => console.warn('[SaleWatchRecon] daily pass failed:', err.message));
@@ -11052,8 +11066,20 @@ app.listen(PORT, () => {
 
   setTimeout(() => {
     if (!RECON_ENABLED) return;
-    Promise.resolve(afterSaleWatchMigration('startup pass', () => runDailyUniversePass(getSaleWatchReconDb(), { dir: SALE_WATCH_RECON_UNIVERSE_DIR })))
-      .then(summary => {
+    // Off the main Express thread so startup universe diffs never freeze /live.
+    Promise.resolve(afterSaleWatchMigration('startup pass', () => require('./db-jobs').runDbJob('sale-watch-daily-universe-pass', {
+      args: {
+        saleWatchDbPath: path.join(DATA_BASE_PATH, 'sale_watch.db'),
+        universeDir: SALE_WATCH_RECON_UNIVERSE_DIR,
+      },
+      timeoutMs: 2 * 60 * 60_000,
+    })))
+      .then(done => {
+        if (!done || !done.ok) {
+          console.warn('[SaleWatchRecon] startup pass failed:', done?.error || 'unknown error');
+          return;
+        }
+        const summary = done.result || {};
         console.log(`[SaleWatchRecon] startup pass: ${summary.ran ? `day ${summary.day} (${summary.exits || 0} exits, ${summary.entries || 0} entries)` : `skipped (${summary.reason})`}`);
       })
       .catch(err => console.warn('[SaleWatchRecon] startup pass failed:', err.message));
@@ -11065,27 +11091,32 @@ app.listen(PORT, () => {
   }, 240_000);
 
   // Re-scores the trailing 30 days of stored evidence once per adjudicator
-  // version change (see server/sale-watch-evidence.js VERSION) so pages that
-  // pre-filter on the STORED classification reflect the current rules
-  // without waiting for each candidate's next ladder probe.
+  // version change (see server/sale-watch-evidence.js VERSION). Isolated in
+  // db-jobs.js so sale_watch.db write locks never block the main HTTP thread.
   setTimeout(() => {
     if (!RECON_ENABLED) return;
-    Promise.resolve(afterSaleWatchMigration('reassess', () => {
-      const summary = ensureAssessmentVersion(getSaleWatchReconDb());
-      console.log(`[SaleWatchRecon] reassess: ${JSON.stringify(summary)}`);
-    })).catch(err => console.warn('[SaleWatchRecon] reassess failed:', err.message));
+    Promise.resolve(afterSaleWatchMigration('reassess', () => require('./db-jobs').runDbJob('sale-watch-reassess', {
+      args: { saleWatchDbPath: path.join(DATA_BASE_PATH, 'sale_watch.db') },
+      timeoutMs: 60 * 60_000,
+    })))
+      .then(done => (done && done.ok
+        ? console.log(`[SaleWatchRecon] reassess: ${JSON.stringify(done.result)}`)
+        : console.warn('[SaleWatchRecon] reassess failed:', done?.error || 'unknown error')))
+      .catch(err => console.warn('[SaleWatchRecon] reassess failed:', err.message));
   }, 250_000);
 
   // Deliverable 4: backfill 2026-09-17 through today under the current
   // intake rules (platform/expiry exclusion, learned-platform thresholds),
-  // once per INTAKE_RULES_VERSION change. Guarded exactly like the
-  // adjudicator reassess above -- a no-op once already run for this version.
+  // once per INTAKE_RULES_VERSION change. Isolated in db-jobs.js off the HTTP thread.
   setTimeout(() => {
     if (!RECON_ENABLED) return;
-    Promise.resolve(afterSaleWatchMigration('intake backfill', () => ensureIntakeBackfill(getSaleWatchReconDb(), {})))
-      .then(summary => {
-        console.log(`[SaleWatchRecon] intake backfill: ${JSON.stringify(summary)}`);
-      })
+    Promise.resolve(afterSaleWatchMigration('intake backfill', () => require('./db-jobs').runDbJob('sale-watch-intake-backfill', {
+      args: { saleWatchDbPath: path.join(DATA_BASE_PATH, 'sale_watch.db') },
+      timeoutMs: 60 * 60_000,
+    })))
+      .then(done => (done && done.ok
+        ? console.log(`[SaleWatchRecon] intake backfill: ${JSON.stringify(done.result)}`)
+        : console.warn('[SaleWatchRecon] intake backfill failed:', done?.error || 'unknown error')))
       .catch(err => console.warn('[SaleWatchRecon] intake backfill failed:', err.message));
   }, 260_000);
 
