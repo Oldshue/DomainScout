@@ -376,12 +376,19 @@ function startTldAccuracyWorkerProcess(reason = 'startup') {
   const active = readActiveTldAccuracyLock();
   if (active) return { ok: false, running: true, pid: active.pid, startedAt: active.startedAt, reason: active.reason };
 
+  const tldsWorkerHeapMb = Math.max(384, parseInt(process.env.DOMAINSCOUT_TLDS_WORKER_HEAP_MB || '768', 10) || 768);
+  const tldsWorkerNodeOptions = [
+    String(process.env.NODE_OPTIONS || '').replace(/--max-old-space-size=\d+/g, '').replace(/--expose-gc\b/g, '').trim(),
+    `--max-old-space-size=${tldsWorkerHeapMb}`,
+    '--expose-gc',
+  ].filter(Boolean).join(' ');
   const launch = buildMaintenanceLaunch(process.execPath, [path.join(__dirname, 'tlds-worker.js')]);
 
   const child = spawn(launch.command, launch.args, {
     cwd: path.join(__dirname, '..'),
     env: {
       ...process.env,
+      NODE_OPTIONS: tldsWorkerNodeOptions,
       DOMAINSCOUT_SKIP_DB_MAINTENANCE: '1',
       TLDS_WORKER_SCOPE: process.env.TLDS_WORKER_SCOPE || 'auction',
     },

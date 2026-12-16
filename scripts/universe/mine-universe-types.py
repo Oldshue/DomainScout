@@ -81,29 +81,43 @@ for line in open(f"{S}/tape/adds.tsv"):
     if not ok.fullmatch(lab) or lab.startswith("xn--"): continue
     labels[lab].add(tld); window[tld] = ws
 print("universe adds", total, "labels", len(labels), file=sys.stderr)
+# Compute candidate 9-char substrings from the current tape BEFORE scanning reference
+# tapes so reference labels can be streamed one day at a time instead of buffered in RAM.
+subc = collections.Counter()
+for lab in labels:
+    if len(lab) < 9: continue
+    for ss in set(lab[i:i+9] for i in range(0, len(lab) - 8)): subc[ss] += 1
+cand = sorted([ss for ss, c in subc.items() if c >= 6 and not re.search(r"(.)\1\1", ss)], key=lambda x: -subc[x])[:4000]
+cs = set(cand)
 # ---- reference: prior universe tapes (tape-ref/*.tsv, label\ttld\twindow) if present, else WhoisDS prior 28 days ----
-ref = collections.Counter(); ref_labels = 0
+ref = collections.Counter(); refsub = collections.Counter(); ref_labels = 0
+def _ingest_ref_day(seen):
+    global ref_labels
+    ref_labels += len(seen)
+    for lab in seen:
+        ks, _ = kinds_of(lab)
+        for k in ks: ref[k] += 1
+        if cs and len(lab) >= 9:
+            for ss in set(lab[i:i+9] for i in range(0, len(lab) - 8)):
+                if ss in cs: refsub[ss] += 1
 for rf in sorted(glob.glob(f"{S}/tape-ref/*.tsv")):
     seen = set()
     for l in open(rf):
         lab = l.split("\t")[0]
         if ok.fullmatch(lab) and lab not in seen: seen.add(lab)
-    ref_labels += len(seen); REF_LABELS.extend(seen)
-    for lab in seen:
-        ks, _ = kinds_of(lab)
-        for k in ks: ref[k] += 1
+    _ingest_ref_day(seen)
+    seen.clear()
 for z in ([] if ref_labels else sorted(glob.glob(f"{S}/../../4ac022e1-dfcf-443c-bba5-d3087db576b5/scratchpad/nrd/*.zip") + glob.glob(f"{S}/nrd-ref/*.zip"))[-29:-1]):
     seen = set()
     with zipfile.ZipFile(z) as zf:
         for n in zf.namelist():
-            for l in zf.open(n).read().decode("utf-8", "ignore").split("\n"):
-                d = l.strip().lower(); lab = d.partition(".")[0]
-                if not ok.fullmatch(lab) or lab in seen: continue
-                seen.add(lab)
-    ref_labels += len(seen); REF_LABELS.extend(seen)
-    for lab in seen:
-        ks, _ = kinds_of(lab)
-        for k in ks: ref[k] += 1
+            with zf.open(n) as f:
+                for raw in f:
+                    d = raw.decode("utf-8", "ignore").strip().lower(); lab = d.partition(".")[0]
+                    if not ok.fullmatch(lab) or lab in seen: continue
+                    seen.add(lab)
+    _ingest_ref_day(seen)
+    seen.clear()
 print("reference labels", ref_labels, file=sys.stderr)
 # ---- types over the universe ----
 T = collections.defaultdict(lambda: {"n": 0, "labels": [], "zones": collections.Counter(), "kits": 0})
@@ -138,17 +152,6 @@ for k, t in T.items():
     score = kindw * math.log(1 + n) * min(accel, 8) * (1 - conc) * (0.25 if conc > 0.5 else 1) * (0.15 if junk else 1) * (1 - 0.6 * hyph) * (1 - 0.6 * digits)
     rows.append({"type": k, "count": n, "sharePer1000": round(share, 2), "refSharePer1000": round(rshare, 2), "accel": round(accel, 2), "distinctZones": len(t["zones"]), "topZones": t["zones"].most_common(6), "productZoneShare": round(pshare, 2), "kitLabels": t["kits"], "rootConcentration": round(conc, 2), "dominantSubstring": topsub, "junkFlag": junk, "hyphenShare": round(hyph, 2), "digitShare": round(digits, 2), "examples": sorted(labs)[:24], "score": round(score, 2)})
 rows.sort(key=lambda x: -x["score"])
-subc = collections.Counter()
-for lab in labels:
-    if len(lab) < 9: continue
-    for ss in set(lab[i:i+9] for i in range(0, len(lab) - 8)): subc[ss] += 1
-cand = sorted([ss for ss, c in subc.items() if c >= 6 and not re.search(r"(.)\1\1", ss)], key=lambda x: -subc[x])[:4000]
-cs = set(cand)
-refsub = collections.Counter()
-for z in ref_label_iter():
-    if len(z) < 9: continue
-    for ss in set(z[i:i+9] for i in range(0, len(z) - 8)):
-        if ss in cs: refsub[ss] += 1
 BIGWORDS = [w for w in words if len(w) >= 9]
 def dictish(ss):
     if ss in words: return True

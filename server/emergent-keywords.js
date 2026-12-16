@@ -703,7 +703,8 @@ function createEmergentKeywords(options = {}) {
     if (building) return building;
     building = new Promise(resolve => {
       const startedAt = new Date().toISOString();
-      const child = child_process.fork(__filename, ['--build', universeDir], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'], execArgv: ['--max-old-space-size=3072'] });
+      const emergentHeapMb = Math.max(512, parseInt(process.env.DOMAINSCOUT_EMERGENT_KEYWORDS_HEAP_MB || '1536', 10) || 1536);
+      const child = child_process.fork(__filename, ['--build', universeDir], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'], execArgv: [`--max-old-space-size=${emergentHeapMb}`] });
       let result = null;
       child.on('message', message => { result = message; });
       child.on('error', error => { result = { ok: false, error: error.message }; });

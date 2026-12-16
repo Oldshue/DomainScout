@@ -52,8 +52,11 @@ function spawnRunner({ env, spawnImpl, timeoutMs, universeDir, dataDir }) {
     let child;
     let pausing = false;
     try {
+      const workerHeapMb = Math.max(384, parseInt(env.DOMAINSCOUT_LIVE_SITES_WORKER_HEAP_MB || '768', 10) || 768);
+      const cleanedOpts = String(env.NODE_OPTIONS || '').replace(/--max-old-space-size=\d+/g, '').trim();
+      const workerNodeOptions = `${cleanedOpts ? `${cleanedOpts} ` : ''}--max-old-space-size=${workerHeapMb}`;
       child = spawnImpl(process.execPath, [path.join(__dirname, 'live-sites-worker.js'), day, ...(force ? ['--force'] : []), ...(retryErrors && !force ? ['--retry-errors'] : [])], {
-        env: { ...env, DOMAINSCOUT_UNIVERSE_DIR: universeDir, DOMAINSCOUT_DATA_DIR: dataDir },
+        env: { ...env, NODE_OPTIONS: workerNodeOptions, DOMAINSCOUT_UNIVERSE_DIR: universeDir, DOMAINSCOUT_DATA_DIR: dataDir },
         stdio: ['ignore', 'inherit', 'inherit'],
       });
     } catch (error) {
