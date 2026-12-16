@@ -2111,7 +2111,9 @@ async function readCtHealth({ dataDir, env = process.env, now = Date.now, superv
     const skippedAt = Date.parse(entry.lastSkippedAt || '');
     if (entry.lost && !(now() - skippedAt > DAY_MS)) alerts.push(`CT log ${entry.name} lost ${entry.lost} entries (behind by more than the replay limit)`);
     if (entry.skipped && !(now() - skippedAt > 3600000)) {
-      alerts.push(entry.queuedForReplay === undefined
+      const fullyQueuedForReplay = !entry.lost && entry.queuedForReplay !== undefined && Number(entry.queuedForReplay) >= Number(entry.skipped);
+      const target = fullyQueuedForReplay ? catchUpNotes : alerts;
+      target.push(entry.queuedForReplay === undefined
         ? `CT log ${entry.name} skipped ${entry.skipped} entries to stay near-live`
         : `CT log ${entry.name} fell ${entry.skipped} entries behind; ${entry.queuedForReplay} are queued for replay`);
     }
