@@ -85,8 +85,15 @@ test('a batch gives the same launches and the same stored evidence as one domain
 
   const batched = make(await tmp(t));
   await batched.refreshIndex();
-  // With the in-memory filter of recent names switched on (built two rows a page).
-  await batched.store.buildRecentFilter({ pageRows: 2 });
+  // The filter build yields inside one SQLite page instead of holding the HTTP
+  // thread for the entire hashing pass.
+  let filterPauses = 0;
+  await batched.store.buildRecentFilter({
+    pageRows: 100,
+    maxSliceRows: 7,
+    pause: async () => { filterPauses += 1; },
+  });
+  assert.ok(filterPauses >= 5, `filter build yielded ${filterPauses} times inside the page`);
   assert.deepEqual(batched.store.recentFilter(), { ready: true, added: 80 }, '40 names at import, 40 again from the walk');
   assert.equal(batched.store.recentOf('never-registered.com'), null);
   assert.deepEqual(batched.store.recentOf('recent7.com'), { day: '2026-10-25', kind: 'added' });
