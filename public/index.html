@@ -66,6 +66,9 @@
       <div class="stream-tab sale-watch-tab" data-stream="_salewatch" onclick="app.setStream('_salewatch')">
         <span class="tab-icon" aria-hidden="true">◉</span> Sale Watch
       </div>
+      <div class="stream-tab sale-trends-tab" data-stream="_sale_trends" onclick="app.setStream('_sale_trends')">
+        <span class="tab-icon" aria-hidden="true">↗</span> Sale Trends
+      </div>
       <div class="stream-tab" data-stream="_mynames" onclick="app.setStream('_mynames')">
         <span class="tab-icon" aria-hidden="true">◎</span> My names
       </div>
@@ -485,6 +488,7 @@
           <div>
             <h2 id="sale-watch-title" tabindex="-1">Sale Watch</h2>
             <p id="sale-watch-subtitle" class="sale-watch-subtitle">Past 90 days: loading…</p>
+            <button class="sale-trends-inline-link" type="button" onclick="app.setStream('_sale_trends')">View keyword trends →</button>
           </div>
         </header>
         <div class="sale-watch-toolbar">
@@ -500,6 +504,21 @@
           <strong>Why a name is listed</strong>
           <p>It was listed for sale at a marketplace and left for nameservers its seller does not run (a DNS or hosting provider, or private nameservers), or it left a seller or parking nameserver and a built site now runs on it. These are sales nobody reported, listed the day after they happen. Not listed: an expiry, a name that went back to its registrar's default nameservers, a move to another marketplace, and one owner moving a batch. Open Evidence on a row to see what was observed. Prices are not public.</p>
         </aside>
+      </section>
+
+      <section id="sale-trends-panel" class="sale-trends-panel" style="display:none" aria-labelledby="sale-trends-title">
+        <header class="sale-trends-hero">
+          <div><p class="sale-watch-eyebrow">Seller departures · equal-window comparison</p><h2 id="sale-trends-title" tabindex="-1">Sale Watch Trends</h2></div>
+          <p id="sale-trends-coverage" class="sale-trends-coverage" role="status">Loading indexed trends…</p>
+        </header>
+        <div class="sale-trends-toolbar" aria-label="Sale trends controls">
+          <div class="sale-trends-pills" role="group" aria-label="Window"><button type="button" data-sale-trends-days="7" onclick="app.setSaleTrendsDays(7)">7d</button><button type="button" data-sale-trends-days="14" onclick="app.setSaleTrendsDays(14)">14d</button><button type="button" data-sale-trends-days="30" onclick="app.setSaleTrendsDays(30)">30d</button></div>
+          <div class="sale-trends-pills" role="group" aria-label="Scope"><button type="button" data-sale-trends-scope="all" onclick="app.setSaleTrendsScope('all')">All Sales</button><button type="button" data-sale-trends-scope="built" onclick="app.setSaleTrendsScope('built')">Buyer-Built Only</button></div>
+          <select id="sale-trends-tld" aria-label="Extension" onchange="app.setSaleTrendsTld(this.value)"><option value="">All</option><option value="com">.com</option><option value="ai">.ai</option><option value="io">.io</option></select>
+          <select id="sale-trends-sort" aria-label="Sort trends" onchange="app.setSaleTrendsSort(this.value)"><option value="score">Trend Score</option><option value="count">Most Sales</option><option value="built">Buyer-Built</option><option value="lift">Fastest Lift</option></select>
+          <input id="sale-trends-filter" type="search" placeholder="Filter keywords" aria-label="Filter keywords" oninput="app.filterSaleTrends(this.value)">
+        </div>
+        <div id="sale-trends-list" class="sale-trends-list" aria-live="polite"><div class="sale-trends-empty">Loading trends…</div></div>
       </section>
 
       <!-- ── My names Panel: new extensions of the owner's own labels ── -->
@@ -965,6 +984,7 @@
   <script src="/js/domainlab-daily.js"></script>
   <script src="/js/keywords.js"></script>
   <script src="/js/portfolio-radar.js"></script>
+  <script src="/js/sale-watch-trends.js"></script>
   <script src="/js/filter-bar.js"></script>
   <script src="/js/navigation-history.js"></script>
 </body>

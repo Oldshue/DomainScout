@@ -16,7 +16,7 @@
  }
  const filters=['stream','tld','q','searchMode','sortField','sortDir','sortExplicit','page','limit','minLength','maxLength','minAge','maxAge','maxPrice','minTlds','noNumbers','noHyphens','hasWayback','dnsAvailable','hasBids','hideSkipped','expiryToday','dateWindow','domainSuffix','takenInMode','takenInMatch'];
  let restoring=false,lastSearchAt=0,lastSearchName='',scrollTimer=null,activeModal=null,restorationVersion=0;
- function capture(){return {version:1,modal:activeModal,filters:Object.fromEntries(filters.map(k=>[k,state[k]])),takenInTlds:[...state.takenInTlds],view:views[state.stream]?.capture()||null,scrollY:window.scrollY,tableScroll:document.getElementById('table-wrap')?.scrollTop||0,panelScroll:Object.fromEntries(app._toolPanels.map(stream=>[stream,document.getElementById(({_research:'research-panel',_radar:'radar-panel',_lookup:'lookup-panel',_trending:'trending-panel',_tldgrowth:'tldgrowth-panel',_salewatch:'sale-watch-panel',_zoneintel:'zone-intelligence-panel',_domainlab:'domainlab-panel'})[stream])?.scrollTop||0]))};}
+ function capture(){return {version:1,modal:activeModal,filters:Object.fromEntries(filters.map(k=>[k,state[k]])),takenInTlds:[...state.takenInTlds],view:views[state.stream]?.capture()||null,scrollY:window.scrollY,tableScroll:document.getElementById('table-wrap')?.scrollTop||0,panelScroll:Object.fromEntries(app._toolPanels.map(stream=>[stream,document.getElementById(({_research:'research-panel',_radar:'radar-panel',_lookup:'lookup-panel',_trending:'trending-panel',_tldgrowth:'tldgrowth-panel',_salewatch:'sale-watch-panel',_sale_trends:'sale-trends-panel',_zoneintel:'zone-intelligence-panel',_domainlab:'domainlab-panel'})[stream])?.scrollTop||0]))};}
  function signature(s){return JSON.stringify([s.filters,s.takenInTlds,s.view,s.modal]);}
  function saveCurrent(){const old=history.state?.domainScout;if(!old||restoring)return;history.replaceState({...history.state,domainScout:{...capture(),entryId:old.entryId,previousStream:old.previousStream,previousView:old.previousView}},'');}
  function saveScroll(){const h=history.state?.domainScout;if(!h)return;history.replaceState({...history.state,domainScout:{...h,panelScroll:capture().panelScroll,scrollY:window.scrollY,tableScroll:document.getElementById('table-wrap')?.scrollTop||0}},'');}
@@ -39,7 +39,7 @@
    else {app._hideAllToolPanels();await app.loadDomains();}
    if(version!==restorationVersion)return true;
    if(snapshot.modal){if(snapshot.modal.domain)state.domainMap[snapshot.modal.args[0]]=snapshot.modal.domain;await app[snapshot.modal.method](...snapshot.modal.args);}
-   window.scrollTo(0,snapshot.scrollY||0);const table=document.getElementById('table-wrap');if(table)table.scrollTop=snapshot.tableScroll||0;for(const [stream,y] of Object.entries(snapshot.panelScroll||{})){const panel=document.getElementById(({_research:'research-panel',_radar:'radar-panel',_lookup:'lookup-panel',_trending:'trending-panel',_tldgrowth:'tldgrowth-panel',_salewatch:'sale-watch-panel',_zoneintel:'zone-intelligence-panel',_domainlab:'domainlab-panel'})[stream]);if(panel)panel.scrollTop=y;}
+   window.scrollTo(0,snapshot.scrollY||0);const table=document.getElementById('table-wrap');if(table)table.scrollTop=snapshot.tableScroll||0;for(const [stream,y] of Object.entries(snapshot.panelScroll||{})){const panel=document.getElementById(({_research:'research-panel',_radar:'radar-panel',_lookup:'lookup-panel',_trending:'trending-panel',_tldgrowth:'tldgrowth-panel',_salewatch:'sale-watch-panel',_sale_trends:'sale-trends-panel',_zoneintel:'zone-intelligence-panel',_domainlab:'domainlab-panel'})[stream]);if(panel)panel.scrollTop=y;}
    return true;
   }finally{if(version===restorationVersion){restoring=false;app._restoringFromUrl=false;saveCurrent();}}
  }};
@@ -65,7 +65,7 @@
  window.addEventListener('pagehide',saveCurrent);
  window.addEventListener('beforeunload',saveCurrent);
  window.addEventListener('scroll',scheduleScroll,{passive:true});
- for(const id of ['research-panel','radar-panel','lookup-panel','trending-panel','tldgrowth-panel','sale-watch-panel','zone-intelligence-panel','domainlab-panel'])document.getElementById(id)?.addEventListener('scroll',scheduleScroll,{passive:true});
+ for(const id of ['research-panel','radar-panel','lookup-panel','trending-panel','tldgrowth-panel','sale-watch-panel','sale-trends-panel','zone-intelligence-panel','domainlab-panel'])document.getElementById(id)?.addEventListener('scroll',scheduleScroll,{passive:true});
  document.getElementById('table-wrap')?.addEventListener('scroll',scheduleScroll,{passive:true});
  document.addEventListener('DOMContentLoaded',()=>{if(!history.state?.domainScout)record(null,true);});
 })();

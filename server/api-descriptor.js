@@ -341,6 +341,19 @@ const ENDPOINTS = [
     response: 'JSON forensic evidence record for that domain, or 404 if not stored.',
   },
   {
+    path: '/api/sale-watch/trends',
+    summary: 'Trending exact label words in clean Sale Watch seller departures, with an equal prior-window baseline and buyer-built confirmations.',
+    params: [
+      { name: 'days', type: 'integer', required: false, description: '7, 14, or 30. Default 30.' },
+      { name: 'scope', type: 'string', required: false, description: 'all or built. Default all; every row still reports both salesCount and builtCount.' },
+      { name: 'tld', type: 'string', required: false, description: 'Optional bare extension such as com, ai, or io.' },
+      { name: 'q', type: 'string', required: false, description: 'Optional keyword substring filter.' },
+      { name: 'sort', type: 'string', required: false, description: 'score, count, built, or lift. Default score.' },
+      { name: 'limit', type: 'integer', required: false, description: 'Rows to return, 1-200. Default 50.' },
+    ],
+    response: 'JSON { keywords: [{ keyword, score, salesCount, builtCount, currentCount, priorCount, delta, liftRatio, isNew, tldBreakdown, examples }], meta: { windowDays, currentWindow, priorWindow, latestIndexedDay, indexedRowsInWindow, excludedLowQualityTldRows, coverage } }.',
+  },
+  {
     path: '/api/sale-watch/trend/rising',
     summary: 'Precomputed rising words in sold domains across the Sale Watch ledger (last 7 days vs prior 21 days).',
     params: [],
@@ -669,6 +682,7 @@ const ASKS = {
   "/api/sale-watch/daily/trends": "Breakout keywords, prefix/suffix roots, themes, and recent hand-reg aftermarket sales from the fast in-memory Sale Watch snapshot. Example: window=30&tape=aftermarket&soldOnly=1&tld=com",
   "/api/sale-watch/daily": "Fast in-memory daily feed of recent DNS-detected aftermarket sales with original registration dates, buyer site copy, and segmented words. Example: window=14&tape=aftermarket",
   "/api/sale-watch/daily/evidence": "Full stored DNS, RDAP, and buyer-site evidence for one domain in the Sale Watch feed.",
+  "/api/sale-watch/trends": "Keywords trending in seller departures and likely aftermarket sales over 7, 14 or 30 days, compared with the prior equal window.",
   "/api/sale-watch/trend/rising": "Keywords rising fastest in sold domains over the last 7 days versus the prior 21 days.",
   "/api/sale-watch/trend": "90-day daily sold and lead count history for one exact keyword in Sale Watch. Example: q=compute",
   "/api/sale-watch/freshness": "Whether the sold-names data is current.",
