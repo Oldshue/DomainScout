@@ -400,7 +400,7 @@ const app = {
   renderInventoryStatus(health, running = false) {
     const el = document.getElementById('inventory-status');
     if (!el) return;
-    if (!['godaddy-auction', 'godaddy-closeout', 'namecheap-auction', 'dynadot-auction'].includes(state.stream)) {
+    if (!['godaddy-auction', 'godaddy-closeout', 'namecheap-auction', 'dynadot-auction', 'dropcatch-auction', 'pending-delete-drops'].includes(state.stream)) {
       el.style.display = 'none';
       return;
     }
@@ -423,13 +423,19 @@ const app = {
   },
 
   async monitorGoDaddyInventory() {
-    if (!['godaddy-auction', 'godaddy-closeout', 'namecheap-auction', 'dynadot-auction'].includes(state.stream)) {
+    if (!['godaddy-auction', 'godaddy-closeout', 'namecheap-auction', 'dynadot-auction', 'dropcatch-auction', 'pending-delete-drops'].includes(state.stream)) {
       this.renderInventoryStatus(null, false);
       return;
     }
     try {
-      if (state.stream === 'namecheap-auction' || state.stream === 'dynadot-auction') {
-        const inventoryPath = state.stream === 'dynadot-auction' ? '/api/dynadot-inventory' : '/api/namecheap-inventory';
+      const PROVIDER_INVENTORY_PATHS = {
+        'namecheap-auction': '/api/namecheap-inventory',
+        'dynadot-auction': '/api/dynadot-inventory',
+        'dropcatch-auction': '/api/dropcatch-inventory',
+        'pending-delete-drops': '/api/pending-delete-inventory',
+      };
+      if (PROVIDER_INVENTORY_PATHS[state.stream]) {
+        const inventoryPath = PROVIDER_INVENTORY_PATHS[state.stream];
         const { resp, data } = await fetchJsonWithDeadline(`${API}${inventoryPath}`, {
           timeoutMs: 15_000,
         });
@@ -677,7 +683,7 @@ const app = {
   },
 
   isActiveAuctionView() {
-    return ['godaddy-auction', 'namecheap-auction', 'dynadot-auction'].includes(state.stream);
+    return ['godaddy-auction', 'namecheap-auction', 'dynadot-auction', 'dropcatch-auction', 'pending-delete-drops'].includes(state.stream);
   },
 
   expiredAvailableAt(domain) {
@@ -990,7 +996,7 @@ const app = {
 
   expiringAt(domain) {
     if (!domain) return null;
-    if (['godaddy-auction', 'namecheap-auction', 'dynadot-auction'].includes(domain.stream)) {
+    if (['godaddy-auction', 'namecheap-auction', 'dynadot-auction', 'dropcatch-auction', 'pending-delete-drops'].includes(domain.stream)) {
       return domain.auction_end || null;
     }
     if (domain.stream === 'pending-delete') {
@@ -1966,7 +1972,7 @@ const app = {
     // Skip server-side COUNT on page 2+ — total doesn't change while paginating.
     // Auction streams age out continuously, so do not trust a cached total there.
     const auctionEndSort = state.sortField === 'auction_end' && state.sortDir === 'ASC';
-    const activeAuctionView = ['godaddy-auction', 'namecheap-auction', 'dynadot-auction'].includes(state.stream);
+    const activeAuctionView = ['godaddy-auction', 'namecheap-auction', 'dynadot-auction', 'dropcatch-auction', 'pending-delete-drops'].includes(state.stream);
     const liveVirtualView = state.stream && state.stream.startsWith('_expired');
     const canUseKnownTotal = !auctionEndSort && !activeAuctionView && !liveVirtualView;
     // Never feed a CAPPED total back as knownTotal: it is a floor, not the real count, and
@@ -2232,12 +2238,14 @@ const app = {
       state.streamCounts['_saved'] = data.saved;
       state.streamCounts['_unseen'] = data.unseen;
       this.setTabCount(document.getElementById('count-all'), data.total);
+      this.setTabCount(document.getElementById('count-pending-delete-drops'), (streamMap['pending-delete-drops'] || 0));
       this.setTabCount(document.getElementById('count-pending-delete'), (streamMap['pending-delete'] || 0));
       this.setTabCount(document.getElementById('count-just-dropped'), (streamMap['just-dropped'] || 0));
       this.setTabCount(document.getElementById('count-godaddy-auction'), (streamMap['godaddy-auction'] || 0));
       this.setTabCount(document.getElementById('count-godaddy-closeout'), (streamMap['godaddy-closeout'] || 0));
       const premEl = document.getElementById('count-godaddy-premium');
       if (premEl) premEl.textContent = (streamMap['godaddy-premium'] || 0).toLocaleString();
+      this.setTabCount(document.getElementById('count-dropcatch-auction'), (streamMap['dropcatch-auction'] || 0));
       this.setTabCount(document.getElementById('count-namecheap-auction'), (streamMap['namecheap-auction'] || 0));
       this.setTabCount(document.getElementById('count-dynadot-auction'), (streamMap['dynadot-auction'] || 0));
       // The Dynadot board tab appears once its complete board is being published.
@@ -2530,11 +2538,13 @@ const app = {
     const streamBadge = (state.stream && state.stream.startsWith('_expired') && d.registration_available === 1)
       ? `<span class="badge badge-dropped">Available</span>`
       : ({
+      'pending-delete-drops': `<span class="badge badge-pending">Expiring PD</span>`,
       'pending-delete':    `<span class="badge badge-pending">Pending</span>`,
       'just-dropped':      `<span class="badge badge-dropped">Dropped</span>`,
       'godaddy-auction':   `<span class="badge badge-auction">GoDaddy</span>`,
       'godaddy-closeout':  `<span class="badge badge-closeout">Closeout</span>`,
       'godaddy-premium':   `<span class="badge badge-premium">Premium</span>`,
+      'dropcatch-auction': `<span class="badge badge-auction">DropCatch</span>`,
       'namecheap-auction': `<span class="badge badge-auction">Namecheap</span>`,
       'dynadot-auction': `<span class="badge badge-auction">Dynadot</span>`,
       'marketplace':       `<span class="badge badge-market">Market</span>`,
@@ -2580,7 +2590,7 @@ const app = {
         const daysLeft = Math.floor(msLeft / 86400000);
         const dateStr = exp.toLocaleDateString([], { month: 'short', day: 'numeric', year: '2-digit' });
         const timeStr = exp.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-        const titlePrefix = ['godaddy-auction', 'namecheap-auction', 'dynadot-auction'].includes(d.stream)
+        const titlePrefix = ['godaddy-auction', 'namecheap-auction', 'dynadot-auction', 'dropcatch-auction'].includes(d.stream)
           ? 'Auction closes'
           : 'Registry expiry/drop';
         if (daysLeft <= 7) {
@@ -2901,13 +2911,15 @@ const app = {
     // Header
     document.getElementById('modal-domain-name').textContent = d.domain;
     const streamLabels = {
+      'pending-delete-drops': 'Expiring PD',
       'pending-delete': 'Pending', 'just-dropped': 'Dropped',
-      'godaddy-auction': 'GoDaddy', 'godaddy-closeout': 'Closeout', 'godaddy-premium': 'Premium', 'namecheap-auction': 'Namecheap', 'dynadot-auction': 'Dynadot',
+      'godaddy-auction': 'GoDaddy', 'godaddy-closeout': 'Closeout', 'godaddy-premium': 'Premium', 'dropcatch-auction': 'DropCatch', 'namecheap-auction': 'Namecheap', 'dynadot-auction': 'Dynadot',
       'marketplace': 'Market', 'discovered': 'Tracked',
     };
     const badgeClasses = {
+      'pending-delete-drops': 'badge-pending',
       'pending-delete': 'badge-pending', 'just-dropped': 'badge-dropped',
-      'godaddy-auction': 'badge-auction', 'godaddy-closeout': 'badge-closeout', 'godaddy-premium': 'badge-premium', 'namecheap-auction': 'badge-auction', 'dynadot-auction': 'badge-auction',
+      'godaddy-auction': 'badge-auction', 'godaddy-closeout': 'badge-closeout', 'godaddy-premium': 'badge-premium', 'dropcatch-auction': 'badge-auction', 'namecheap-auction': 'badge-auction', 'dynadot-auction': 'badge-auction',
       'marketplace': 'badge-market',
     };
     const modalAvailable = this.isExpiredView() && d.registration_available === 1;

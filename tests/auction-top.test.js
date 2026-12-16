@@ -66,7 +66,7 @@ async function start(domains) {
 }
 
 test('the venues are the auction boards the server holds', () => {
-  assert.deepEqual(VENUES, { godaddy: 'godaddy-auction', namecheap: 'namecheap-auction', dynadot: 'dynadot-auction' });
+  assert.deepEqual(VENUES, { godaddy: 'godaddy-auction', namecheap: 'namecheap-auction', dynadot: 'dynadot-auction', dropcatch: 'dropcatch-auction' });
 });
 
 test('a bad venue, when or limit is refused with a sentence naming what is accepted', () => {
@@ -74,9 +74,9 @@ test('a bad venue, when or limit is refused with a sentence naming what is accep
     try { parseQuery(query); } catch (error) { assert.equal(error.statusCode, 400); return error.message; }
     assert.fail('accepted ' + JSON.stringify(query));
   };
-  assert.equal(refused({}), 'venue is required: godaddy, namecheap or dynadot');
-  assert.equal(refused({ venue: 'sedo' }), 'venue is required: godaddy, namecheap or dynadot');
-  assert.equal(refused({ venue: 'godaddy-closeout' }), 'venue is required: godaddy, namecheap or dynadot');
+  assert.equal(refused({}), 'venue is required: godaddy, namecheap, dynadot or dropcatch');
+  assert.equal(refused({ venue: 'sedo' }), 'venue is required: godaddy, namecheap, dynadot or dropcatch');
+  assert.equal(refused({ venue: 'godaddy-closeout' }), 'venue is required: godaddy, namecheap, dynadot or dropcatch');
   const when = 'when must be today, tomorrow, next24h or a YYYY-MM-DD date; leave it out for every auction still open';
   for (const bad of ['yesterday', 'next week', 'next7', '2026-13-01', '2026-02-30', '11/30/2026', 'any']) {
     assert.equal(refused({ venue: 'namecheap', when: bad }), when, bad);
