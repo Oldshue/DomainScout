@@ -149,6 +149,16 @@ const { indexAllPendingZoneFiles, queryZoneIndex, countZoneIndexMatches, getZone
         getTldTrends, getKeywordTrends, getKeywordTrendHistory,
         hasTrendData, getNameTlds, getIndexedTldSet } = require('./zone-indexer');
 const { boundedRankedPageRequest, projectRankedPage } = require('./bounded-ranked-page');
+const {
+  DEFAULT_STREAMS: PORTFOLIO_RADAR_STREAMS,
+  baseName: portfolioBaseName,
+  buildPortfolioRadarResult,
+  parsePortfolioRadarQuery,
+} = require('./portfolio-radar');
+const {
+  readIndexedLiveSiblingSites,
+  readMaterializedExtensionEvidence,
+} = require('./portfolio-radar-indexes');
 const { normalizePrefix } = require('./research-prefix-index');
 const { ACTIVE_AUCTION_STREAMS, activeAuctionWhere, inactiveListingWhere, purgeEndedAuctions } = require('./auction-cleanup');
 const { applyCurrentListingsToSaved, savedDomains, upsertCurrentListings } = require('./saved-listings');
@@ -10007,6 +10017,169 @@ const liveSitesFeedModule = require('./live-sites-feed');
 const liveSitesPublicStore = liveSitesFeedModule.createPublicStoreReader({ universeDir: universeLane.directory });
 const liveSitesFeed = liveSitesFeedModule.createLiveSitesFeed({ universeDir: universeLane.directory, healthPath: liveSitesStage.healthPath, liveStatus: ctLiveStatus, publicStore: liveSitesPublicStore, projectionRepair: repairLiveFeedStore });
 require('./live-sites-feed').registerLiveSitesFeedRoutes(app, liveSitesFeed);
+
+// Unified acquisition radar. Candidate selection is bounded per lane; every evidence
+// join is an exact indexed lookup over the resulting names. It never starts a provider
+// refresh, whole-root registration check, live-site crawl, or keyword build.
+app.get('/api/portfolio-radar', async (req, res) => {
+  try {
+    const options = parsePortfolioRadarQuery(req.query, PORTFOLIO_RADAR_STREAMS);
+    const poolLimit = Math.min(2_000, Math.max(250, options.limit * 8));
+    const nowMs = Date.now();
+    const dateWindow = options.endingWithinHours == null ? null : {
+      start: new Date(nowMs + 1).toISOString(),
+      end: new Date(nowMs + options.endingWithinHours * 60 * 60_000).toISOString(),
+    };
+    const coverage = {};
+    const candidates = [];
+    const snapshotSort = options.sortBy === 'signal' ? 'tlds_taken' : options.sortBy;
+
+    for (const requestedStream of options.streams) {
+      const stream = requestedStream === 'dropped' ? 'just-dropped' : requestedStream;
+      if (isLargeProviderStream(stream)) {
+        const health = largeProviderSnapshotHealth(stream);
+        const meta = readLargeProviderSnapshotMeta(stream);
+        const complete = Boolean(health?.current && health?.serveable && meta?.snapshotSha256);
+        coverage[requestedStream] = {
+          stream: requestedStream,
+          sourceStream: stream,
+          complete,
+          partial: !complete,
+          asOf: meta?.generatedAt || meta?.verifiedAt || null,
+          rows: Number(meta?.count || 0),
+          reason: complete ? null : (health?.reason || 'current validated provider snapshot unavailable'),
+        };
+        if (!complete) continue;
+        const query = { tld: options.tld };
+        if (options.q) { query.q = options.q; query.searchMode = 'contains'; }
+        if (options.maxPrice != null) query.maxPrice = String(options.maxPrice);
+        // minTlds is evaluated only after the exact materialized extension join.
+        // Snapshot rows can carry an older/null projection and must not suppress
+        // candidates before their current concrete list is read.
+        const result = await largeProviderWorkerQuery({
+          stream,
+          query,
+          sortBy: snapshotSort,
+          sortDir: snapshotSort === 'auction_end' || snapshotSort === 'auction_price' ? 'ASC' : 'DESC',
+          pageNum: 1,
+          limitNum: poolLimit,
+          dateWindow: stream === 'godaddy-closeout' ? null : dateWindow,
+          dateFilterIgnoredReason: stream === 'godaddy-closeout' && dateWindow ? 'closeout-has-no-active-end' : null,
+          overrides: null,
+          nowMs,
+        }, 30_000);
+        if (!result?.ok || result.missing) {
+          coverage[requestedStream] = { ...coverage[requestedStream], complete: false, partial: true, reason: result?.error || 'snapshot query unavailable' };
+          continue;
+        }
+        candidates.push(...result.pageRows);
+        continue;
+      }
+
+      const dbStream = stream;
+      const params = { stream: dbStream, tld: options.tld, limit: poolLimit, now: new Date(nowMs).toISOString() };
+      const conditions = ['stream=@stream', 'tld=@tld'];
+      if (requestedStream === 'dropped') conditions.push('registration_available=1');
+      else conditions.push("(COALESCE(auction_end,drop_date) IS NULL OR COALESCE(auction_end,drop_date)>@now)");
+      if (options.q) {
+        if (db.domainFtsReady && options.q.length >= 3) {
+          params.fts = `"${options.q.replace(/"/g, '""')}"`;
+          params.q = `%${options.q}%`;
+          conditions.push('id IN (SELECT rowid FROM domain_fts WHERE domain_fts MATCH @fts) AND base_name LIKE @q');
+        } else {
+          params.q = `%${options.q}%`;
+          conditions.push('base_name LIKE @q');
+        }
+      }
+      if (options.maxPrice != null) { params.maxPrice = options.maxPrice; conditions.push('auction_price IS NOT NULL AND auction_price<=@maxPrice'); }
+      // Apply minTlds after the exact materialized evidence join below, never from
+      // a possibly stale per-row projection.
+      if (dateWindow) { params.end = dateWindow.end; conditions.push('COALESCE(auction_end,drop_date)>@now AND COALESCE(auction_end,drop_date)<=@end'); }
+      const order = snapshotSort === 'auction_price' ? 'auction_price ASC'
+        : snapshotSort === 'bid_count' ? 'bid_count DESC'
+          : snapshotSort === 'auction_end' ? 'COALESCE(auction_end,drop_date) ASC'
+            : 'tlds_taken DESC';
+      const rows = db.prepare(`SELECT * FROM domains WHERE ${conditions.join(' AND ')} ORDER BY ${order}, domain ASC LIMIT @limit`).all(params);
+      const scrape = latestScrapeForStream(dbStream);
+      coverage[requestedStream] = {
+        stream: requestedStream,
+        sourceStream: dbStream,
+        complete: false,
+        partial: true,
+        asOf: sqliteUtc(scrape?.ran_at) || null,
+        rows: rows.length,
+        reason: 'bounded indexed catalog projection; no complete lane receipt',
+      };
+      candidates.push(...rows);
+    }
+
+    const uniqueCandidates = [...new Map(candidates.map(row => [String(row.domain || '').toLowerCase(), row])).values()];
+    const bases = [...new Set(uniqueCandidates.map(row => portfolioBaseName(row.domain)).filter(Boolean))];
+    const extensionEvidenceByBase = readMaterializedExtensionEvidence(db, bases);
+    const domainsByBase = new Map();
+    const commonSiblingTlds = ['.ai', '.io', '.co', '.app', '.dev', '.net', '.org'];
+    for (const base of bases) {
+      const evidenceTlds = extensionEvidenceByBase.get(base)?.tlds || [];
+      domainsByBase.set(base, [...new Set([...evidenceTlds, ...commonSiblingTlds])].map(tld => `${base}${tld}`));
+    }
+    const liveEvidence = readIndexedLiveSiblingSites(universeLane.directory, domainsByBase, { days: 7 });
+
+    const dictionary = emergentKeywordsModule.loadDictionary();
+    const lexicalWordsByBase = new Map();
+    const parsedTermsByBase = new Map();
+    for (const base of bases) {
+      const parsed = emergentKeywordsModule.termsOfLabel(base, dictionary);
+      lexicalWordsByBase.set(base, [...parsed.words]);
+      parsedTermsByBase.set(base, new Set([...parsed.words, ...parsed.phrases, ...parsed.coins]));
+    }
+    let momentumReport = null;
+    try { momentumReport = await emergentKeywords.list({ window: 3, scope: 'all', sites: 'any', view: 'top', limit: 500 }); }
+    catch { momentumReport = null; }
+    const momentumByBase = new Map();
+    for (const base of bases) {
+      const used = parsedTermsByBase.get(base);
+      const matches = (momentumReport?.rows || []).filter(row => used.has(row.term)).map(row => ({
+        term: row.term,
+        kind: row.kind,
+        names: row.names,
+        windowDays: momentumReport.windowDays,
+        latestDay: momentumReport.latestDay,
+      }));
+      if (matches.length) momentumByBase.set(base, matches);
+    }
+
+    const result = buildPortfolioRadarResult({
+      options,
+      candidates: uniqueCandidates,
+      extensionEvidenceByBase,
+      liveSitesByBase: liveEvidence.sitesByBase,
+      momentumByBase,
+      lexicalWordsByBase,
+      coverage,
+      nowMs,
+    });
+    result.coverage.liveSites = {
+      complete: liveEvidence.receipts.length > 0 && liveEvidence.receipts.every(receipt => receipt.complete),
+      partial: liveEvidence.receipts.some(receipt => !receipt.complete) || liveEvidence.receipts.length === 0,
+      days: liveEvidence.receipts,
+    };
+    result.coverage.keywordMomentum = {
+      complete: momentumReport?.status === 'ok',
+      partial: momentumReport?.status !== 'ok',
+      asOf: momentumReport?.latestDay || null,
+      source: 'precomputed word-aligned daily keyword rankings',
+    };
+    result.coverage.complete = result.coverage.complete
+      && result.coverage.liveSites.complete
+      && result.coverage.keywordMomentum.complete;
+    result.coverage.partial = !result.coverage.complete;
+    res.set('Cache-Control', 'private, max-age=30');
+    return res.json(result);
+  } catch (error) {
+    const status = Number(error?.statusCode) || 500;
+    return res.status(status).json({ error: status === 400 ? String(error.message) : 'portfolio radar unavailable' });
+  }
+});
 // The day's keyword breakdown for one extension, counted on request from the
 // same feed (server/live-sites-keywords.js). Signed-in and agent access only.
 {

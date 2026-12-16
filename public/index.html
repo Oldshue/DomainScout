@@ -118,6 +118,10 @@
         <span class="tab-icon" aria-hidden="true">🔍</span> Research
       </div>
 
+      <div class="stream-tab" data-stream="_radar" onclick="app.setStream('_radar')">
+        <span class="tab-icon" aria-hidden="true">◉</span> Radar
+      </div>
+
       <div class="stream-tab" data-stream="_keywords" onclick="app.setStream('_keywords')">
         <span class="tab-icon" aria-hidden="true">🌱</span> Keywords
       </div>
@@ -363,6 +367,30 @@
         <button class="page-btn" id="prev-btn" onclick="app.prevPage()" disabled>← Prev</button>
         <button class="page-btn" id="next-btn" onclick="app.nextPage()" disabled>Next →</button>
       </div>
+
+      <!-- ── Portfolio Radar ── -->
+      <section id="radar-panel" class="radar-panel" style="display:none" aria-labelledby="radar-title">
+        <header class="radar-head">
+          <div><p class="radar-eyebrow">Bounded, indexed acquisition evidence</p><h2 id="radar-title">Portfolio Radar</h2></div>
+          <span id="radar-status" role="status">Ready</span>
+        </header>
+        <form id="radar-form" class="radar-controls">
+          <label>Keyword<input id="radar-q" type="search" autocomplete="off" placeholder="optional"></label>
+          <label>Max price<input id="radar-max-price" type="number" min="0" placeholder="any"></label>
+          <label>Min extensions<input id="radar-min-tlds" type="number" min="0" value="2"></label>
+          <label>Ending within<input id="radar-hours" type="number" min="0" placeholder="hours"></label>
+          <label>Sort<select id="radar-sort"><option value="signal">Signal</option><option value="tlds_taken">Extensions</option><option value="auction_end">Ending soon</option><option value="auction_price">Lowest price</option><option value="bid_count">Most bids</option></select></label>
+          <label class="radar-check"><input id="radar-live-only" type="checkbox"> Built sibling only</label>
+          <button class="btn" type="submit">Scan radar</button>
+        </form>
+        <div id="radar-coverage" class="radar-coverage"></div>
+        <div class="radar-table-wrap">
+          <table class="radar-table">
+            <thead><tr><th>Domain</th><th>Lane</th><th>Price</th><th>Bids</th><th>Ends</th><th>Extensions</th><th>Live sibling</th><th>Momentum</th><th>Signal</th></tr></thead>
+            <tbody id="radar-body"></tbody>
+          </table>
+        </div>
+      </section>
 
       <!-- ── Research Panel ── -->
       <div id="research-panel" style="display:none;padding:16px;height:100%;overflow-y:auto;box-sizing:border-box">
@@ -936,6 +964,7 @@
   <script src="/js/domainlab.js"></script>
   <script src="/js/domainlab-daily.js"></script>
   <script src="/js/keywords.js"></script>
+  <script src="/js/portfolio-radar.js"></script>
   <script src="/js/filter-bar.js"></script>
   <script src="/js/navigation-history.js"></script>
 </body>

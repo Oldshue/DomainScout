@@ -78,6 +78,7 @@ function openStore(file, { readonly = false } = {}) {
       CREATE VIRTUAL TABLE IF NOT EXISTS projection_search USING fts5(
         search_lower, content='projection_rows', content_rowid='rowid', tokenize='trigram'
       );
+      CREATE INDEX IF NOT EXISTS projection_rows_domain ON projection_rows(domain);
       CREATE TABLE IF NOT EXISTS projection_terms (
         term TEXT PRIMARY KEY
       ) WITHOUT ROWID;

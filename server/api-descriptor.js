@@ -41,6 +41,22 @@ const ENDPOINTS = [
     response: 'JSON page: { total, page, limit, domains }. Each row carries `tlds_taken`. Auction snapshot streams additionally echo `sortApplied`, describing the sort actually used.',
   },
   {
+    path: '/api/portfolio-radar',
+    summary: 'Unified, bounded acquisition radar across current auctions, closeouts, pending-delete and dropped lanes. It joins only materialized extension evidence, exact indexed live-site observations and precomputed word-aligned keyword momentum; it never starts a whole-root check or crawl.',
+    params: [
+      { name: 'q', type: 'string', required: false, description: 'Optional literal base-name filter.' },
+      { name: 'streams', type: 'string', required: false, description: 'Comma-separated lanes. Default: godaddy-auction,godaddy-closeout,namecheap-auction,dropcatch-auction,pending-delete,dropped.' },
+      { name: 'tld', type: 'string', required: false, description: 'Candidate extension. Default .com.' },
+      { name: 'maxPrice', type: 'number', required: false, description: 'Maximum observed current listing price.' },
+      { name: 'minTlds', type: 'integer', required: false, description: 'Minimum concrete non-excluded materialized extension count.' },
+      { name: 'endingWithinHours', type: 'number', required: false, description: 'Keep candidates with a real future end/drop timestamp inside this window.' },
+      { name: 'onlyWithLiveSibling', type: 'string', required: false, description: '1 requires an exact matching built sibling site in the indexed live-sites observations; 0 is the default.' },
+      { name: 'sortBy', type: 'string', required: false, description: 'signal, tlds_taken, auction_end, auction_price or bid_count. Default signal.' },
+      { name: 'limit', type: 'integer', required: false, description: 'Rows to return, 1-200. Default 50.' },
+    ],
+    response: 'JSON { generatedAt, query, coverage: { complete, partial, asOf, streams, liveSites, keywordMomentum, excludedZeroWeightTlds }, candidateCount, candidates }. Each candidate includes venue/currentPrice/bidCount/auctionEnd/venueUrl, a concrete tldEvidence.tlds list whose cardinality equals tldsTaken, a non-source siblingTlds subset, high-value sibling flags, liveSiblingSites, descriptive brandProfile, word-aligned keywordMomentum and a transparent signal formula/components. .xyz/.shop/.info contribute zero.',
+  },
+  {
     path: '/api/live-keywords',
     summary: 'Keyword breakdown of the sites that went live on one day in one extension, already counted: use this for "what are today\'s new .ai sites about". Example: zone=ai (today) or zone=ai&day=2026-11-29.',
     params: [
@@ -623,6 +639,7 @@ function llmsText(baseUrl) {
 const ASKS = {
   "/api/auction-top": "Top names at auction by extensions taken. Example: venue=namecheap&tld=ai&when=tomorrow",
   "/api/domains": "Paged auction, closeout or expiry search. For current auction-board coverage, set stream and query each venue separately; omitted stream/all is not a complete union. New registrations use /api/universe/search.",
+  "/api/portfolio-radar": "Best current acquisition candidates across auctions, closeouts, pending-delete and dropped lanes, with concrete extension, live-site and keyword evidence.",
   "/api/live-keywords": "Keyword breakdown of the sites that went live on one day in one extension: the words in their names and on their pages, already counted. One call is the whole answer. Example: zone=ai",
   "/api/stats": "How many names each inventory stream holds right now.",
   "/api/namecheap-inventory": "Whether the complete Namecheap auction board is current, how many rows it has, its true as-of time and its last refresh error.",

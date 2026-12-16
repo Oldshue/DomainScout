@@ -393,7 +393,18 @@ function installMcp(app, options) {
     };
     return JSON.stringify({
       how: 'Every route, one line each. Read it with api_get. For one route in full: describe_api {"route": "/api/..."}.',
-      routes: ENDPOINTS.map(e => `${e.path} : ${e.ask || brief(e.summary)}${(e.params || []).length && !/Not for reading/.test(e.ask || '') ? ' Parameters: ' + e.params.map(p => p.name).join(', ') + '.' : ''}`),
+      routes: ENDPOINTS.map(e => {
+        const params = e.params || [];
+        // Keep the discovery index comfortably inside the connector response
+        // budget. Parameter-heavy routes remain fully discoverable with a second
+        // describe_api call for that route; repeating nine-plus names here crowded
+        // later routes out as the API grew.
+        const compactParams = params.length > 0 && params.length <= 8
+          && !/Not for reading/.test(e.ask || '')
+          ? ` Parameters: ${params.map(p => p.name).join(', ')}.`
+          : '';
+        return `${e.path} : ${e.ask || brief(e.summary)}${compactParams}`;
+      }),
     });
   }
   async function callTool(name, input) {

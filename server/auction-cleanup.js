@@ -3,6 +3,11 @@
 // listings), while ended provider auctions disappear from active discovery.
 const ACTIVE_AUCTION_STREAMS = ['godaddy-auction', 'namecheap-auction', 'dynadot-auction', 'dropcatch-auction', 'marketplace'];
 const ACTIVE_AUCTION_STREAMS_SQL = ACTIVE_AUCTION_STREAMS.map(s => `'${s}'`).join(',');
+// Current closeouts live exclusively in the validated provider snapshot. Rows still
+// present in the general SQLite catalog are historical compatibility records and must
+// never leak into the active All projection. Saved/skipped views retain those records.
+const SNAPSHOT_ONLY_ACTIVE_STREAMS = ['godaddy-closeout'];
+const SNAPSHOT_ONLY_ACTIVE_STREAMS_SQL = SNAPSHOT_ONLY_ACTIVE_STREAMS.map(s => `'${s}'`).join(',');
 // Only registrar drop-cycle auctions become drop evidence when they end. A marketplace
 // sale ending usually means the asset sold; it must be hidden, never projected as a
 // newly registerable domain.
@@ -13,9 +18,11 @@ function activeAuctionWhere(prefix = '') {
   const p = prefix ? `${prefix}.` : '';
   const nowIso = `strftime('%Y-%m-%dT%H:%M:%fZ','now')`;
   return `(
-    ${p}stream NOT IN (${ACTIVE_AUCTION_STREAMS_SQL})
-    OR ${p}auction_end IS NULL
-    OR ${p}auction_end > ${nowIso}
+    ${p}stream NOT IN (${ACTIVE_AUCTION_STREAMS_SQL},${SNAPSHOT_ONLY_ACTIVE_STREAMS_SQL})
+    OR (
+      ${p}stream IN (${ACTIVE_AUCTION_STREAMS_SQL})
+      AND (${p}auction_end IS NULL OR ${p}auction_end > ${nowIso})
+    )
   )`;
 }
 
@@ -31,9 +38,12 @@ function endedAuctionWhere(prefix = '') {
 function inactiveListingWhere(prefix = '') {
   const p = prefix ? `${prefix}.` : '';
   return `(
-    ${p}stream IN (${ACTIVE_AUCTION_STREAMS_SQL})
-    AND ${p}auction_end IS NOT NULL
-    AND ${p}auction_end <= strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    ${p}stream IN (${SNAPSHOT_ONLY_ACTIVE_STREAMS_SQL})
+    OR (
+      ${p}stream IN (${ACTIVE_AUCTION_STREAMS_SQL})
+      AND ${p}auction_end IS NOT NULL
+      AND ${p}auction_end <= strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    )
   )`;
 }
 
@@ -82,12 +92,23 @@ function archiveEndedAuctions(db) {
 }
 
 function purgeEndedAuctions(db) {
-  return archiveEndedAuctions(db);
+  const archived = archiveEndedAuctions(db);
+  // Cleanup is deliberately non-destructive: historical rows, notes and saved flags
+  // remain queryable, while their status records why they no longer belong in All.
+  db.prepare(`
+    UPDATE domains
+    SET status = 'inactive'
+    WHERE ${inactiveListingWhere()}
+      AND COALESCE(status, '') <> 'pending-delete'
+      AND COALESCE(status, '') <> 'inactive'
+  `).run();
+  return archived;
 }
 
 module.exports = {
   ACTIVE_AUCTION_STREAMS,
   DROP_EVENT_AUCTION_STREAMS,
+  SNAPSHOT_ONLY_ACTIVE_STREAMS,
   activeAuctionWhere,
   archiveEndedAuctions,
   endedAuctionWhere,

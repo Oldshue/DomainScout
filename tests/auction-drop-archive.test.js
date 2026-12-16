@@ -106,6 +106,8 @@ function createArchiveDb() {
   add.run('sold-market.ai', 'sold-market', '.ai', 'marketplace', 'auction fixture', 'active', '2000-01-05T00:00:00.000Z', null, 2);
   add.run('live-market.ai', 'live-market', '.ai', 'marketplace', 'auction fixture', 'active', '2999-01-05T00:00:00.000Z', null, 1);
   add.run('fixed-price-market.ai', 'fixed-price-market', '.ai', 'marketplace', 'fixed-price fixture', 'active', null, null, 0);
+  add.run('stale-closeout.com', 'stale-closeout', '.com', 'godaddy-closeout', 'GoDaddy Closeout', 'active', '2026-05-01T12:00:00.000Z', '2026-04-29T00:00:00.000Z', 0);
+  add.run('future-dated-closeout.com', 'future-dated-closeout', '.com', 'godaddy-closeout', 'GoDaddy Closeout', 'active', '2999-05-01T12:00:00.000Z', '2026-04-29T00:00:00.000Z', 0);
   return db;
 }
 
@@ -136,14 +138,20 @@ function testArchive() {
     discovered_at: null,
     bid_count: 0,
   });
-  assert.strictEqual(db.prepare('SELECT COUNT(*) AS count FROM domains').get().count, 8);
+  assert.strictEqual(db.prepare('SELECT COUNT(*) AS count FROM domains').get().count, 10);
   assert.deepStrictEqual(
     db.prepare(`SELECT domain FROM domains WHERE ${activeAuctionWhere()} ORDER BY domain`).all().map(row => row.domain),
     ['active.ai', 'fixed-price-market.ai', 'live-market.ai', 'other.ai']
   );
   assert.deepStrictEqual(
     db.prepare(`SELECT domain FROM domains WHERE ${inactiveListingWhere()} ORDER BY domain`).all().map(row => row.domain),
-    ['ended.ai', 'pending.ai', 'sold-market.ai', 'unrelated.sh']
+    ['ended.ai', 'future-dated-closeout.com', 'pending.ai', 'sold-market.ai', 'stale-closeout.com', 'unrelated.sh']
+  );
+  assert.strictEqual(purgeEndedAuctions(db), 0);
+  assert.deepStrictEqual(
+    db.prepare("SELECT domain FROM domains WHERE stream='godaddy-closeout' AND status='inactive' ORDER BY domain").all().map(row => row.domain),
+    ['future-dated-closeout.com', 'stale-closeout.com'],
+    'SQLite closeout compatibility rows are preserved as inactive history, regardless of their legacy auction_end',
   );
   db.close();
 }
@@ -180,7 +188,7 @@ function testArchiveDoesNotMaterializeCandidates() {
     originalPrepare('SELECT COUNT(*) AS count FROM drop_events').get().count,
     fixtureSize + 2
   );
-  assert.strictEqual(originalPrepare('SELECT COUNT(*) AS count FROM domains').get().count, fixtureSize + 8);
+  assert.strictEqual(originalPrepare('SELECT COUNT(*) AS count FROM domains').get().count, fixtureSize + 10);
   db.close();
 }
 
