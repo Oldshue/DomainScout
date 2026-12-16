@@ -404,15 +404,32 @@ function openLaunchStore(file) {
       }
       return out;
     },
-    /** Walks `recent` once, a page at a time with the loop free in between, and switches the filter on. */
-    // 2,000 rows a page: in production a 20,000-row page read from a cold disk held the thread 6 to 11 seconds.
-    buildRecentFilter: async ({ pageRows = 2000, pause = () => new Promise(resolve => setImmediate(resolve)) } = {}) => {
+    /** Walks `recent` once in short CPU slices, and switches the filter on only after the complete walk. */
+    // Yield inside each SQLite page as well as between pages. Under shared-host CPU
+    // contention even 2,000 SHA-1 hashes held the production HTTP thread for 61s.
+    buildRecentFilter: async ({
+      pageRows = 2000,
+      maxSliceRows = 64,
+      maxSliceMs = 20,
+      sliceClock = Date.now,
+      pause = () => new Promise(resolve => setImmediate(resolve)),
+    } = {}) => {
       if (filter.ready || filter.building) return filter.building || true;
       filter.building = (async () => {
         let after = '';
         for (;;) {
           const rows = recentPage.all(after, pageRows);
-          for (const row of rows) filterAdd(row.domain);
+          let sliceStarted = sliceClock();
+          let sliceRows = 0;
+          for (const row of rows) {
+            filterAdd(row.domain);
+            sliceRows += 1;
+            if (sliceRows >= maxSliceRows || sliceClock() - sliceStarted >= maxSliceMs) {
+              await pause();
+              sliceStarted = sliceClock();
+              sliceRows = 0;
+            }
+          }
           if (rows.length < pageRows) break;
           after = rows[rows.length - 1].domain;
           await pause();
