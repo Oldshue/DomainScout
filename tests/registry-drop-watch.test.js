@@ -326,3 +326,50 @@ test('the sibling pass runs once for each observed zone day', async () => {
   assert.deepEqual(calls[0], { tld: 'co', day: '2026-12-13', backlogPriority: 3, siblingPriority: 5 });
   assert.equal(watch.computeHealth().zones.co.siblings.matched, 3);
 });
+
+
+test('runZone caps busy_timeout and yields cleanly without double-blocking on SQLITE_BUSY', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'drop-watch-busy-'));
+  const dbFile = path.join(dir, 'domains.db');
+  const db = new Database(dbFile);
+  db.pragma('journal_mode = WAL');
+  db.pragma('busy_timeout = 15000');
+  db.exec(`CREATE TABLE domains (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, domain TEXT NOT NULL, base_name TEXT, tld TEXT NOT NULL, stream TEXT NOT NULL,
+    source TEXT, status TEXT DEFAULT 'active', auction_end TEXT, age_years INTEGER, registration_available INTEGER,
+    availability_checked_at TEXT, quality_score INTEGER DEFAULT 0, quality_reasons TEXT, length INTEGER,
+    has_numbers INTEGER DEFAULT 0, has_hyphens INTEGER DEFAULT 0, drop_date TEXT, expiry_date TEXT, registry_expiry TEXT,
+    discovered_at TEXT, saved INTEGER DEFAULT 0, notes TEXT, UNIQUE(domain, stream))`);
+  const locker = new Database(dbFile);
+  try {
+    const watch = createRegistryDropWatch({
+      db, universeDir: dir, env: {}, now: () => NOW, log: { error() {} },
+      fetchImpl: async () => ({ status: 404, headers: new Map(), json: async () => ({}) }),
+    });
+    const target = path.join(dir, '2026-12-13', 'ns-observed', 'co');
+    fs.mkdirSync(target, { recursive: true });
+    fs.writeFileSync(path.join(target, 'summary.json'), '{}');
+    fs.writeFileSync(path.join(target, 'undelegated.tsv'), 'busytest\tco\n');
+    await watch.ingestRecent();
+
+    // Hold a write lock from another connection so apply() hits SQLITE_BUSY.
+    locker.exec('BEGIN IMMEDIATE');
+    const t0 = Date.now();
+    const res = await watch.runZone('co', { budgetMs: 5000, sleep: async () => {} });
+    const elapsed = Date.now() - t0;
+    locker.exec('ROLLBACK');
+
+    assert.equal(res.busy, 1);
+    assert.equal(res.failed || 0, 0);
+    assert.ok(elapsed < 3000, `expected fast SQLITE_BUSY yield (<3000ms), took ${elapsed}ms`);
+    // Restores the connection's original busy_timeout afterward.
+    assert.equal(db.pragma('busy_timeout', { simple: true }), 15000);
+    // Domain failure counter was NOT penalized for the local DB lock.
+    const row = db.prepare('SELECT failures FROM registry_drop_watch WHERE domain = ?').get('busytest.co');
+    assert.equal(row.failures, 0);
+  } finally {
+    try { locker.close(); } catch {}
+    try { db.close(); } catch {}
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

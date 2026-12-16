@@ -494,6 +494,29 @@ function createRegistryDropWatch({
     return { httpStatus: 200, body: await response.json() };
   }
 
+  function isSqliteBusyError(error) {
+    return Boolean(error && (error.code === 'SQLITE_BUSY' || /database is locked/i.test(String(error.message || ''))));
+  }
+
+  // DropWatch runs on the main Express process's domains.db handle (default
+  // busy_timeout = 15000ms). Cap each background write/read to 200ms so a
+  // contended domains.db never freezes the HTTP event loop for 15-30s.
+  const SHORT_BUSY_TIMEOUT_MS = 200;
+  function withShortBusyTimeout(fn) {
+    let prev = null;
+    try { prev = db.pragma('busy_timeout', { simple: true }); } catch { prev = null; }
+    const restore = typeof prev === 'number' && prev > SHORT_BUSY_TIMEOUT_MS;
+    if (restore) {
+      try { db.pragma(`busy_timeout = ${SHORT_BUSY_TIMEOUT_MS}`); } catch { /* ignore */ }
+    }
+    try { return fn(); }
+    finally {
+      if (restore) {
+        try { db.pragma(`busy_timeout = ${prev}`); } catch { /* ignore */ }
+      }
+    }
+  }
+
   /**
    * Work through due names for one zone for up to budgetMs. Names are taken
    * most urgent first, so a first-day backlog never delays a release check.
@@ -510,34 +533,58 @@ function createRegistryDropWatch({
       while (Date.now() - started < budgetMs) {
         if (zone.cooldownUntil > now()) break;
         let rows = [];
+        let busyHit = false;
         for (const priority of [PRIORITY_PENDING_DELETE, PRIORITY_DEPARTURE, PRIORITY_RECHECK, PRIORITY_SIBLING, PRIORITY_BACKLOG]) {
-          rows = dueRows.all(tld, priority, iso(now()), 20);
+          try {
+            rows = withShortBusyTimeout(() => dueRows.all(tld, priority, iso(now()), 20));
+          } catch (error) {
+            if (isSqliteBusyError(error)) { busyHit = true; break; }
+            throw error;
+          }
           if (rows.length) break;
         }
-        if (!rows.length) break;
+        if (busyHit || !rows.length) break;
         // A few lookups at a time, each lane pausing between its own.
         const queue = rows.slice();
         const lane = async () => {
           while (queue.length) {
-            if (Date.now() - started >= budgetMs || zone.cooldownUntil > now()) return;
+            if (Date.now() - started >= budgetMs || zone.cooldownUntil > now() || busyHit) return;
             const row = queue.shift();
             const nowMs = now();
             try {
               const answer = await readRegistry(row.domain, lifecycle);
               const result = classifyRegistryRecord(answer, lifecycle, nowMs);
               if (!result) throw new Error('unreadable registry record');
-              const outcome = apply(row, result, nowMs);
+              const outcome = withShortBusyTimeout(() => apply(row, result, nowMs));
               tally[outcome] = (tally[outcome] || 0) + 1;
               zone.lastOkAt = iso(nowMs);
               zone.lastError = null;
             } catch (error) {
+              if (isSqliteBusyError(error)) {
+                // Never double-block the main thread by writing saveFailure
+                // into the same locked database, and never penalize the domain's
+                // retry backoff for a local DB lock; yield until the next tick.
+                busyHit = true;
+                zone.lastError = `${row.domain}: ${error.message}`;
+                tally.busy = (tally.busy || 0) + 1;
+                return;
+              }
               if (error.cooldownMs) zone.cooldownUntil = nowMs + error.cooldownMs;
               zone.lastError = `${row.domain}: ${error.message}`;
               const failures = (row.failures || 0) + 1;
-              saveFailure.run({
-                domain: row.domain, checked_at: iso(nowMs), error: String(error.message || error).slice(0, 200),
-                next_check_at: iso(nowMs + Math.min(DAY_MS, 5 * 60000 * 2 ** Math.min(failures, 8))),
-              });
+              try {
+                withShortBusyTimeout(() => saveFailure.run({
+                  domain: row.domain, checked_at: iso(nowMs), error: String(error.message || error).slice(0, 200),
+                  next_check_at: iso(nowMs + Math.min(DAY_MS, 5 * 60000 * 2 ** Math.min(failures, 8))),
+                }));
+              } catch (saveErr) {
+                if (isSqliteBusyError(saveErr)) {
+                  busyHit = true;
+                  tally.busy = (tally.busy || 0) + 1;
+                  return;
+                }
+                throw saveErr;
+              }
               tally.failed = (tally.failed || 0) + 1;
             }
             zone.lastCheckAt = iso(nowMs);
@@ -546,6 +593,7 @@ function createRegistryDropWatch({
           }
         };
         await Promise.all(Array.from({ length: Math.max(1, lifecycle.concurrency || 1) }, lane));
+        if (busyHit) break;
       }
     } finally {
       zone.running = false;
