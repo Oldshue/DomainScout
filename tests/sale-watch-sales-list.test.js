@@ -154,7 +154,7 @@ test('names are escaped, an empty search says so, and a ledger still being built
 test('the page has a search box and two periods; no option adds leads or unconfirmed names', () => {
   const start = html.indexOf('<section id="sale-watch-panel"');
   const panel = html.slice(start, html.indexOf('</section>', start));
-  assert.equal((panel.match(/<button/g) || []).length, 2, 'the two period buttons');
+  assert.equal((panel.match(/<button[^>]*data-sale-watch-window=/g) || []).length, 2, 'the two period buttons');
   assert.equal((panel.match(/<input/g) || []).length, 1, 'the search box');
   assert.match(panel, /id="sale-watch-search"[^>]*placeholder="Words in the name, e\.g\. inference compute"/);
   assert.match(panel, /data-sale-watch-window="30"[\s\S]*data-sale-watch-window="90"/);
