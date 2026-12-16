@@ -123,7 +123,7 @@ test('the in-memory ledger matcher applies the same precision rules', () => {
 });
 
 test('SEARCH_VERSION is bumped so the worker re-renders old documents in place', () => {
-  assert.equal(search.SEARCH_VERSION, 'sale-watch-search/v6');
+  assert.equal(search.SEARCH_VERSION, 'sale-watch-search/v7');
 });
 
 // ── weak theme terms: serving/tokens/compute/accelerator never tag AI inference alone ──

@@ -1233,12 +1233,13 @@ const app = {
   },
 
   // ── Stream nav ──
-  _toolPanels: ['_research', '_lookup', '_salewatch', '_mynames', '_trending', '_tldgrowth'],
+  _toolPanels: ['_research', '_lookup', '_salewatch', '_sale_trends', '_mynames', '_trending', '_tldgrowth'],
 
   _hideAllToolPanels() {
     document.getElementById('research-panel').style.display  = 'none';
     document.getElementById('lookup-panel').style.display    = 'none';
     document.getElementById('sale-watch-panel').style.display = 'none';
+    document.getElementById('sale-trends-panel').style.display = 'none';
     { const filters = document.getElementById('filter-bar'); if (filters && filters.style) filters.style.display = ''; }
     document.getElementById('my-names-panel').style.display = 'none';
     document.getElementById('trending-panel').style.display  = 'none';
@@ -1294,6 +1295,15 @@ const app = {
         el.classList.toggle('active', el.dataset.stream === '_salewatch'));
       this._hideAllToolPanels();
       this.showSaleWatchPanel();
+      return;
+    }
+    if (stream === '_sale_trends') {
+      this.cancelDomainLoad();
+      state.stream = '_sale_trends';
+      document.querySelectorAll('.stream-tab').forEach(el =>
+        el.classList.toggle('active', el.dataset.stream === '_sale_trends'));
+      this._hideAllToolPanels();
+      this.showSaleTrendsPanel();
       return;
     }
     if (stream === '_mynames') {
@@ -3369,6 +3379,8 @@ const app = {
     // The auction filters (extension, length, digits) do nothing here.
     const filters = document.getElementById('filter-bar'); if (filters && filters.style) filters.style.display = 'none';
     document.getElementById('sale-watch-title').focus?.();
+    const urlWord = new URLSearchParams(location.search).get('q');
+    if (urlWord && document.getElementById('sale-watch-search')) document.getElementById('sale-watch-search').value = urlWord;
     this.loadSaleWatchSales();
     if (!this._saleWatchTimer) this._saleWatchTimer = setInterval(() => { if (state.stream === '_salewatch') this.loadSaleWatchSales(false, true); }, 60000);
   },

@@ -3586,6 +3586,11 @@ registerSaleWatchRoutes(app, {
     ? (saleWatchMigration.assertMigrationReady(), require('./sale-watch-insights').writeInsightsOffThread(path.join(DATA_BASE_PATH, 'sale_watch.db'), payload))
     : Promise.reject(new Error('Sale Watch reconstruction store is not configured on this deployment'))),
 });
+require('./sale-watch-trends').registerSaleWatchTrendRoutes(app, {
+  loader: (query) => (RECON_ENABLED
+    ? (saleWatchMigration.assertMigrationReady(), dbReadQuery(null, query, 20000, 'sale-watch', 'sale-watch.trends'))
+    : null),
+});
 
 // ── GET /api/domains ────────────────────────────────────────────────────────
 // Filters: stream, tld, minLength, maxLength, noNumbers, noHyphens,

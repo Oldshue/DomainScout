@@ -1,0 +1,124 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const Database = require('better-sqlite3');
+const trends = require('../server/sale-watch-trends');
+const search = require('../server/sale-watch-search');
+
+function fixture() {
+  const db = new Database(':memory:');
+  db.exec(`CREATE TABLE sale_watch_search_docs (
+    id INTEGER PRIMARY KEY, domain TEXT UNIQUE, label_words TEXT, report_day TEXT, tld TEXT,
+    site_class TEXT, buyer_use INTEGER, destination_url TEXT, destination_title TEXT,
+    junk INTEGER, kit INTEGER, expiry_origin INTEGER, search_version TEXT, updated_at INTEGER
+  ); CREATE INDEX trend_days ON sale_watch_search_docs(search_version, report_day, tld);`);
+  const add = db.prepare(`INSERT INTO sale_watch_search_docs
+    (domain,label_words,report_day,tld,site_class,buyer_use,destination_url,destination_title,junk,kit,expiry_origin,search_version)
+    VALUES (@domain,@words,@day,@tld,@site,@buyer,@url,@title,@junk,@kit,@expiry,@version)`);
+  const row = (domain, words, day, extra = {}) => add.run({
+    domain, words, day, tld: domain.split('.').slice(1).join('.'), site: null, buyer: 0,
+    url: `https://${domain}/`, title: null, junk: 0, kit: 0, expiry: 0,
+    version: search.SEARCH_VERSION, ...extra,
+  });
+  row('brasslantern.com', 'brass lantern', '2026-12-16', { site: 'built', buyer: 1, title: 'Brass Lantern' });
+  row('paperlantern.ai', 'paper lantern', '2026-12-10');
+  row('oldlantern.com', 'old lantern', '2026-11-12');
+  row('orchardpath.com', 'orchard path', '2026-12-05');
+  row('orchardlane.com', 'orchard lane', '2026-11-01');
+  row('orchardhouse.io', 'orchard house', '2026-10-25');
+  row('thistlegrove.net', 'thistle grove', '2026-10-18');
+  row('copperfield.com', 'copper field', '2026-12-15', { site: 'built', buyer: 1 });
+  row('roboticsbay.com', 'robotics bay', '2026-12-14');
+  row('lanternbatch.com', 'lantern batch', '2026-12-13', { kit: 1 });
+  row('lanternspam.com', 'lantern spam', '2026-12-12', { junk: 1 });
+  row('lanternrenewal.com', 'lantern renewal', '2026-12-11', { expiry: 1 });
+  row('lantern.xyz', 'lantern', '2026-12-10');
+  row('lantern.shop', 'lantern', '2026-12-09');
+  row('lantern.info', 'lantern', '2026-12-08');
+  return db;
+}
+
+test('exact segmented words aggregate with prior-window lift and never stem robotics into robot', () => {
+  const db = fixture();
+  const out = trends.readSaleWatchTrends(db, { days: 30, limit: 200 }, { now: () => Date.parse('2026-12-16T12:00:00Z') });
+  const lantern = out.keywords.find(row => row.keyword === 'lantern');
+  assert.deepEqual({ current: lantern.currentCount, prior: lantern.priorCount, delta: lantern.delta, lift: lantern.liftRatio }, { current: 2, prior: 1, delta: 1, lift: 2 });
+  assert.equal(lantern.salesCount, 2);
+  assert.equal(lantern.builtCount, 1);
+  assert.equal(lantern.examples[0].destinationTitle, 'Brass Lantern');
+  assert.equal(out.keywords.some(row => row.keyword === 'robot'), false);
+  assert.equal(out.keywords.some(row => row.keyword === 'robotics'), true);
+  db.close();
+});
+
+test('.xyz/.shop/.info have zero weight and kit, spam, and expiry-origin rows are excluded honestly', () => {
+  const db = fixture();
+  const out = trends.readSaleWatchTrends(db, { days: 30, q: 'lantern' });
+  assert.equal(out.keywords[0].salesCount, 2);
+  assert.equal(out.meta.excludedLowQualityTldRows, 3);
+  assert.deepEqual(out.keywords[0].tldBreakdown, { com: 1, ai: 1, io: 0, other: 0 });
+  const zero = trends.readSaleWatchTrends(db, { days: 30, tld: 'xyz' });
+  assert.deepEqual(zero.keywords, []);
+  db.close();
+});
+
+test('built scope changes current/prior counts and examples while retaining salesCount and builtCount', () => {
+  const db = fixture();
+  const out = trends.readSaleWatchTrends(db, { days: 30, scope: 'built', q: 'lantern' });
+  const row = out.keywords[0];
+  assert.equal(row.currentCount, 1);
+  assert.equal(row.priorCount, 0);
+  assert.equal(row.isNew, true);
+  assert.equal(row.salesCount, 2);
+  assert.equal(row.builtCount, 1);
+  assert.deepEqual(row.tldBreakdown, { com: 1, ai: 0, io: 0, other: 0 });
+  assert.ok(row.examples.every(example => example.built));
+  db.close();
+});
+
+test('coverage is partial until two equal windows are actually indexed', () => {
+  const db = fixture();
+  assert.equal(trends.readSaleWatchTrends(db, { days: 30 }).meta.coverage, 'complete');
+  db.prepare("DELETE FROM sale_watch_search_docs WHERE report_day < '2026-12-01'").run();
+  assert.equal(trends.readSaleWatchTrends(db, { days: 30, sort: 'count' }).meta.coverage, 'partial');
+  db.close();
+});
+
+test('route validates parameters, calls the loader, and remains behind the shared API auth middleware', async () => {
+  const routes = new Map();
+  trends.registerSaleWatchTrendRoutes({ get: (route, handler) => routes.set(route, handler) }, { loader: async query => ({ query }) });
+  const call = async query => {
+    const out = { code: 200, body: null };
+    await routes.get('/api/sale-watch/trends')({ query }, { set() {}, status(code) { out.code = code; return this; }, json(body) { out.body = body; return this; } });
+    return out;
+  };
+  assert.equal((await call({ days: '9' })).code, 400);
+  assert.equal((await call({ days: '7', scope: 'built', limit: '999' })).body.query.limit, 200);
+  const source = fs.readFileSync(path.join(__dirname, '../server/index.js'), 'utf8');
+  assert.ok(source.indexOf('app.use(requireAuth)') < source.indexOf("registerSaleWatchTrendRoutes(app"));
+  assert.match(source, /if \(req\.path\.startsWith\('\/api\/'\) && agentTokenAllowed\(req\)\) return next\(\)/);
+});
+
+test('search documents persist exact label words and indexed spam/destination facts', () => {
+  const doc = search.buildSearchDocument('copperlantern.com', { assessment: { contentQuality: 'spam' }, buyerUrl: 'https://copperlantern.com/welcome', buyerTitle: 'Copper Lantern' });
+  assert.ok(doc.labelWords.includes('copper'));
+  assert.ok(doc.labelWords.includes('lantern'));
+  assert.equal(doc.labelWords.includes('copperlantern'), false);
+  assert.equal(doc.junk, true);
+  const facts = search.censusFacts({ buyerUrl: 'https://copperlantern.com/welcome', buyerTitle: 'Copper Lantern' });
+  assert.equal(facts.destinationUrl, 'https://copperlantern.com/welcome');
+  assert.equal(facts.destinationTitle, 'Copper Lantern');
+});
+
+test('frontend exposes a direct one-click Sale Trends stream and drill-down', () => {
+  const html = fs.readFileSync(path.join(__dirname, '../public/index.html'), 'utf8');
+  const appJs = fs.readFileSync(path.join(__dirname, '../public/js/app.js'), 'utf8');
+  const ui = fs.readFileSync(path.join(__dirname, '../public/js/sale-watch-trends.js'), 'utf8');
+  assert.match(html, /data-stream="_sale_trends"[^>]*>[\s\S]*?Sale Trends/);
+  assert.match(html, /7d[\s\S]*14d[\s\S]*30d[\s\S]*Buyer-Built Only/);
+  assert.match(appJs, /stream === '_sale_trends'[\s\S]*showSaleTrendsPanel/);
+  assert.match(ui, /stream=_salewatch&q=/);
+});

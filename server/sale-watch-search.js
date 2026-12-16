@@ -60,7 +60,7 @@ const { nsSetKey, isExpiryDestination } = require('./nameserver-classes');
 // gambling rows carry no site/theme words, and documents record kit rows.
 // v6: a sub-theme is tagged only when one of its own strong members is in the
 // document (serving/tokens/compute/accelerator never tag AI inference alone).
-const SEARCH_VERSION = 'sale-watch-search/v6';
+const SEARCH_VERSION = 'sale-watch-search/v7';
 const DOCS_TABLE = 'sale_watch_search_docs';
 const FTS_TABLE = 'sale_watch_search';
 const MAX_SITE_CHARS = 1200;
@@ -277,7 +277,9 @@ function buildSearchDocument(domain, evidence) {
     `site: ${site}`,
     `theme: ${themeIds.map(id => `${id}(${byId.get(id).join(' ')})`).join(' ')}`,
   ].join(' | ');
-  return { name, site, theme, themeTerms, searchText, kit: kitRow(evidence) ? 1 : 0, junk };
+  const label = String(domain || '').trim().toLowerCase().replace(/\.$/, '').split('.')[0] || '';
+  const labelWords = unique(segments.length ? segments : label.split(/[^a-z0-9]+/).filter(Boolean));
+  return { name, labelWords, site, theme, themeTerms, searchText, kit: kitRow(evidence) ? 1 : 0, junk };
 }
 
 /**
@@ -311,6 +313,8 @@ function censusFacts(evidence) {
     expiryOrigin: sellerKey && isExpiryDestination(seller).isExpiry === true ? 1 : 0,
     siteClass,
     buyerUse: (buyerUse === true || buyerUse === 1 || buyerUse === '1' || buyerUse === 'true') ? 1 : 0,
+    destinationUrl: String(homepage.finalUrl || ev.buyerUrl || '').trim() || null,
+    destinationTitle: String(homepage.title || ev.buyerTitle || '').trim().slice(0, 240) || null,
   };
 }
 
@@ -433,8 +437,9 @@ function ensureSearchSchema(db) {
     CREATE TABLE IF NOT EXISTS ${DOCS_TABLE} (
       id INTEGER PRIMARY KEY,
       domain TEXT NOT NULL UNIQUE,
-      name TEXT, site TEXT, theme TEXT, theme_terms TEXT,
-      report_day TEXT, destination_key TEXT, expiry_origin INTEGER, site_class TEXT, buyer_use INTEGER, kit INTEGER
+      name TEXT, label_words TEXT, site TEXT, theme TEXT, theme_terms TEXT,
+      report_day TEXT, destination_key TEXT, expiry_origin INTEGER, site_class TEXT, buyer_use INTEGER, kit INTEGER,
+      junk INTEGER, tld TEXT, destination_url TEXT, destination_title TEXT, updated_at INTEGER
     );
     CREATE VIRTUAL TABLE IF NOT EXISTS ${FTS_TABLE} USING fts5(
       name, site, theme, content='${DOCS_TABLE}', content_rowid='id', tokenize='unicode61'
@@ -455,7 +460,7 @@ function ensureSearchSchema(db) {
   // search_version: the SEARCH_VERSION each row's document was built with.
   // A version bump re-renders rows in place; readers keep using whatever
   // document a row has until it is replaced.
-  for (const [name, type] of [['report_day', 'TEXT'], ['destination_key', 'TEXT'], ['expiry_origin', 'INTEGER'], ['site_class', 'TEXT'], ['buyer_use', 'INTEGER'], ['search_version', 'TEXT'], ['kit', 'INTEGER']]) {
+  for (const [name, type] of [['report_day', 'TEXT'], ['destination_key', 'TEXT'], ['expiry_origin', 'INTEGER'], ['site_class', 'TEXT'], ['buyer_use', 'INTEGER'], ['search_version', 'TEXT'], ['kit', 'INTEGER'], ['label_words', 'TEXT'], ['junk', 'INTEGER'], ['tld', 'TEXT'], ['destination_url', 'TEXT'], ['destination_title', 'TEXT'], ['updated_at', 'INTEGER']]) {
     if (!docColumns.includes(name)) db.exec(`ALTER TABLE ${DOCS_TABLE} ADD COLUMN ${name} ${type}`);
   }
   // Covering indexes for the window census: the docs side by departure day,
@@ -466,6 +471,10 @@ function ensureSearchSchema(db) {
       ON ${DOCS_TABLE} (report_day, domain, destination_key, expiry_origin, site_class, buyer_use);
     CREATE INDEX IF NOT EXISTS idx_sale_watch_search_docs_version
       ON ${DOCS_TABLE} (search_version, report_day);
+    CREATE INDEX IF NOT EXISTS idx_sale_watch_search_docs_trends
+      ON ${DOCS_TABLE} (report_day, tld, junk, kit, expiry_origin, site_class, buyer_use);
+    CREATE INDEX IF NOT EXISTS idx_sale_watch_search_docs_updated
+      ON ${DOCS_TABLE} (updated_at);
     CREATE INDEX IF NOT EXISTS idx_sale_watch_candidates_census
       ON sale_watch_candidates (domain, state, outcome, probe_count)
       WHERE evidence_json IS NOT NULL AND search_text IS NOT NULL;
@@ -480,13 +489,15 @@ function statementsFor(db) {
   if (!statements) {
     statements = {
       setText: db.prepare('UPDATE sale_watch_candidates SET search_text = ? WHERE domain = ?'),
-      upsertDoc: db.prepare(`INSERT INTO ${DOCS_TABLE} (domain, name, site, theme, theme_terms, report_day, destination_key, expiry_origin, site_class, buyer_use, search_version, kit)
-        VALUES (@domain, @name, @site, @theme, @themeTerms,
+      upsertDoc: db.prepare(`INSERT INTO ${DOCS_TABLE} (domain, name, label_words, site, theme, theme_terms, report_day, destination_key, expiry_origin, site_class, buyer_use, search_version, kit, junk, tld, destination_url, destination_title, updated_at)
+        VALUES (@domain, @name, @labelWords, @site, @theme, @themeTerms,
           COALESCE(NULLIF(@reportDay, ''), (SELECT exit_observed_day FROM sale_watch_candidates WHERE domain = @domain), ''),
-          @destinationKey, @expiryOrigin, @siteClass, @buyerUse, @version, @kit)
-        ON CONFLICT(domain) DO UPDATE SET name = excluded.name, site = excluded.site, theme = excluded.theme, theme_terms = excluded.theme_terms,
+          @destinationKey, @expiryOrigin, @siteClass, @buyerUse, @version, @kit, @junk, @tld, @destinationUrl, @destinationTitle, @updatedAt)
+        ON CONFLICT(domain) DO UPDATE SET name = excluded.name, label_words = excluded.label_words, site = excluded.site, theme = excluded.theme, theme_terms = excluded.theme_terms,
           report_day = excluded.report_day, destination_key = excluded.destination_key, expiry_origin = excluded.expiry_origin,
-          site_class = excluded.site_class, buyer_use = excluded.buyer_use, search_version = excluded.search_version, kit = excluded.kit`),
+          site_class = excluded.site_class, buyer_use = excluded.buyer_use, search_version = excluded.search_version, kit = excluded.kit,
+          junk = excluded.junk, tld = excluded.tld, destination_url = excluded.destination_url, destination_title = excluded.destination_title,
+          updated_at = excluded.updated_at`),
     };
     writeStatements.set(db, statements);
   }
@@ -507,7 +518,8 @@ function writeSearchDocument(db, domain, evidence) {
     const doc = buildSearchDocument(domain, parsed);
     const facts = censusFacts(parsed);
     const statements = statementsFor(db);
-    statements.upsertDoc.run({ domain, name: doc.name, site: doc.site, theme: doc.theme, themeTerms: JSON.stringify(doc.themeTerms), ...facts, version: SEARCH_VERSION, kit: doc.kit });
+    const tld = String(domain || '').trim().toLowerCase().replace(/\.$/, '').split('.').slice(1).join('.');
+    statements.upsertDoc.run({ domain, name: doc.name, labelWords: doc.labelWords.join(' '), site: doc.site, theme: doc.theme, themeTerms: JSON.stringify(doc.themeTerms), ...facts, version: SEARCH_VERSION, kit: doc.kit, junk: doc.junk ? 1 : 0, tld, updatedAt: Date.now() });
     // search_text last: a non-NULL search_text always has a current document.
     statements.setText.run(doc.searchText, domain);
     return doc;
@@ -625,17 +637,19 @@ async function indexStaleSearchDocuments(db, {
   const started = Date.now();
   const max = Number.isFinite(Number(limit)) && Number(limit) >= 0 ? Math.floor(Number(limit)) : Infinity;
   const size = Math.max(1, Math.floor(Number(batch)) || DEFAULT_BATCH);
-  const select = db.prepare(`SELECT d.id AS id, c.domain AS domain, c.evidence_json AS evidence_json
+  const select = db.prepare(`SELECT d.id AS id, d.report_day AS day, c.domain AS domain, c.evidence_json AS evidence_json
     FROM ${DOCS_TABLE} d JOIN sale_watch_candidates c ON c.domain = d.domain
-    WHERE d.id < @id AND (d.search_version IS NULL OR d.search_version <> @version) AND c.search_text IS NOT NULL
-    ORDER BY d.id DESC LIMIT @take`);
+    WHERE (COALESCE(d.report_day, ''), d.id) < (@day, @id)
+      AND (d.search_version IS NULL OR d.search_version <> @version) AND c.search_text IS NOT NULL
+    ORDER BY COALESCE(d.report_day, '') DESC, d.id DESC LIMIT @take`);
   const write = db.transaction(chunk => {
     let ok = 0;
     for (const row of chunk) if (writeSearchDocument(db, row.domain, row.evidence_json)) ok += 1;
     if (onBatch) onBatch(db);
     return ok;
   });
-  let cursor = Number.MAX_SAFE_INTEGER;
+  let cursorDay = DAY_SENTINEL;
+  let cursorId = Number.MAX_SAFE_INTEGER;
   let examined = 0;
   let indexed = 0;
   let pages = 0;
@@ -643,12 +657,13 @@ async function indexStaleSearchDocuments(db, {
   let nextProgress = progressEvery;
   while (examined < max) {
     const take = Math.min(size, max - examined);
-    const rows = select.all({ id: cursor, version: SEARCH_VERSION, take });
+    const rows = select.all({ day: cursorDay, id: cursorId, version: SEARCH_VERSION, take });
     if (rows.length) {
       indexed += write(rows);
       examined += rows.length;
       pages += 1;
-      cursor = rows[rows.length - 1].id;
+      cursorDay = rows[rows.length - 1].day || '';
+      cursorId = rows[rows.length - 1].id;
     }
     if (rows.length < take) exhausted = true;
     if (onProgress && progressEvery > 0 && examined >= nextProgress) {
