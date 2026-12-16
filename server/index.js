@@ -10188,6 +10188,7 @@ app.get('/api/portfolio-radar', async (req, res) => {
     };
     const coverage = {};
     const candidates = [];
+    let providerProjectionFailed = false;
     const snapshotSort = options.sortBy === 'signal' ? 'tlds_taken' : options.sortBy;
     const providerQueries = new Map(options.streams.map(requestedStream => {
       const stream = requestedStream === 'dropped' ? 'just-dropped' : requestedStream;
@@ -10207,8 +10208,12 @@ app.get('/api/portfolio-radar', async (req, res) => {
         dateWindow: stream === 'godaddy-closeout' ? null : dateWindow,
         dateFilterIgnoredReason: stream === 'godaddy-closeout' && dateWindow ? 'closeout-has-no-active-end' : null,
         nowMs,
-      }).catch(error => ({ ok: false, error: error.message }))];
+      }, { timeoutMs: 20_000 }).catch(error => ({ ok: false, error: error.message }))];
     }).filter(Boolean));
+    const momentumPromise = Promise.race([
+      emergentKeywords.list({ window: 3, scope: 'all', sites: 'any', view: 'top', limit: 500 }).catch(() => null),
+      new Promise(resolve => { const timer = setTimeout(() => resolve(null), 8_000); timer.unref(); }),
+    ]);
 
     for (const requestedStream of options.streams) {
       const stream = requestedStream === 'dropped' ? 'just-dropped' : requestedStream;
@@ -10231,6 +10236,7 @@ app.get('/api/portfolio-radar', async (req, res) => {
         // candidates before their current concrete list is read.
         const result = await providerQueries.get(requestedStream);
         if (!result?.ok || result.missing) {
+          providerProjectionFailed = true;
           coverage[requestedStream] = { ...coverage[requestedStream], complete: false, partial: true, reason: result?.error || 'snapshot query unavailable' };
           continue;
         }
@@ -10283,7 +10289,7 @@ app.get('/api/portfolio-radar', async (req, res) => {
       universeDir: universeLane.directory,
       bases,
       commonSiblingTlds,
-    }).catch(error => ({ ok: false, error: error.message }));
+    }, { timeoutMs: 12_000 }).catch(error => ({ ok: false, error: error.message }));
     const extensionEvidenceByBase = new Map(evidenceProjection.extensionEvidence || []);
     const liveEvidence = {
       sitesByBase: new Map(evidenceProjection.liveSites || []),
@@ -10305,9 +10311,7 @@ app.get('/api/portfolio-radar', async (req, res) => {
       lexicalWordsByBase.set(base, [...parsed.words]);
       parsedTermsByBase.set(base, new Set([...parsed.words, ...parsed.phrases, ...parsed.coins]));
     }
-    let momentumReport = null;
-    try { momentumReport = await emergentKeywords.list({ window: 3, scope: 'all', sites: 'any', view: 'top', limit: 500 }); }
-    catch { momentumReport = null; }
+    const momentumReport = await momentumPromise;
     const momentumByBase = new Map();
     for (const base of bases) {
       const used = parsedTermsByBase.get(base);
@@ -10347,9 +10351,11 @@ app.get('/api/portfolio-radar', async (req, res) => {
       && result.coverage.keywordMomentum.complete;
     result.coverage.partial = !result.coverage.complete;
     result.cache = { hit: false, storedAt: result.generatedAt, ttlMs: portfolioRadarCache.DEFAULT_TTL_MS };
-    await portfolioRadarCache.write({ dataDir: DATA_BASE_PATH, key: radarCacheKey, result }).catch(error => {
-      console.warn('[PortfolioRadar] bounded response cache write failed:', error.message);
-    });
+    if (!providerProjectionFailed && evidenceProjection.ok && momentumReport) {
+      await portfolioRadarCache.write({ dataDir: DATA_BASE_PATH, key: radarCacheKey, result }).catch(error => {
+        console.warn('[PortfolioRadar] bounded response cache write failed:', error.message);
+      });
+    }
     res.set('Cache-Control', 'private, max-age=30');
     res.set('X-DomainScout-Radar-Cache', 'miss');
     return res.json(result);
