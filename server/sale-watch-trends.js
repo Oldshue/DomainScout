@@ -1,6 +1,6 @@
 'use strict';
 
-const { SEARCH_VERSION, contentJunk } = require('./sale-watch-search');
+const { SEARCH_VERSION } = require('./sale-watch-search');
 
 const SCHEMA = 'domainscout.sale-watch-trends/v1';
 const VALID_DAYS = new Set([7, 14, 30]);
@@ -327,10 +327,23 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
   // trend; retaining heavyweight example objects for millions of one-offs
   // would defeat the bounded worker contract.
   const counters = new Map();
-  const firstExamples = new Map();
+  const firsts = new Map();
+  const repeated = new Set();
   const firstBuiltExamples = new Map();
   const examples = new Map();
   const builtExamples = new Map();
+  const addCounts = (counts, age, built) => {
+    for (const days of [7, 14, 30]) {
+      const base = days === 7 ? 0 : (days === 14 ? 4 : 8);
+      if (age < days) {
+        counts[base] += 1;
+        if (built) counts[base + 2] += 1;
+      } else if (age < days * 2) {
+        counts[base + 1] += 1;
+        if (built) counts[base + 3] += 1;
+      }
+    }
+  };
   let day = '9999-12-31';
   let domain = '\uffff';
   let examined = 0;
@@ -345,38 +358,43 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
       const built = isBuilt(row);
       const rawWords = String(row.label_words || row.name || '').split(/\s+/).filter(Boolean);
       const junk = row.junk == null
-        ? (contentJunk(null, rawWords) || (row.site_class === 'built' && !row.site && !row.theme))
+        ? (row.site_class === 'built' && !row.site && !row.theme)
         : Number(row.junk) !== 0;
       if (junk) continue;
       const words = [...new Set(rawWords.filter(word => keepWord(word, rowTld)))];
       for (const keyword of words) {
         const key = `${keyword}\u0000${rowTld || 'other'}`;
-        let counts = counters.get(key);
-        if (!counts) { counts = new Uint32Array(12); counters.set(key, counts); }
-        for (const days of [7, 14, 30]) {
-          const period = age < days ? `current${days}` : (age < days * 2 ? `prior${days}` : null);
-          if (period) {
-            const base = days === 7 ? 0 : (days === 14 ? 4 : 8);
-            const prior = period.startsWith('prior') ? 1 : 0;
-            counts[base + prior] += 1;
-            if (built) counts[base + 2 + prior] += 1;
-          }
+        let counts;
+        if (repeated.has(keyword)) {
+          counts = counters.get(key);
+          if (!counts) { counts = new Uint32Array(12); counters.set(key, counts); }
+          addCounts(counts, age, built);
+        } else if (firsts.has(keyword)) {
+          const [firstTld, encoded] = firsts.get(keyword).split('\u0000');
+          const firstCode = Number(encoded);
+          const firstKey = `${keyword}\u0000${firstTld}`;
+          let firstCounts = counters.get(firstKey);
+          if (!firstCounts) { firstCounts = new Uint32Array(12); counters.set(firstKey, firstCounts); }
+          addCounts(firstCounts, firstCode & 63, (firstCode & 64) !== 0);
+          counts = counters.get(key);
+          if (!counts) { counts = new Uint32Array(12); counters.set(key, counts); }
+          addCounts(counts, age, built);
+          firsts.delete(keyword);
+          repeated.add(keyword);
+          if (firstBuiltExamples.has(keyword)) builtExamples.set(firstKey, [firstBuiltExamples.get(keyword)]);
+        } else {
+          firsts.set(keyword, `${rowTld || 'other'}\u0000${age | (built ? 64 : 0)}`);
+          if (built && age < 30) firstBuiltExamples.set(keyword, { domain: row.domain, day: row.report_day, tld: rowTld, siteClass: row.site_class || null, built, destinationUrl: /^https?:\/\//i.test(String(row.destination_url || '')) ? row.destination_url : `https://${row.domain}/`, destinationTitle: row.destination_title || null });
         }
-        if (age < 30) {
+        if (repeated.has(keyword) && age < 30) {
           const example = { domain: row.domain, day: row.report_day, tld: rowTld, siteClass: row.site_class || null, built, destinationUrl: /^https?:\/\//i.test(String(row.destination_url || '')) ? row.destination_url : `https://${row.domain}/`, destinationTitle: row.destination_title || null };
-          if (!firstExamples.has(key)) firstExamples.set(key, example);
-          else {
-            let list = examples.get(key);
-            if (!list) { list = [firstExamples.get(key)]; examples.set(key, list); }
-            if (list.length < 5) list.push(example);
-          }
+          let list = examples.get(key);
+          if (!list) { list = []; examples.set(key, list); }
+          if (list.length < 5) list.push(example);
           if (built) {
-            if (!firstBuiltExamples.has(key)) firstBuiltExamples.set(key, example);
-            else {
-              let list = builtExamples.get(key);
-              if (!list) { list = [firstBuiltExamples.get(key)]; builtExamples.set(key, list); }
-              if (list.length < 5) list.push(example);
-            }
+            let builtList = builtExamples.get(key);
+            if (!builtList) { builtList = []; builtExamples.set(key, builtList); }
+            if (builtList.length < 5) builtList.push(example);
           }
         }
       }
@@ -385,7 +403,7 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
     const last = rows[rows.length - 1];
     day = last.report_day;
     domain = last.domain;
-    if (onProgress && examined % 10000 < batch) onProgress({ phase: 'trend summary', indexed: counters.size, examined });
+    if (onProgress && examined % 10000 < batch) onProgress({ phase: 'trend summary', indexed: repeated.size, examined });
     await new Promise(resolve => setImmediate(resolve));
   }
   const admitted = new Map();
@@ -398,8 +416,8 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
     const keyword = key.slice(0, key.lastIndexOf('\u0000'));
     if ((keywordCurrent.get(keyword) || 0) >= 2) admitted.set(key, {
       counts,
-      examples: examples.get(key) || (firstExamples.has(key) ? [firstExamples.get(key)] : []),
-      builtExamples: builtExamples.get(key) || (firstBuiltExamples.has(key) ? [firstBuiltExamples.get(key)] : []),
+      examples: examples.get(key) || builtExamples.get(key) || [],
+      builtExamples: builtExamples.get(key) || [],
     });
   }
   counters.clear();
