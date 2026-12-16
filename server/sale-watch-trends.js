@@ -1,6 +1,6 @@
 'use strict';
 
-const { SEARCH_VERSION } = require('./sale-watch-search');
+const { SEARCH_VERSION, contentJunk } = require('./sale-watch-search');
 
 const SCHEMA = 'domainscout.sale-watch-trends/v1';
 const VALID_DAYS = new Set([7, 14, 30]);
@@ -301,7 +301,7 @@ function emptyResult(query, extraMeta = {}) {
   };
 }
 
-async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batch = 2000 } = {}) {
+async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batch = 20000 } = {}) {
   db.exec(`CREATE TABLE IF NOT EXISTS ${SUMMARY_TABLE} (
     generation TEXT NOT NULL, keyword TEXT NOT NULL, tld TEXT NOT NULL,
     current7 INTEGER, prior7 INTEGER, current7_built INTEGER, prior7_built INTEGER,
@@ -310,41 +310,47 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
     examples TEXT, built_examples TEXT,
     PRIMARY KEY (generation, keyword, tld)
   ) WITHOUT ROWID`);
-  const revision = db.prepare(`SELECT MAX(report_day) latestDay FROM sale_watch_search_docs WHERE search_version = ?`).get(SEARCH_VERSION);
+  const revision = db.prepare('SELECT MAX(report_day) latestDay FROM sale_watch_search_docs').get();
   if (!revision.latestDay) return { indexed: 0, examined: 0, exhausted: false, summary: false };
   const latestDay = revision.latestDay;
   const priorFrom = dayOffset(latestDay, -59);
-  const coverage = db.prepare(`SELECT COUNT(*) totalRows, SUM(search_version = @version) indexedRows,
-      MIN(CASE WHEN search_version = @version THEN report_day END) oldestDay
+  const coverage = db.prepare(`SELECT COUNT(*) totalRows, MIN(report_day) oldestDay
     FROM sale_watch_search_docs WHERE report_day BETWEEN @from AND @to`)
-    .get({ version: SEARCH_VERSION, from: priorFrom, to: latestDay });
-  if (Number(coverage.indexedRows || 0) !== Number(coverage.totalRows || 0)) {
-    return { indexed: 0, examined: 0, exhausted: false, summary: false, pending: Number(coverage.totalRows || 0) - Number(coverage.indexedRows || 0) };
-  }
-  const select = db.prepare(`SELECT id, domain, label_words, report_day, tld, site_class, buyer_use,
-      destination_url, destination_title
-    FROM sale_watch_search_docs
-    WHERE search_version = @version AND report_day BETWEEN @from AND @to
-      AND junk = 0 AND kit = 0 AND expiry_origin = 0
-      AND tld NOT IN ('xyz','shop','info') AND (report_day, id) < (@day, @id)
-    ORDER BY report_day DESC, id DESC LIMIT @take`);
+    .get({ from: priorFrom, to: latestDay });
+  const select = db.prepare(`SELECT domain, name, label_words, site, theme, report_day, tld,
+      site_class, buyer_use, destination_url, destination_title, junk, kit, expiry_origin
+    FROM sale_watch_search_docs INDEXED BY idx_sale_watch_search_docs_census
+    WHERE report_day BETWEEN @from AND @to
+      AND (report_day, domain) < (@day, @domain)
+    ORDER BY report_day DESC, domain DESC LIMIT @take`);
   // First pass keeps only compact counters. A unique label token is not a
   // trend; retaining heavyweight example objects for millions of one-offs
   // would defeat the bounded worker contract.
   const counters = new Map();
+  const firstExamples = new Map();
+  const firstBuiltExamples = new Map();
+  const examples = new Map();
+  const builtExamples = new Map();
   let day = '9999-12-31';
-  let id = Number.MAX_SAFE_INTEGER;
+  let domain = '\uffff';
   let examined = 0;
   const latestMs = Date.parse(`${latestDay}T00:00:00Z`);
   while (true) {
-    const rows = select.all({ version: SEARCH_VERSION, from: priorFrom, to: latestDay, day, id, take: batch });
+    const rows = select.all({ from: priorFrom, to: latestDay, day, domain, take: batch });
     for (const row of rows) {
       examined += 1;
+      const rowTld = row.tld || String(row.domain || '').split('.').slice(1).join('.');
+      if (LOW_QUALITY_TLDS.has(rowTld) || Number(row.kit) !== 0 || Number(row.expiry_origin) !== 0) continue;
       const age = Math.floor((latestMs - Date.parse(`${row.report_day}T00:00:00Z`)) / 86400000);
       const built = isBuilt(row);
-      const words = [...new Set(String(row.label_words || '').split(/\s+/).filter(word => keepWord(word, row.tld)))];
+      const rawWords = String(row.label_words || row.name || '').split(/\s+/).filter(Boolean);
+      const junk = row.junk == null
+        ? (contentJunk(null, rawWords) || (row.site_class === 'built' && !row.site && !row.theme))
+        : Number(row.junk) !== 0;
+      if (junk) continue;
+      const words = [...new Set(rawWords.filter(word => keepWord(word, rowTld)))];
       for (const keyword of words) {
-        const key = `${keyword}\u0000${row.tld || 'other'}`;
+        const key = `${keyword}\u0000${rowTld || 'other'}`;
         let counts = counters.get(key);
         if (!counts) { counts = new Uint32Array(12); counters.set(key, counts); }
         for (const days of [7, 14, 30]) {
@@ -356,12 +362,29 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
             if (built) counts[base + 2 + prior] += 1;
           }
         }
+        if (age < 30) {
+          const example = { domain: row.domain, day: row.report_day, tld: rowTld, siteClass: row.site_class || null, built, destinationUrl: /^https?:\/\//i.test(String(row.destination_url || '')) ? row.destination_url : `https://${row.domain}/`, destinationTitle: row.destination_title || null };
+          if (!firstExamples.has(key)) firstExamples.set(key, example);
+          else {
+            let list = examples.get(key);
+            if (!list) { list = [firstExamples.get(key)]; examples.set(key, list); }
+            if (list.length < 5) list.push(example);
+          }
+          if (built) {
+            if (!firstBuiltExamples.has(key)) firstBuiltExamples.set(key, example);
+            else {
+              let list = builtExamples.get(key);
+              if (!list) { list = [firstBuiltExamples.get(key)]; builtExamples.set(key, list); }
+              if (list.length < 5) list.push(example);
+            }
+          }
+        }
       }
     }
     if (rows.length < batch) break;
     const last = rows[rows.length - 1];
     day = last.report_day;
-    id = last.id;
+    domain = last.domain;
     if (onProgress && examined % 10000 < batch) onProgress({ phase: 'trend summary', indexed: counters.size, examined });
     await new Promise(resolve => setImmediate(resolve));
   }
@@ -373,34 +396,13 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
   }
   for (const [key, counts] of counters) {
     const keyword = key.slice(0, key.lastIndexOf('\u0000'));
-    if ((keywordCurrent.get(keyword) || 0) >= 2) admitted.set(key, { counts, examples: [], builtExamples: [] });
+    if ((keywordCurrent.get(keyword) || 0) >= 2) admitted.set(key, {
+      counts,
+      examples: examples.get(key) || (firstExamples.has(key) ? [firstExamples.get(key)] : []),
+      builtExamples: builtExamples.get(key) || (firstBuiltExamples.has(key) ? [firstBuiltExamples.get(key)] : []),
+    });
   }
   counters.clear();
-  // Second pass attaches bounded concrete evidence only to repeated current
-  // keywords that can actually appear in the trend result.
-  day = '9999-12-31';
-  id = Number.MAX_SAFE_INTEGER;
-  while (true) {
-    const rows = select.all({ version: SEARCH_VERSION, from: priorFrom, to: latestDay, day, id, take: batch });
-    for (const row of rows) {
-      const age = Math.floor((latestMs - Date.parse(`${row.report_day}T00:00:00Z`)) / 86400000);
-      if (age >= 30) continue;
-      const built = isBuilt(row);
-      const words = [...new Set(String(row.label_words || '').split(/\s+/).filter(word => keepWord(word, row.tld)))];
-      for (const keyword of words) {
-        const bucket = admitted.get(`${keyword}\u0000${row.tld || 'other'}`);
-        if (!bucket || (bucket.examples.length >= 5 && (!built || bucket.builtExamples.length >= 5))) continue;
-        const example = { domain: row.domain, day: row.report_day, tld: row.tld, siteClass: row.site_class || null, built, destinationUrl: /^https?:\/\//i.test(String(row.destination_url || '')) ? row.destination_url : `https://${row.domain}/`, destinationTitle: row.destination_title || null };
-        if (bucket.examples.length < 5) bucket.examples.push(example);
-        if (built && bucket.builtExamples.length < 5) bucket.builtExamples.push(example);
-      }
-    }
-    if (rows.length < batch) break;
-    const last = rows[rows.length - 1];
-    day = last.report_day;
-    id = last.id;
-    await new Promise(resolve => setImmediate(resolve));
-  }
   const generation = `${SEARCH_VERSION}:${latestDay}:${Date.now()}`;
   const insert = db.prepare(`INSERT INTO ${SUMMARY_TABLE} VALUES
     (@generation,@keyword,@tld,@current7,@prior7,@current7_built,@prior7_built,
@@ -424,10 +426,11 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
   for (const days of [7, 14, 30]) {
     const currentFrom = dayOffset(latestDay, -(days - 1));
     windows[String(days)] = { current: { from: currentFrom, to: latestDay }, prior: { from: dayOffset(currentFrom, -days), to: dayOffset(currentFrom, -1) } };
-    windows[String(days)].indexedRowsInWindow = Number(db.prepare(`SELECT COUNT(*) n FROM sale_watch_search_docs WHERE search_version = ? AND report_day BETWEEN ? AND ?`).get(SEARCH_VERSION, currentFrom, latestDay).n || 0);
+    windows[String(days)].indexedRowsInWindow = Number(db.prepare('SELECT COUNT(*) n FROM sale_watch_search_docs WHERE report_day BETWEEN ? AND ?').get(currentFrom, latestDay).n || 0);
   }
-  const excluded = Number(db.prepare(`SELECT COUNT(*) n FROM sale_watch_search_docs WHERE search_version = ? AND report_day BETWEEN ? AND ? AND tld IN ('xyz','shop','info')`).get(SEARCH_VERSION, priorFrom, latestDay).n || 0);
-  const meta = { generation, latestIndexedDay: latestDay, windows, excludedLowQualityTldRows: excluded, coverage: 'complete', availableHistoryDays: 60, indexedRowsAcrossComparison: Number(coverage.indexedRows || 0), totalRowsAcrossComparison: Number(coverage.totalRows || 0) };
+  const excluded = Number(db.prepare(`SELECT COUNT(*) n FROM sale_watch_search_docs WHERE report_day BETWEEN ? AND ? AND (tld IN ('xyz','shop','info') OR (tld IS NULL AND (domain LIKE '%.xyz' OR domain LIKE '%.shop' OR domain LIKE '%.info')))` ).get(priorFrom, latestDay).n || 0);
+  const availableHistoryDays = coverage.oldestDay ? Math.floor((Date.parse(`${latestDay}T00:00:00Z`) - Date.parse(`${coverage.oldestDay}T00:00:00Z`)) / 86400000) + 1 : 0;
+  const meta = { generation, latestIndexedDay: latestDay, windows, excludedLowQualityTldRows: excluded, coverage: availableHistoryDays >= 60 ? 'complete' : 'partial', availableHistoryDays, indexedRowsAcrossComparison: Number(coverage.totalRows || 0), totalRowsAcrossComparison: Number(coverage.totalRows || 0) };
   db.prepare(`INSERT INTO sale_watch_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(SUMMARY_META_KEY, JSON.stringify(meta));
   db.prepare(`DELETE FROM ${SUMMARY_TABLE} WHERE generation <> ?`).run(generation);
   return { indexed: values.length, examined, exhausted: true, summary: true, generation };
