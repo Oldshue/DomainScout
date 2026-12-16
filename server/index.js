@@ -155,11 +155,8 @@ const {
   buildPortfolioRadarResult,
   parsePortfolioRadarQuery,
 } = require('./portfolio-radar');
-const {
-  readIndexedLiveSiblingSites,
-  readMaterializedExtensionEvidence,
-} = require('./portfolio-radar-indexes');
 const portfolioRadarCache = require('./portfolio-radar-cache');
+const portfolioRadarEvidenceQuery = require('./portfolio-radar-evidence-query');
 const portfolioRadarProviderQuery = require('./portfolio-radar-provider-query');
 const { normalizePrefix } = require('./research-prefix-index');
 const { ACTIVE_AUCTION_STREAMS, activeAuctionWhere, inactiveListingWhere, purgeEndedAuctions } = require('./auction-cleanup');
@@ -10160,7 +10157,8 @@ app.get('/api/portfolio-radar', async (req, res) => {
       res.set('X-DomainScout-Radar-Cache', 'hit');
       return res.json(cachedRadar);
     }
-    const poolLimit = Math.min(2_000, Math.max(250, options.limit * 8));
+    const postJoinCanCull = options.minTlds > 0 || options.onlyWithLiveSibling;
+    const poolLimit = Math.min(2_000, Math.max(postJoinCanCull ? 250 : 50, options.limit * (postJoinCanCull ? 8 : 3)));
     const nowMs = Date.now();
     const dateWindow = options.endingWithinHours == null ? null : {
       start: new Date(nowMs + 1).toISOString(),
@@ -10257,14 +10255,25 @@ app.get('/api/portfolio-radar', async (req, res) => {
 
     const uniqueCandidates = [...new Map(candidates.map(row => [String(row.domain || '').toLowerCase(), row])).values()];
     const bases = [...new Set(uniqueCandidates.map(row => portfolioBaseName(row.domain)).filter(Boolean))];
-    const extensionEvidenceByBase = readMaterializedExtensionEvidence(db, bases);
-    const domainsByBase = new Map();
     const commonSiblingTlds = ['.ai', '.io', '.co', '.app', '.dev', '.net', '.org'];
-    for (const base of bases) {
-      const evidenceTlds = extensionEvidenceByBase.get(base)?.tlds || [];
-      domainsByBase.set(base, [...new Set([...evidenceTlds, ...commonSiblingTlds])].map(tld => `${base}${tld}`));
+    const evidenceProjection = await portfolioRadarEvidenceQuery.query({
+      dbPath: path.join(DATA_BASE_PATH, 'domains.db'),
+      universeDir: universeLane.directory,
+      bases,
+      commonSiblingTlds,
+    }).catch(error => ({ ok: false, error: error.message }));
+    const extensionEvidenceByBase = new Map(evidenceProjection.extensionEvidence || []);
+    const liveEvidence = {
+      sitesByBase: new Map(evidenceProjection.liveSites || []),
+      receipts: evidenceProjection.liveReceipts || [],
+    };
+    if (!evidenceProjection.ok) {
+      for (const source of Object.values(coverage)) {
+        source.complete = false;
+        source.partial = true;
+        source.reason = source.reason || `indexed evidence unavailable: ${evidenceProjection.error}`;
+      }
     }
-    const liveEvidence = readIndexedLiveSiblingSites(universeLane.directory, domainsByBase, { days: 7 });
 
     const dictionary = emergentKeywordsModule.loadDictionary();
     const lexicalWordsByBase = new Map();
