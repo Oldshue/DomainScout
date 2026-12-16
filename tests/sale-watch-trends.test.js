@@ -14,7 +14,8 @@ function fixture() {
     id INTEGER PRIMARY KEY, domain TEXT UNIQUE, label_words TEXT, report_day TEXT, tld TEXT,
     site_class TEXT, buyer_use INTEGER, destination_url TEXT, destination_title TEXT,
     junk INTEGER, kit INTEGER, expiry_origin INTEGER, search_version TEXT, updated_at INTEGER
-  ); CREATE INDEX trend_days ON sale_watch_search_docs(search_version, report_day, tld);`);
+  ); CREATE INDEX trend_days ON sale_watch_search_docs(search_version, report_day, tld);
+  CREATE TABLE sale_watch_meta (key TEXT PRIMARY KEY, value TEXT);`);
   const add = db.prepare(`INSERT INTO sale_watch_search_docs
     (domain,label_words,report_day,tld,site_class,buyer_use,destination_url,destination_title,junk,kit,expiry_origin,search_version)
     VALUES (@domain,@words,@day,@tld,@site,@buyer,@url,@title,@junk,@kit,@expiry,@version)`);
@@ -89,6 +90,20 @@ test('coverage is partial until two equal windows are actually indexed', () => {
   db.prepare('UPDATE sale_watch_search_docs SET search_version = ?').run(search.SEARCH_VERSION);
   db.prepare("DELETE FROM sale_watch_search_docs WHERE report_day < '2026-12-01'").run();
   assert.equal(trends.readSaleWatchTrends(db, { days: 30, sort: 'count' }).meta.coverage, 'partial');
+  db.close();
+});
+
+test('materialized summary preserves counts, lift, TLD mix, and examples without scanning documents on reads', async () => {
+  const db = fixture();
+  const built = await trends.rebuildTrendSummary(db, { batch: 3 });
+  assert.equal(built.summary, true);
+  assert.ok(built.indexed > 0);
+  const out = trends.readSaleWatchTrends(db, { days: 30, q: 'lantern' });
+  assert.deepEqual({ current: out.keywords[0].currentCount, prior: out.keywords[0].priorCount, built: out.keywords[0].builtCount }, { current: 2, prior: 1, built: 1 });
+  assert.deepEqual(out.keywords[0].tldBreakdown, { com: 1, ai: 1, io: 0, other: 0 });
+  assert.equal(out.keywords[0].examples[0].domain, 'brasslantern.com');
+  db.prepare('DELETE FROM sale_watch_search_docs').run();
+  assert.equal(trends.readSaleWatchTrends(db, { days: 30, q: 'lantern', sort: 'count' }).keywords[0].currentCount, 2);
   db.close();
 });
 
