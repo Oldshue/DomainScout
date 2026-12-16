@@ -4495,8 +4495,14 @@ let _gdWorker = null;
 let _gdWorkerRecyclePromise = null;
 let _gdWorkerSeq = 0;
 const _gdWorkerPending = new Map();
+let _gdWorkerActiveId = null;
+let _gdWorkerActiveStream = null;
 const _gdWorkerReadyByStream = new Map();
 const _gdWorkerWarmingByStream = new Set();
+const PROVIDER_WORKER_HARD_TIMEOUT_MS = Math.max(
+  60_000,
+  Math.min(10 * 60_000, Number(process.env.DOMAINSCOUT_PROVIDER_WORKER_HARD_TIMEOUT_MS) || 180_000),
+);
 
 function goDaddyQueryReadiness() {
   const streams = ['godaddy-auction', 'godaddy-closeout'];
@@ -4522,8 +4528,14 @@ function getGoDaddyWorker() {
     // A superseded worker may emit exit after its replacement is already serving.
     // Never let that old lifecycle event reject the replacement's requests.
     if (_gdWorker !== w) return;
-    for (const [, p] of _gdWorkerPending) { clearTimeout(p.timer); p.reject(err); }
+    for (const [, p] of _gdWorkerPending) {
+      clearTimeout(p.timer);
+      clearTimeout(p.hardTimer);
+      if (!p.settled) p.reject(err);
+    }
     _gdWorkerPending.clear();
+    _gdWorkerActiveId = null;
+    _gdWorkerActiveStream = null;
     _gdWorkerReadyByStream.clear();
     _gdWorkerWarmingByStream.clear();
     _gdWorkerLoadedEvidenceKeys.clear();
@@ -4535,9 +4547,23 @@ function getGoDaddyWorker() {
     if (!p) return;
     _gdWorkerPending.delete(m.id);
     clearTimeout(p.timer);
+    clearTimeout(p.hardTimer);
+    if (_gdWorkerActiveId === m.id) {
+      _gdWorkerActiveId = null;
+      _gdWorkerActiveStream = null;
+    }
     _gdWorkerWarmingByStream.delete(p.stream);
-    if (m.ok && !m.missing) _gdWorkerReadyByStream.set(p.stream, m.generatedAt || true);
-    p.resolve(m);
+    if (m.ok && !m.missing) {
+      // The worker deliberately retains one parsed million-row snapshot at a time.
+      // Loading a different stream releases the former cache, so readiness must
+      // describe that one retained generation rather than accumulate stale flags.
+      _gdWorkerReadyByStream.clear();
+      _gdWorkerReadyByStream.set(p.stream, m.generatedAt || true);
+    }
+    if (!p.settled) {
+      p.settled = true;
+      p.resolve(m);
+    }
   });
   w.on('error', (err) => failAll(err));
   w.on('exit', () => failAll(new Error('godaddy-worker-exit')));
@@ -4550,12 +4576,15 @@ function recycleGoDaddyQueryWorker(streams) {
   if (!GODADDY_WORKER_ENABLED) return;
   const worker = _gdWorker;
   _gdWorker = null;
+  _gdWorkerActiveId = null;
+  _gdWorkerActiveStream = null;
   _gdWorkerReadyByStream.clear();
   _gdWorkerWarmingByStream.clear();
   _gdWorkerLoadedEvidenceKeys.clear();
   for (const [, pending] of _gdWorkerPending) {
     clearTimeout(pending.timer);
-    pending.reject(new Error('godaddy-worker-refresh-recycle'));
+    clearTimeout(pending.hardTimer);
+    if (!pending.settled) pending.reject(new Error('godaddy-worker-refresh-recycle'));
   }
   _gdWorkerPending.clear();
 
@@ -4580,16 +4609,52 @@ function recycleGoDaddyQueryWorker(streams) {
 
 async function largeProviderWorkerQuery(params, timeoutMs = 8000) {
   if (_gdWorkerRecyclePromise) await _gdWorkerRecyclePromise;
+  // Worker messages are synchronous jobs. Never queue a second cold million-row
+  // parse behind the first: its caller would time out while the abandoned job kept
+  // consuming memory, and alternating streams could grow an invisible backlog.
+  // The active job is allowed to finish after its caller's short HTTP deadline so
+  // the parsed generation becomes warm; concurrent callers get an immediate,
+  // retryable busy response instead of joining that queue.
+  if (_gdWorkerActiveId != null) {
+    const err = new Error('provider-worker-busy');
+    err.stream = _gdWorkerActiveStream;
+    throw err;
+  }
   return new Promise((resolve, reject) => {
     let w;
     try { w = getGoDaddyWorker(); } catch (err) { return reject(err); }
     const id = ++_gdWorkerSeq;
+    _gdWorkerActiveId = id;
+    _gdWorkerActiveStream = params.stream;
+    _gdWorkerWarmingByStream.add(params.stream);
     const timer = setTimeout(() => {
-      if (_gdWorkerPending.has(id)) { _gdWorkerPending.delete(id); reject(new Error('godaddy-worker-timeout')); }
+      const pending = _gdWorkerPending.get(id);
+      if (!pending || pending.settled) return;
+      // Do not delete the job: completion is the warm-up receipt. Keeping exactly
+      // this one pending entry also lets the busy gate prevent a hidden queue.
+      pending.settled = true;
+      reject(new Error('godaddy-worker-timeout'));
     }, timeoutMs);
-    _gdWorkerPending.set(id, { resolve, reject, timer, stream: params.stream });
+    const hardTimer = setTimeout(() => {
+      if (!_gdWorkerPending.has(id)) return;
+      // A genuinely wedged parse must not hold the lane forever. Termination invokes
+      // failAll and the next request creates a clean worker.
+      Promise.resolve(w.terminate()).catch(() => null);
+    }, PROVIDER_WORKER_HARD_TIMEOUT_MS);
+    hardTimer.unref?.();
+    _gdWorkerPending.set(id, { resolve, reject, timer, hardTimer, stream: params.stream, settled: false });
     traceGoDaddy('worker-post', `id=${id} stream=${params.stream} keys=${Object.keys(params.query || {}).sort().join(',')}`);
-    w.postMessage({ id, ...params });
+    try {
+      w.postMessage({ id, ...params });
+    } catch (error) {
+      clearTimeout(timer);
+      clearTimeout(hardTimer);
+      _gdWorkerPending.delete(id);
+      _gdWorkerActiveId = null;
+      _gdWorkerActiveStream = null;
+      _gdWorkerWarmingByStream.delete(params.stream);
+      reject(error);
+    }
   });
 }
 
@@ -5028,6 +5093,7 @@ async function serveGoDaddyViaWorker(req, res, opts) {
     // to be retryable instead of a failure nobody should retry.
     const lifecycleFailure = new Set([
       'godaddy-worker-timeout',
+      'provider-worker-busy',
       'godaddy-worker-exit',
       'godaddy-worker-refresh-recycle',
       'db-read-worker-timeout',
@@ -6694,13 +6760,29 @@ async function serveDomainsPage(req, res) {
   // row clone would only add latency. Same SQL either way → byte-identical results.
   const offloadHeavyRead = DB_READ_WORKER_ENABLED && (
     isVirtualExpiring ||
-    (isVirtualExpired && sortBy !== 'drop_date')
+    (isVirtualExpired && sortBy !== 'drop_date') ||
+    // The All predicate deliberately combines active-auction liveness with the
+    // non-auction catalog. Alternative sorts can require a large temp sort when
+    // SQLite cannot preserve both sides' order. Keep that work off the HTTP loop;
+    // the default discovered-at walk remains on-main because it is indexed/bounded.
+    (isAllView && sortBy !== 'discovered_at')
   );
   const serveRows = (sql) => {
     if (offloadHeavyRead) {
-      dbReadQuery(sql, params)
+      dbReadQuery(sql, params, 30_000, 'catalog')
         .then(rows => finish(rows))
-        .catch(() => { try { finish(db.prepare(sql).all(params)); } catch (err) { if (!res.headersSent) res.status(500).json({ error: String((err && err.message) || err) }); } });
+        .catch((err) => {
+          // Never repeat a timed-out large read synchronously on the HTTP thread.
+          // That former fallback converted one slow sort into an application-wide
+          // stall/502 and could push the main isolate over its heap limit.
+          if (!res.headersSent) res.status(503).json({
+            error: 'catalog-query-busy',
+            message: 'The bounded catalog read is busy. Retry shortly.',
+            retryable: true,
+            retryAfterMs: 2000,
+            detail: String(err?.message || err).slice(0, 200),
+          });
+        });
     } else {
       finish(db.prepare(sql).all(params));
     }

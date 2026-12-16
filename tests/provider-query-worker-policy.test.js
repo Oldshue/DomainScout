@@ -77,3 +77,24 @@ test('the shared provider worker retains only one parsed large snapshot generati
   assert.match(worker, /releaseLargeProviderSnapshotCaches\(registered\)/);
   assert.match(worker, /registered !== stream/);
 });
+
+test('cold provider requests are single-flight and timed-out work becomes the warm generation', () => {
+  const queryStart = server.indexOf('async function largeProviderWorkerQuery');
+  const queryEnd = server.indexOf('// Compatibility name', queryStart);
+  const querySource = server.slice(queryStart, queryEnd);
+  assert.match(querySource, /_gdWorkerActiveId != null/);
+  assert.match(querySource, /provider-worker-busy/);
+  assert.match(querySource, /pending\.settled = true/);
+  assert.doesNotMatch(querySource, /_gdWorkerPending\.delete\(id\);\s*reject\(new Error\('godaddy-worker-timeout'\)/);
+  assert.match(querySource, /PROVIDER_WORKER_HARD_TIMEOUT_MS/);
+});
+
+test('large All-view sorts stay off-main and never retry synchronously after timeout', () => {
+  const offloadStart = server.indexOf('const offloadHeavyRead');
+  const offloadEnd = server.indexOf('// Out-of-range page short-circuit', offloadStart);
+  const offloadSource = server.slice(offloadStart, offloadEnd);
+  assert.match(offloadSource, /isAllView && sortBy !== 'discovered_at'/);
+  assert.match(offloadSource, /catalog-query-busy/);
+  const workerFailure = offloadSource.slice(offloadSource.indexOf('.catch((err)'), offloadSource.indexOf('    } else {'));
+  assert.doesNotMatch(workerFailure, /finish\(db\.prepare\(sql\)\.all\(params\)\)/);
+});

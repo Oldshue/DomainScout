@@ -59,7 +59,16 @@ test('real server/index.js answers health <1s and reports Sale Watch pending whi
   };
   process.once('exit', reap);
   t.after(reap);
-  const baseEnv = { ...process.env, RAILWAY_VOLUME_MOUNT_PATH: dir, DOMAINSCOUT_UNIVERSE_DIR: path.join(dir, 'universe') };
+  const baseEnv = {
+    ...process.env,
+    RAILWAY_VOLUME_MOUNT_PATH: dir,
+    DOMAINSCOUT_UNIVERSE_DIR: path.join(dir, 'universe'),
+    // This regression owns the boot-migration boundary. Do not let real external
+    // provider downloads (hundreds of thousands of rows) race the health deadline
+    // or survive the fixture as unrelated scraper children; refresh behavior has
+    // its own production gates and is intentionally enabled by default elsewhere.
+    DOMAINSCOUT_BACKGROUND_BULK_REFRESH_ENABLED: '0',
+  };
   delete baseEnv.DOMAINSCOUT_SKIP_DB_MAINTENANCE;
   delete baseEnv.DOMAINSCOUT_DEFER_DB_MAINTENANCE;
   delete baseEnv.DOMAINSCOUT_SALE_WATCH_RECON_ENABLED;
