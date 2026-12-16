@@ -1035,7 +1035,6 @@ module.exports = {
   buildSearchDocument,
   domainSubstringMatch,
   censusFacts,
-  contentJunk,
   matchDocument,
   evaluateMatch,
   resultRank,
