@@ -124,7 +124,9 @@ async function runBulkPass(db, options = {}, { onProgress = null, onBatch = null
   const ledgerBetweenSlices = options.ledger !== false ? runLedger : null;
   const slicedAssessments = (stage, extra) => timed(stage, () => require('./sale-watch-assessments').ensureStoredAssessments(db, { now: now(), onProgress, onBatch, sliceRows, onSlice: ledgerBetweenSlices, ...extra }));
   if (options.assessments !== false) windowResult = await slicedAssessments('assess-window', { windowOnly: true });
-  if (options.search !== false) Object.assign(result, await timed('search', () => search.ensureSearchIndex(db, { ...options, onProgress, onBatch })));
+  if (options.search !== false) Object.assign(result, await timed('search', () => options.trendsOnly === true
+    ? search.backfillTrendDocuments(db, { ...options, onProgress, onBatch })
+    : search.ensureSearchIndex(db, { ...options, onProgress, onBatch })));
   // The candidate API's bounded pass depends on the trigger-maintained
   // per-day destination census.  Assessment-only maintenance deliberately
   // skips the much larger search-document pass, but it must still be able to

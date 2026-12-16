@@ -59,6 +59,29 @@ function fileDb() {
 const unindexed = db => db.prepare('SELECT COUNT(*) AS n FROM sale_watch_candidates WHERE search_text IS NULL').get().n;
 const byVersion = db => Object.fromEntries(db.prepare(`SELECT COALESCE(search_version, 'null') AS v, COUNT(*) AS n FROM ${search.DOCS_TABLE} GROUP BY 1`).all().map(r => [r.v, r.n]));
 
+test('trend-only backfill refreshes recent facts without rewriting FTS or older documents', async () => {
+  const db = new Database(':memory:');
+  ensureReconstructionSchema(db);
+  search.ensureSearchSchema(db);
+  insertRows(db, ['copperlantern.com', 'orchardthistle.com']);
+  await search.indexAllMissingSearchDocuments(db);
+  db.prepare(`UPDATE ${search.DOCS_TABLE} SET search_version = 'older'`).run();
+  db.prepare(`UPDATE ${search.DOCS_TABLE} SET report_day = '2026-07-01' WHERE domain = 'orchardthistle.com'`).run();
+  const ftsBefore = search.searchCandidates(db, 'copper').matches.size;
+  const result = await indexer.runBulkPass(db, {
+    trendsOnly: true, sinceDays: 60, now: NOW,
+    assessments: false, candidateKeys: false, probeBacklog: false,
+    destinationDays: false, ledger: false,
+  });
+  assert.equal(result.indexed, 1);
+  assert.equal(search.searchCandidates(db, 'copper').matches.size, ftsBefore);
+  assert.deepEqual(byVersion(db), { [search.SEARCH_VERSION]: 1, older: 1 });
+  const recent = db.prepare(`SELECT label_words, tld FROM ${search.DOCS_TABLE} WHERE domain = ?`).get('copperlantern.com');
+  assert.equal(recent.label_words, 'copper lantern');
+  assert.equal(recent.tld, 'com');
+  db.close();
+});
+
 test('a census-only maintenance pass makes candidate reads bounded without rebuilding search documents', async () => {
   const db = new Database(':memory:');
   ensureReconstructionSchema(db);

@@ -82,6 +82,11 @@ test('built scope changes current/prior counts and examples while retaining sale
 test('coverage is partial until two equal windows are actually indexed', () => {
   const db = fixture();
   assert.equal(trends.readSaleWatchTrends(db, { days: 30 }).meta.coverage, 'complete');
+  db.prepare("UPDATE sale_watch_search_docs SET search_version = 'older' WHERE domain = 'orchardlane.com'").run();
+  const stale = trends.readSaleWatchTrends(db, { days: 30, sort: 'built' });
+  assert.equal(stale.meta.coverage, 'partial');
+  assert.equal(stale.meta.indexedRowsAcrossComparison + 1, stale.meta.totalRowsAcrossComparison);
+  db.prepare('UPDATE sale_watch_search_docs SET search_version = ?').run(search.SEARCH_VERSION);
   db.prepare("DELETE FROM sale_watch_search_docs WHERE report_day < '2026-12-01'").run();
   assert.equal(trends.readSaleWatchTrends(db, { days: 30, sort: 'count' }).meta.coverage, 'partial');
   db.close();
@@ -128,5 +133,6 @@ test('a versioned trend read model starts backfilling without waiting for a prob
   assert.match(source, /pass: 'search-startup'/);
   assert.match(source, /assessments: false, probeBacklog: false, candidateKeys: false/);
   assert.match(source, /destinationDays: false, ledger: false, purgeOrphans: false/);
+  assert.match(source, /trendsOnly: true, sinceDays: 60, batch: 1000/);
   assert.ok(source.indexOf("pass: 'search-startup'") < source.indexOf("runScheduledProbeWave('startup')"));
 });

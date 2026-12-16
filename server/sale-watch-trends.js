@@ -91,6 +91,10 @@ function readSaleWatchTrends(db, rawQuery = {}, { now = Date.now } = {}) {
       AND tld IN ('xyz','shop','info')`).get({ version: SEARCH_VERSION, from: priorFrom, to: latestDay }).n || 0);
   const history = db.prepare(`SELECT MIN(report_day) oldestDay FROM sale_watch_search_docs
     WHERE search_version = ? AND report_day IS NOT NULL`).get(SEARCH_VERSION);
+  const comparisonCoverage = db.prepare(`SELECT COUNT(*) totalRows,
+      SUM(CASE WHEN search_version = @version THEN 1 ELSE 0 END) indexedRows
+    FROM sale_watch_search_docs WHERE report_day BETWEEN @from AND @to`)
+    .get({ version: SEARCH_VERSION, from: priorFrom, to: latestDay });
 
   const buckets = new Map();
   let indexedRowsInWindow = 0;
@@ -173,8 +177,12 @@ function readSaleWatchTrends(db, rawQuery = {}, { now = Date.now } = {}) {
       latestIndexedDay: latestDay,
       indexedRowsInWindow,
       excludedLowQualityTldRows,
-      coverage: availableDays >= query.days * 2 ? 'complete' : 'partial',
+      coverage: availableDays >= query.days * 2
+        && Number(comparisonCoverage.indexedRows || 0) === Number(comparisonCoverage.totalRows || 0)
+        ? 'complete' : 'partial',
       availableHistoryDays: availableDays,
+      indexedRowsAcrossComparison: Number(comparisonCoverage.indexedRows || 0),
+      totalRowsAcrossComparison: Number(comparisonCoverage.totalRows || 0),
       indexVersion: SEARCH_VERSION,
       indexRevision: fingerprint,
     },
