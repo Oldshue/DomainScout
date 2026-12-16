@@ -2,6 +2,8 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const Database = require('better-sqlite3');
 const {
   ensureReconstructionSchema,
@@ -141,6 +143,51 @@ test('godaddy-query contains search and non-end sort are accurate and fast at cl
   assert.equal(compareNullableValues('2026-12-15T10:00:00Z', '2026-12-15T11:00:00Z', 1), -1);
   assert.equal(compareNullableValues('2026-12-15T11:00:00Z', '2026-12-15T10:00:00Z', 1), 1);
   assert.equal(compareNullableValues('2026-12-15T10:00:00Z', '2026-12-15T10:00:00Z', 1), 0);
+});
+
+test('large provider keyword and price/bid/end sorts retain only a bounded rank window', () => {
+  const columns = [
+    'domain', 'tld', 'stream', 'source', 'auction_price', 'auction_end',
+    'auction_url', 'age_years', 'bid_count', 'length', 'has_numbers', 'has_hyphens', 'tlds_taken',
+  ];
+  const compactColumnIndex = Object.fromEntries(columns.map((column, index) => [column, index]));
+  const count = 300_000;
+  const compactRows = Array.from({ length: count }, (_, index) => {
+    const label = index % 997 === 0 ? `lanternorchard${index}` : `inventoryname${index}`;
+    return [
+      `${label}.com`, '.com', 'unrelated-auction', 'fixture', (index * 17) % 50_000,
+      new Date(Date.parse('2026-12-17T00:00:00Z') + index * 1000).toISOString(),
+      `https://example.test/${index}`, 4, (index * 7) % 80, label.length, 1, 0, index % 12,
+    ];
+  });
+  const index = {
+    stream: 'unrelated-auction', generatedAt: '2026-12-16T00:00:00Z', excludeEnded: true,
+    compactRows, compactColumns: columns, compactColumnIndex,
+  };
+  const common = {
+    pageNum: 1, limitNum: 100, dateWindow: null, dateFilterIgnoredReason: null,
+    nowMs: Date.parse('2026-12-16T00:00:00Z'),
+  };
+
+  for (const [sortBy, sortDir] of [['auction_price', 'DESC'], ['bid_count', 'DESC'], ['auction_end', 'ASC']]) {
+    const started = Date.now();
+    const page = buildPageFromIndex(index, { q: 'lantern', searchMode: 'contains' }, { ...common, sortBy, sortDir });
+    assert.equal(page.total, Math.ceil(count / 997));
+    assert.equal(page.pageRows.length, 100);
+    assert.ok(Date.now() - started < 2_500, `${sortBy} keyword sort exceeded the bounded latency budget`);
+  }
+
+  const started = Date.now();
+  const dense = buildPageFromIndex(index, {}, { ...common, sortBy: 'auction_price', sortDir: 'DESC' });
+  assert.equal(dense.total, count);
+  assert.equal(dense.pageRows.length, 100);
+  assert.ok(Date.now() - started < 2_500, 'dense million-row-class price sort should not materialize every rank key');
+
+  const source = fs.readFileSync(path.join(__dirname, '../server/godaddy-query.js'), 'utf8');
+  const alternateSort = source.slice(source.indexOf("} else if (Array.isArray(index.compactRows)"), source.indexOf('} else {', source.indexOf("} else if (Array.isArray(index.compactRows)")));
+  assert.match(alternateSort, /rankedHeap/);
+  assert.match(alternateSort, /rankedHeap\.length < rankWindow/);
+  assert.doesNotMatch(alternateSort, /keyedMatches/);
 });
 
 test('enqueueNameverseRefreshBatch writes all rows in one transaction and preserves priority order', () => {

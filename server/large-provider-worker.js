@@ -2,7 +2,11 @@
 
 const { parentPort } = require('worker_threads');
 require('./provider-snapshot-registry');
-const { readLargeProviderSnapshotIndex } = require('./large-provider-snapshot');
+const {
+  listLargeProviderStreams,
+  readLargeProviderSnapshotIndex,
+  releaseLargeProviderSnapshotCaches,
+} = require('./large-provider-snapshot');
 const {
   buildPageFromIndex,
   extensionLowerBoundForRow,
@@ -13,6 +17,15 @@ const { buildExplicitSiblingEvidence } = require('./sibling-evidence');
 
 const EVIDENCE_SET_CACHE_MAX = 16;
 const _evidenceSetCache = new Map();
+let _activeSnapshotStream = null;
+
+function retainOnlySnapshotStream(stream) {
+  if (_activeSnapshotStream === stream) return;
+  for (const registered of listLargeProviderStreams()) {
+    if (registered !== stream) releaseLargeProviderSnapshotCaches(registered);
+  }
+  _activeSnapshotStream = stream;
+}
 
 function getOrStoreEvidenceSets(takenInEvidence) {
   const tlds = takenInEvidence.tlds;
@@ -40,6 +53,7 @@ function getOrStoreEvidenceSets(takenInEvidence) {
 parentPort.on('message', (msg) => {
   const { id } = msg || {};
   try {
+    retainOnlySnapshotStream(msg.stream);
     const index = readLargeProviderSnapshotIndex(msg.stream);
     if (!index) {
       parentPort.postMessage({ id, ok: true, missing: true });

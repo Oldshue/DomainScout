@@ -1580,6 +1580,27 @@ a.kw-ext:hover, a.kw-ext:focus-visible { color: var(--text); border-color: var(-
 .filter-more .taken-in-status.inactive { display: none; }
 @media (max-width: 640px) { #last-run { display: none; } }
 
+.radar-panel { height: 100%; overflow: auto; padding: 20px; box-sizing: border-box; }
+.radar-head { display: flex; align-items: end; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
+.radar-head h2 { margin: 0; font-size: 22px; }
+.radar-eyebrow { margin: 0 0 4px; color: var(--accent); font: 10px var(--font-mono); text-transform: uppercase; letter-spacing: .08em; }
+#radar-status, .radar-coverage { color: var(--muted); font: 11px var(--font-mono); }
+.radar-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; padding: 12px; border: 1px solid var(--border); background: var(--surface); }
+.radar-controls label { display: grid; gap: 4px; color: var(--muted); font: 10px var(--font-mono); text-transform: uppercase; }
+.radar-controls input, .radar-controls select { min-width: 100px; padding: 7px 8px; border: 1px solid var(--border); border-radius: 3px; background: var(--bg-card); color: var(--text); font: 12px var(--font-mono); text-transform: none; }
+.radar-controls .radar-check { display: flex; align-items: center; gap: 6px; min-height: 31px; text-transform: none; }
+.radar-controls .radar-check input { min-width: 0; }
+.radar-coverage { margin: 12px 0; line-height: 1.5; }
+.radar-table-wrap { overflow: auto; border: 1px solid var(--border); }
+.radar-table { width: 100%; border-collapse: collapse; font: 11px var(--font-mono); }
+.radar-table th { position: sticky; top: 0; z-index: 1; padding: 8px; background: var(--surface); color: var(--muted); text-align: left; text-transform: uppercase; font-size: 9px; letter-spacing: .05em; }
+.radar-table td { padding: 9px 8px; border-top: 1px solid var(--border-light); vertical-align: top; white-space: nowrap; }
+.radar-table td:first-child { font-weight: 600; }
+.radar-table a { color: var(--accent); text-decoration: none; }
+.radar-table small { display: block; margin-top: 3px; color: var(--muted); font-weight: 400; }
+.radar-empty { padding: 32px !important; color: var(--muted); text-align: center; }
+@media (max-width: 640px) { .radar-panel { padding: 12px; } .radar-head { align-items: start; flex-direction: column; } .radar-controls > label { flex: 1 1 130px; } }
+
 /* Phone: the names table keeps the columns a decision needs (name, extensions,
    price and the two dates). Thirteen fixed-share columns on a 390px screen cut
    every name to its first letter. The rest of a row is in its detail view. */

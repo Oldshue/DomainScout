@@ -382,6 +382,48 @@ function sortGoDaddyCacheRows(rows, sortBy, sortDir) {
   ));
 }
 
+// Keep only the requested ranked window while scanning a large immutable snapshot.
+// The previous non-end-sort path accumulated one object per matching row and then
+// sorted the entire match set. An unfiltered million-row board therefore retained a
+// second, much larger object graph and could exhaust Railway memory. This max-heap
+// retains only the best offset+limit keys while still counting every match exactly.
+function selectBoundedRankedWindow(entries, keep, compare) {
+  const capacity = Math.max(0, Math.trunc(Number(keep) || 0));
+  if (capacity === 0) return [];
+  const heap = [];
+  const worse = (a, b) => compare(a, b) > 0;
+  const swap = (a, b) => { const value = heap[a]; heap[a] = heap[b]; heap[b] = value; };
+  const push = value => {
+    heap.push(value);
+    let child = heap.length - 1;
+    while (child > 0) {
+      const parent = (child - 1) >> 1;
+      if (!worse(heap[child], heap[parent])) break;
+      swap(child, parent);
+      child = parent;
+    }
+  };
+  const replaceWorst = value => {
+    heap[0] = value;
+    let parent = 0;
+    for (;;) {
+      const left = parent * 2 + 1;
+      if (left >= heap.length) break;
+      const right = left + 1;
+      let child = left;
+      if (right < heap.length && worse(heap[right], heap[left])) child = right;
+      if (!worse(heap[child], heap[parent])) break;
+      swap(parent, child);
+      parent = child;
+    }
+  };
+  for (const entry of entries) {
+    if (heap.length < capacity) push(entry);
+    else if (compare(entry, heap[0]) < 0) replaceWorst(entry);
+  }
+  return heap.sort(compare);
+}
+
 // ---------------------------------------------------------------------------------
 // Fresh live-auction override contract.
 //
@@ -758,10 +800,44 @@ function buildPageFromIndex(index, query, options) {
       nowMs,
       compactColumnIndex: index.compactColumnIndex,
     };
-    // Pre-extract sort keys once per matching row (Schwartzian transform) so
-    // sorting dense contains queries (e.g. 13k+ matches by price or length)
-    // avoids O(M log M) tuple lookups and baseName slicing inside the comparator.
-    const keyedMatches = [];
+    // Pre-extract keys once per matching row, but retain only the requested rank
+    // window. This is O(offset+limit) memory even for a million-row unfiltered sort.
+    const rankWindow = offset + limitNum;
+    const rankedHeap = [];
+    const compareKeyed = (a, b) => (
+      compareNullableValues(a.primary, b.primary, dir, stringSort)
+      || compareNullableValues(a.end, b.end, 1)
+      || (a.domain < b.domain ? -1 : a.domain > b.domain ? 1 : 0)
+    );
+    const worse = (a, b) => compareKeyed(a, b) > 0;
+    const swap = (a, b) => { const value = rankedHeap[a]; rankedHeap[a] = rankedHeap[b]; rankedHeap[b] = value; };
+    const retain = value => {
+      if (rankWindow <= 0) return;
+      if (rankedHeap.length < rankWindow) {
+        rankedHeap.push(value);
+        let child = rankedHeap.length - 1;
+        while (child > 0) {
+          const parent = (child - 1) >> 1;
+          if (!worse(rankedHeap[child], rankedHeap[parent])) break;
+          swap(child, parent);
+          child = parent;
+        }
+        return;
+      }
+      if (compareKeyed(value, rankedHeap[0]) >= 0) return;
+      rankedHeap[0] = value;
+      let parent = 0;
+      for (;;) {
+        const left = parent * 2 + 1;
+        if (left >= rankedHeap.length) break;
+        const right = left + 1;
+        let child = left;
+        if (right < rankedHeap.length && worse(rankedHeap[right], rankedHeap[left])) child = right;
+        if (!worse(rankedHeap[child], rankedHeap[parent])) break;
+        swap(parent, child);
+        parent = child;
+      }
+    };
     for (let position = 0; position < index.compactRows.length; position += 1) {
       const tuple = index.compactRows[position];
       if (!rowMatchesQuery(tuple, query, matchOpts)) continue;
@@ -770,22 +846,18 @@ function buildPageFromIndex(index, query, options) {
         const base = baseNameFromRow(tuple, index.compactColumnIndex);
         if (Object.prototype.hasOwnProperty.call(sortValuesByBase, base)) primaryVal = sortValuesByBase[base];
       }
-      keyedMatches.push({
+      retain({
         position,
         primary: primaryVal,
         end: endCol == null ? undefined : tuple[endCol],
         domain: domainCol == null ? '' : String(tuple[domainCol] || ''),
       });
+      total += 1;
     }
-    keyedMatches.sort((a, b) => (
-      compareNullableValues(a.primary, b.primary, dir, stringSort)
-      || compareNullableValues(a.end, b.end, 1)
-      || (a.domain < b.domain ? -1 : a.domain > b.domain ? 1 : 0)
-    ));
-    total = keyedMatches.length;
-    const sliceEnd = Math.min(total, offset + limitNum);
+    rankedHeap.sort(compareKeyed);
+    const sliceEnd = Math.min(rankedHeap.length, offset + limitNum);
     for (let idx = offset; idx < sliceEnd; idx += 1) {
-      pageRows.push(compactIndexRowAt(index, keyedMatches[idx].position));
+      pageRows.push(compactIndexRowAt(index, rankedHeap[idx].position));
     }
   } else {
     const filteredRows = [];
@@ -822,6 +894,7 @@ module.exports = {
   sortGoDaddyCacheRows,
   buildPageFromIndex,
   prepareSparseEvidenceIndex,
+  selectBoundedRankedWindow,
   // Plain-data override contract (normalizer/projector).
   DEFAULT_OVERRIDE_MAX_AGE_MS,
   normalizeOverrideKey,

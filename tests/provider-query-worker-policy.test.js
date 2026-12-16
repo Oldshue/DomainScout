@@ -70,3 +70,10 @@ test('provider-snapshot streams never fall through to SQLite on an unsupported s
   assert.match(route, /sortApplied: providerSort,/);
   assert.match(server, /sortApplied: opts\.sortApplied \|\| null,/);
 });
+
+test('the shared provider worker retains only one parsed large snapshot generation', () => {
+  const worker = fs.readFileSync(path.join(__dirname, '../server/large-provider-worker.js'), 'utf8');
+  assert.match(worker, /retainOnlySnapshotStream\(msg\.stream\)/);
+  assert.match(worker, /releaseLargeProviderSnapshotCaches\(registered\)/);
+  assert.match(worker, /registered !== stream/);
+});

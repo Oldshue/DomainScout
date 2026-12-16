@@ -2468,6 +2468,10 @@ const app = {
       : `<span class="snapshot-mark" title="${evidence.title}">snap</span>`;
   },
   _bidsCell(d) {
+    const stream = String(d?.stream || '');
+    // Auction adapters share the stream suffix; keep this provider-neutral so a
+    // new venue (and historical fixture streams) does not lose real bid evidence.
+    if (!(stream.endsWith('-auction') || stream === 'marketplace')) return '<span class="dot-muted" title="Bids do not apply to this stream">—</span>';
     const evidence = this._auctionValueEvidence(d);
     const dot = evidence.live ? this._liveDot(d) : '';
     const marker = this._auctionValueMarker(evidence);
