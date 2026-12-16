@@ -120,7 +120,7 @@ test('descriptor advertises the authenticated portfolio radar contract', () => {
   ]);
   const source = fs.readFileSync(path.join(__dirname, '../server/index.js'), 'utf8');
   const route = source.slice(source.indexOf("app.get('/api/portfolio-radar'"), source.indexOf('// The day\'s keyword breakdown'));
-  assert.match(route, /readMaterializedExtensionEvidence/);
-  assert.match(route, /readIndexedLiveSiblingSites/);
+  assert.match(route, /portfolioRadarEvidenceQuery\.query/);
+  assert.doesNotMatch(route, /readMaterializedExtensionEvidence\(|readIndexedLiveSiblingSites\(/);
   assert.doesNotMatch(route, /enqueueNameverse|tlds-check|fetchSite|whole-root/i);
 });
