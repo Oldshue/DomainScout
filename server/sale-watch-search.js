@@ -721,7 +721,7 @@ function searchIndexerStatus(db, { now = Date.now() } = {}) {
  */
 async function ensureSearchIndex(db, {
   now = new Date(), sinceDays = null, limit = Infinity, batch = DEFAULT_BATCH, chunk = 2000, onProgress = null, progressEvery = 50000, onBatch = null,
-  destinationDays: rebuildCensus = true,
+  destinationDays: rebuildCensus = true, purgeOrphans = true,
 } = {}) {
   await yieldToEventLoop();
   const started = Date.now();
@@ -729,7 +729,7 @@ async function ensureSearchIndex(db, {
   const rebuild = storedSearchVersion(db) !== SEARCH_VERSION;
   const step = Math.max(1, Math.floor(Number(chunk)) || 2000);
   let purged = 0;
-  const topDoc = Number(db.prepare(`SELECT MAX(id) AS n FROM ${DOCS_TABLE}`).get().n || 0);
+  const topDoc = purgeOrphans ? Number(db.prepare(`SELECT MAX(id) AS n FROM ${DOCS_TABLE}`).get().n || 0) : 0;
   // Orphaned documents are found with a read and deleted only when there are
   // any. 2026-11-12: the unconditional DELETE per id range took the write lock
   // ~1,100 times back to back with nothing to delete, and on a cold cache

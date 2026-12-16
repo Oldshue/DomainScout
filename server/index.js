@@ -9645,7 +9645,7 @@ setTimeout(() => {
       { name: path.join(DATA_BASE_PATH, 'sale_watch.db'), memory: false },
       { pass: 'search-startup', options: {
         assessments: false, probeBacklog: false, candidateKeys: false,
-        destinationDays: false, ledger: false,
+        destinationDays: false, ledger: false, purgeOrphans: false,
       } });
     return request.promise;
   })).then(result => {
