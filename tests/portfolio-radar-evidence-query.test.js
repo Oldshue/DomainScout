@@ -43,5 +43,9 @@ test('default Radar candidate pool is proportional while post-join filters retai
   assert.match(source, /postJoinCanCull = options\.minTlds > 0 \|\| options\.onlyWithLiveSibling/);
   assert.match(source, /postJoinCanCull \? 250 : 50/);
   assert.match(source, /options\.limit \* \(postJoinCanCull \? 8 : 3\)/);
+  assert.match(source, /timeoutMs: 20_000/);
+  assert.match(source, /timeoutMs: 12_000/);
+  assert.match(source, /setTimeout\(\(\) => resolve\(null\), 8_000\)/);
+  assert.match(source, /!providerProjectionFailed && evidenceProjection\.ok && momentumReport/);
   assert.doesNotMatch(source.slice(source.indexOf("app.get('/api/portfolio-radar'"), source.indexOf("app.get('/api/portfolio-radar'") + 12000), /readIndexedLiveSiblingSites\(|readMaterializedExtensionEvidence\(/);
 });
