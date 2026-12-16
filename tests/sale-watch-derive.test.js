@@ -93,12 +93,12 @@ const PRODUCTION_VENUES = Object.freeze({
 
 test('venue class over exactly the production venue strings', () => {
   for (const venue of Object.keys(PRODUCTION_VENUES)) {
-    const want = venue === 'ParkLogic' ? null : venue === 'Spaceship Parking' || venue === 'Dynadot Parking' ? 'registrar default parking' : 'resale marketplace or reseller';
+    const want = venue === 'ParkLogic' ? null : (venue === 'Spaceship Parking' || venue === 'Dynadot Parking' || venue === 'Moniker') ? 'registrar default parking' : 'resale marketplace or reseller';
     assert.equal(d.venueClass(venue), want, venue);
   }
-  // Old rule put every production string on aftermarket; the parking rows now reach builder.
+  // Old rule put every production string on aftermarket; registrar-default rows now reach builder.
   const builderRows = Object.entries(PRODUCTION_VENUES).filter(([v]) => d.tapeForRow({ venue: v, reportDate: '2026-10-20' }).tape === 'builder').reduce((n, [, c]) => n + c, 0);
-  assert.equal(builderRows, 338 + 165);
+  assert.equal(builderRows, 338 + 165 + 9);
 });
 
 test('tape per row: registrar default parking is reseller tape only with stored transfer evidence; marketplace venues unchanged', () => {

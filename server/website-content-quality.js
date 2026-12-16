@@ -7,14 +7,17 @@
 // DOM parsing, corpus join or keyword-seeded research job on the HTTP thread.
 const LATIN_SPAM = /\b(?:casino|gacor|togel|judi|maxwin|hoki|spin manual|scatter hitam|slot\s?(?:88|online|dana|thailand|resmi)|toto\s?(?:gel|slot|macau)|poker|sportsbook|betting|jackpot|lottery|rtp\s*live|porn|xxx|sex videos|escort|viagra|cialis|levitra|without prescription|online pharmacy(?! in)|semalt|indexjump|news insider|crypto exchange|обмен крипт|域名|出售)\b/i;
 // Ordinary appointment slots and Indonesian situs (website) are not gambling.
-const GAMBLING_CONTEXT = /\b(?:slots?\s+(?:gacor|casino|machines?|jackpot)|(?:play|online|casino)\s+(?:online\s+)?slots?|(?:bandar|situs)\s+(?:togel|judi|gacor|slots?))\b/iu;
-const EXPLICIT_NON_LATIN_GAMBLING = /(?:赌场|賭場|博彩|六合彩|老虎机|老虎機|体育投注|體育投注|体育博彩|體育博彩|真人娱乐场|真人娛樂場|казино|игровые автоматы|ставки на спорт|كازينو|القمار|المراهنات|พนันออนไลน์|คาสิโน)/iu;
+const GAMBLING_CONTEXT = /\b(?:slots?\s+(?:gacor|casino|machines?|jackpot)|(?:play|online|casino)\s+(?:online\s+)?slots?|(?:bandar|situs)\s+(?:togel|judi|gacor|slots?)|cassinos?\s+e\s+apostas|apostas\s+esportivas)\b/iu;
+// Indonesian cloaked slot-brand pairings ("TOTO20 x RAWIT128", "TOTONAVI x SUNEO4D",
+// "AZTEC88 x MEDIASLOT78", "NET77 x BADAK178") and Thai direct-slot spam.
+const INDO_SLOT_PAIR = /\b(?:toto[a-z0-9]{2,}|[a-z]+slot\d+|[a-z]{3,}(?:4d|77|88|99|128|138|168|178|188|303|777))\s+x\s+[a-z]{3,}(?:4d|77|88|99|128|138|168|178|188|303|777|slot\d*)\b/i;
+const EXPLICIT_NON_LATIN_GAMBLING = /(?:赌场|賭場|博彩|六合彩|老虎机|老虎機|体育投注|體育投注|体育博彩|體育博彩|真人娱乐场|真人娛樂場|казино|игровые автоматы|ставки на спорт|كازينو|القمار|المراهنات|พนันออนไลน์|คาสิโน|เว็บตรง.{0,24}(?:ปั่นง่าย|จ่ายจริง|สล็อต)|ปั่นง่าย\s*จ่ายจริง)/iu;
 const GAME_PROMOTION = /(?:棋牌|捕鱼|捕魚|真人游戏|真人遊戲|真人娱乐|真人娛樂)/u;
 const MONEY_PROMOTION = /(?:投注|体彩|體彩|彩票|注册即送|註冊即送|注册送|註冊送|返点|返點|充值|儲值|提现|提現|真钱|真錢)/u;
 
 function isSpamText(value) {
   const text = String(value || '');
-  return LATIN_SPAM.test(text) || GAMBLING_CONTEXT.test(text) || EXPLICIT_NON_LATIN_GAMBLING.test(text)
+  return LATIN_SPAM.test(text) || GAMBLING_CONTEXT.test(text) || INDO_SLOT_PAIR.test(text) || EXPLICIT_NON_LATIN_GAMBLING.test(text)
     || (GAME_PROMOTION.test(text) && MONEY_PROMOTION.test(text));
 }
 
@@ -33,7 +36,7 @@ function isDefaultOrChallengeTitle(value) {
 //     whose title merely contains the word is untouched);
 //   * the title names the company that runs the name's nameservers, or the
 //     registrar that holds it, and does not name the domain itself.
-const HOST_STOCK_TITLE = /^(?:parked|bezet!?|gereserveerd|reserved|registered|domain (?:is |has been |name )?(?:reserved|registered|parked)|(?:reserved|registered|parked|default|new) domain(?: name)?|(?:this |the )?(?:domain|website|site|web ?page)(?: name)? (?:has been|is|was)(?: just| already| successfully)? (?:registered|reserved|parked|taken|activated)(?:\b.*)?|domain(?: name)? registered (?:at|with|by|via) .+|domein (?:is )?(?:gereserveerd|geregistreerd|bezet)(?:\b.*)?|domain (?:ist )?(?:reserviert|registriert|geparkt)(?:\b.*)?|diese domain (?:ist|wurde) .+|(?:nom de )?domaine (?:est )?(?:r[ée]serv[ée]|enregistr[ée]|parqu[ée])(?:\b.*)?|dominio (?:est[aá] )?(?:registrado|reservado|aparcado|parcheggiato|registrato)(?:\b.*)?|web ?hosting(?: default)?(?: page)?|hosting default page|default (?:parallels |plesk )?page|domain default page|webspace(?: default page)?|page par d[ée]faut|standaard ?pagina|.{1,40}\s[-–—|:]\s(?:reserved domain|domain reserved|parked domain|domain parked|registered domain|domain registered|default page|placeholder(?: page)?|domain parking|web ?hosting|webhosting))$/iu;
+const HOST_STOCK_TITLE = /^(?:parked|bezet!?|gereserveerd|reserved|registered|your domains|private domain|domain (?:is |has been |name )?(?:reserved|registered|parked)|(?:reserved|registered|parked|default|new) domain(?: name)?|(?:this |the )?(?:domain|website|site|web ?page)(?: name)? (?:has been|is|was)(?: just| already| successfully)? (?:registered|reserved|parked|taken|activated)(?:\b.*)?|domain(?: name)? registered (?:at|with|by|via) .+|domein (?:is )?(?:gereserveerd|geregistreerd|bezet)(?:\b.*)?|domain (?:ist )?(?:reserviert|registriert|geparkt)(?:\b.*)?|diese domain (?:ist|wurde) .+|(?:nom de )?domaine (?:est )?(?:r[ée]serv[ée]|enregistr[ée]|parqu[ée])(?:\b.*)?|dominio (?:est[aá] )?(?:registrado|reservado|aparcado|parcheggiato|registrato)(?:\b.*)?|web ?hosting(?: default)?(?: page)?|hosting default page|default (?:parallels |plesk )?page|domain default page|webspace(?: default page)?|page par d[ée]faut|standaard ?pagina|.{1,40}\s[-–—|:]\s(?:reserved domain|domain reserved|parked domain|domain parked|registered domain|domain registered|default page|placeholder(?: page)?|domain parking|web ?hosting|webhosting))$/iu;
 const HOST_BRAND_STOP = new Set(['domains', 'domain', 'registrar', 'registry', 'hosting', 'internet', 'online', 'network', 'networks', 'solutions', 'services', 'limited', 'company', 'group', 'media', 'digital', 'technology', 'technologies', 'global', 'cloud', 'names', 'name', 'host', 'server', 'servers', 'gmbh', 'corp', 'corporation', 'holdings', 'international', 'communications', 'systems', 'information', 'data', 'site', 'sites', 'webs', 'email', 'mail', 'secure', 'public', 'the', 'register', 'registrar', 'domain', 'world', 'first', 'united', 'american', 'china', 'beijing', 'shanghai', 'hong', 'xiamen', 'chengdu', 'guangdong', 'tucows', 'google', 'amazon', 'alibaba', 'tencent', 'microsoft']);
 function compactText(value) { return String(value || '').toLowerCase().replace(/[^a-z0-9]/g, ''); }
 /** The brand words of the companies behind a name: its nameservers' registrable-domain labels and its registrar's name. */

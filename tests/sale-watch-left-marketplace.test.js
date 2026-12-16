@@ -168,6 +168,8 @@ test('NameBright account nameservers: a HugeDomains purchase held for years coun
   assertSold(entry('heldforyears.com', account, CLOUDFLARE, { rdap: rdap('TurnCommerce, Inc. DBA NameBright.com'), homepage: NO_SITE }));
   const caught = [{ action: 'registration', date: '2026-09-25T00:00:00Z' }, { action: 'expiration', date: '2027-09-25T00:00:00Z' }];
   assertNotSold(entry('caught.com', account, CLOUDFLARE, { rdap: rdap('DropCatch.com 1100 LLC', { events: caught }), homepage: NO_SITE }));
+  assertNotSold(entry('caught34.com', ['ns3.namebrightdns.com', 'ns4.namebrightdns.com'], CLOUDFLARE, { rdap: rdap('DropCatch.com 1100 LLC', { events: caught }), homepage: NO_SITE }));
+  assertNotSold(entry('nationwidepet.com', ['ns1.monikerdns.net', 'ns2.monikerdns.net'], CLOUDFLARE, { rdap: rdap('GoDaddy.com, LLC', { transferAt: '2026-12-01T00:00:00Z' }), homepage: NO_SITE }));
 });
 
 // ── nameserver helpers ───────────────────────────────────────────────────

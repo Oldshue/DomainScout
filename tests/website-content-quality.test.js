@@ -2,7 +2,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { isSpamText } = require('../server/website-content-quality');
+const { isSpamText, isHostDefaultTitle } = require('../server/website-content-quality');
 const { websitePurpose } = require('../server/sale-watch-evidence');
 
 test('explicit multilingual gambling promotions do not become business-adoption evidence', () => {
@@ -21,4 +21,26 @@ test('exact default hosting and verification titles are excluded in fresh observ
   const { isRealTitle } = require('../server/live-sites');
   for (const title of ['Site is created successfully!', '请验证... / Please verify...', 'Please verify...', 'Verify you are human']) assert.equal(isRealTitle(title, 'example.com'), false, title);
   for (const title of ['Success Academy', 'Verify Identity Platform', 'Please Verify Your Business — Acme', 'Created Successfully — a design studio']) assert.equal(isRealTitle(title, 'example.com'), true, title);
+});
+
+test('Indonesian cloaked slot pairings, Thai direct-slot spam, and Portuguese betting spam are flagged', () => {
+  for (const text of [
+    'TOTONAVI x SUNEO4D: Mengenal Sistem Progression dalam Perjalanan Karakter',
+    'TOTO20 x RAWIT128: Sistem Cuaca Dinamis dan Pengaruhnya terhadap Gameplay',
+    'AZTEC88 x MEDIASLOT78: Serunya Menjelajahi Dunia Terbuka Tanpa Panduan Misi',
+    'NET77 x BADAK178: Eksplorasi Bawah Laut Menawarkan Petualangan Berbeda',
+    'khao555 เปิดวาร์ปความรวยเว็บตรง ปั่นง่าย จ่ายจริง ไม่มีกั๊ก',
+    'Cassinos e Apostas Esportivas Seguras | Jogue nos Melhores Sites Brasileiros',
+  ]) assert.equal(isSpamText(text), true, text);
+  for (const text of [
+    'Studio X Labs — Architectural Design',
+    'NCOG Earth: Post-Quantum Blockchain, Wallet and Smart Card',
+    'OrbitalX × AeroInsights Partnership',
+  ]) assert.equal(isSpamText(text), false, text);
+});
+
+test('registrar stock titles Your Domains and Private domain are flagged as host defaults', () => {
+  assert.equal(isHostDefaultTitle('Your Domains', { domain: 'chiroevents.com' }), true);
+  assert.equal(isHostDefaultTitle('Private domain', { domain: 'theenglands.com' }), true);
+  assert.equal(isHostDefaultTitle('Manage Your Domains — Acme DNS', { domain: 'acmedns.com' }), false);
 });
