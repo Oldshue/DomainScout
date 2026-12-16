@@ -29,10 +29,12 @@
 //      (source, range) is never computed twice concurrently.
 
 const crypto = require('crypto');
+const { once } = require('events');
 const fs = require('fs');
 const fsp = require('fs/promises');
 const os = require('os');
 const path = require('path');
+const readline = require('readline');
 const { spawn } = require('child_process');
 
 const {
@@ -229,20 +231,35 @@ function runPython(pythonBin, args, options = {}) {
   });
 }
 
-async function readDayTape(universeDir, day) {
+// Streams a single day's tape/adds.tsv line-by-line without buffering the whole
+// file into V8 heap (daily tapes can be tens of megabytes across multi-week spans).
+async function streamDayTape(universeDir, day, onLine) {
   const addsPath = path.join(universeDir, day, 'tape', 'adds.tsv');
   try {
-    return await fsp.readFile(addsPath, 'utf8');
+    await fsp.access(addsPath, fs.constants.R_OK);
   } catch (error) {
-    if (error.code === 'ENOENT') return null;
+    if (error.code === 'ENOENT') return false;
     throw error;
   }
+  const stream = fs.createReadStream(addsPath, { encoding: 'utf8' });
+  const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+  try {
+    for await (const line of rl) {
+      if (!line) continue;
+      if ((await onLine(line)) === false) break;
+    }
+  } finally {
+    rl.close();
+    stream.destroy();
+  }
+  return true;
 }
 
 // Builds a python work dir with a unioned tape/adds.tsv for [from, to], reporting
-// missing days. Also returns labelIndex: label -> { zones: Set, day: earliest day
-// observed } so the JS response layer can attach zone/day evidence to examples
-// without asking the python engine to carry UI-shaping concerns.
+// missing days. Intentionally does NOT build an in-memory Map over every label in
+// the span (a 28-day span holds millions of unique labels and would exceed main-
+// process heap limits); example zone/day metadata is collected afterward only for
+// the small set of example labels actually returned by the python engine.
 async function buildSpanWorkDir({ universeDir, scratchDir, from, to }) {
   const days = daysBetween(from, to);
   const workDir = await fsp.mkdtemp(path.join(scratchDir, 'span-'));
@@ -251,28 +268,52 @@ async function buildSpanWorkDir({ universeDir, scratchDir, from, to }) {
   const out = fs.createWriteStream(addsPath);
   const daysPresent = [];
   const daysMissing = [];
+  try {
+    for (const day of days) {
+      const present = await streamDayTape(universeDir, day, async line => {
+        const tab1 = line.indexOf('\t');
+        if (tab1 <= 0) return;
+        const tab2 = line.indexOf('\t', tab1 + 1);
+        const zoneRaw = tab2 === -1 ? line.slice(tab1 + 1) : line.slice(tab1 + 1, tab2);
+        const zone = zoneRaw.replace(/^\./, '');
+        if (!zone) return;
+        if (!out.write(`${line}\n`)) await once(out, 'drain');
+      });
+      if (!present) { daysMissing.push(day); continue; }
+      daysPresent.push(day);
+    }
+    await new Promise((resolve, reject) => {
+      out.end(error => (error ? reject(error) : resolve()));
+    });
+  } catch (error) {
+    out.destroy();
+    throw error;
+  }
+  return { workDir, days, daysPresent, daysMissing };
+}
+
+// Collects label -> { zones: Set, day: earliest day observed } ONLY for the small
+// set of example labels returned by theme-convergence.py, keeping memory O(examples)
+// instead of O(all registrations across the span).
+async function collectExampleLabelIndex(universeDir, daysPresent, wantedLabels) {
   const labelIndex = new Map();
-  for (const day of days) {
-    const text = await readDayTape(universeDir, day);
-    if (text === null) { daysMissing.push(day); continue; }
-    daysPresent.push(day);
-    for (const line of text.split(/\r?\n/)) {
-      if (!line) continue;
-      const fields = line.split('\t');
-      if (fields.length < 2) continue;
-      const label = String(fields[0] || '').toLowerCase();
-      const zone = String(fields[1] || '').toLowerCase().replace(/^\./, '');
-      if (!label || !zone) continue;
-      out.write(`${line}\n`);
+  if (!wantedLabels || wantedLabels.size === 0) return labelIndex;
+  for (const day of daysPresent) {
+    await streamDayTape(universeDir, day, line => {
+      const tab1 = line.indexOf('\t');
+      if (tab1 <= 0) return;
+      const label = line.slice(0, tab1).toLowerCase();
+      if (!wantedLabels.has(label)) return;
+      const tab2 = line.indexOf('\t', tab1 + 1);
+      const zoneRaw = tab2 === -1 ? line.slice(tab1 + 1) : line.slice(tab1 + 1, tab2);
+      const zone = zoneRaw.toLowerCase().replace(/^\./, '');
+      if (!zone) return;
       let entry = labelIndex.get(label);
       if (!entry) { entry = { zones: new Set(), day }; labelIndex.set(label, entry); }
       entry.zones.add(zone);
-    }
+    });
   }
-  await new Promise((resolve, reject) => {
-    out.end(error => (error ? reject(error) : resolve()));
-  });
-  return { workDir, days, daysPresent, daysMissing, labelIndex };
+  return labelIndex;
 }
 
 // Builds a python work dir with tape/adds.tsv drawn from the Sale Watch ledger's
@@ -387,15 +428,15 @@ async function zonesPerDayFor(lane, days) {
 async function comPresentFor(universeDir, daysPresent) {
   if (!daysPresent.length) return false;
   for (const day of daysPresent) {
-    const text = await readDayTape(universeDir, day);
-    if (!text) return false;
     let found = false;
-    for (const line of text.split(/\r?\n/)) {
-      if (!line) continue;
-      const fields = line.split('\t');
-      if (String(fields[1] || '').toLowerCase().replace(/^\./, '') === 'com') { found = true; break; }
-    }
-    if (!found) return false;
+    const present = await streamDayTape(universeDir, day, line => {
+      const tab1 = line.indexOf('\t');
+      if (tab1 <= 0) return;
+      const tab2 = line.indexOf('\t', tab1 + 1);
+      const zoneRaw = tab2 === -1 ? line.slice(tab1 + 1) : line.slice(tab1 + 1, tab2);
+      if (zoneRaw.toLowerCase().replace(/^\./, '') === 'com') { found = true; return false; }
+    });
+    if (!present || !found) return false;
   }
   return true;
 }
@@ -776,7 +817,14 @@ function createUniverseThemeEngine(options = {}) {
     const reference = await buildSpanWorkDir({ universeDir, scratchDir: scratchRoot, from: refFrom, to: refTo });
     try {
       const engineOutput = await runEngine(current, reference, DEFAULT_ENGINE_OPTIONS);
-      const themes = transformEngineRows(engineOutput, current.labelIndex);
+      const wantedLabels = new Set();
+      for (const bucket of ['rising', 'new', 'stable', 'fading']) {
+        for (const row of engineOutput[bucket] || []) {
+          for (const label of row.examples || []) wantedLabels.add(String(label).toLowerCase());
+        }
+      }
+      const labelIndex = await collectExampleLabelIndex(universeDir, current.daysPresent, wantedLabels);
+      const themes = transformEngineRows(engineOutput, labelIndex);
       const zonesPerDay = await zonesPerDayFor(lane, current.daysPresent);
       const comPresent = await comPresentFor(universeDir, current.daysPresent);
       const refZonesPerDay = await zonesPerDayFor(lane, reference.daysPresent);
