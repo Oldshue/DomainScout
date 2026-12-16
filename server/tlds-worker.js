@@ -456,6 +456,9 @@ function populateWorkQueue(universe) {
   });
   ins(ordered);
   console.log(`[TLDs Worker] Work queue built: ${ord} names in ${((Date.now() - t) / 1000).toFixed(0)}s`);
+  if (typeof global.gc === 'function') {
+    try { global.gc(); } catch (_) {}
+  }
   return ord;
 }
 
