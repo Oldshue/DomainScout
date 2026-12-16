@@ -154,6 +154,7 @@ const {
   baseName: portfolioBaseName,
   buildPortfolioRadarResult,
   parsePortfolioRadarQuery,
+  selectFairCandidatePool,
 } = require('./portfolio-radar');
 const portfolioRadarCache = require('./portfolio-radar-cache');
 const portfolioRadarEvidenceQuery = require('./portfolio-radar-evidence-query');
@@ -10260,7 +10261,8 @@ app.get('/api/portfolio-radar', async (req, res) => {
     }
 
     const uniqueCandidates = [...new Map(candidates.map(row => [String(row.domain || '').toLowerCase(), row])).values()];
-    const bases = [...new Set(uniqueCandidates.map(row => portfolioBaseName(row.domain)).filter(Boolean))];
+    const evidenceCandidates = selectFairCandidatePool(uniqueCandidates, poolLimit);
+    const bases = [...new Set(evidenceCandidates.map(row => portfolioBaseName(row.domain)).filter(Boolean))];
     const commonSiblingTlds = ['.ai', '.io', '.co', '.app', '.dev', '.net', '.org'];
     const evidenceProjection = await portfolioRadarEvidenceQuery.query({
       dbPath: path.join(DATA_BASE_PATH, 'domains.db'),
@@ -10305,7 +10307,7 @@ app.get('/api/portfolio-radar', async (req, res) => {
 
     const result = buildPortfolioRadarResult({
       options,
-      candidates: uniqueCandidates,
+      candidates: evidenceCandidates,
       extensionEvidenceByBase,
       liveSitesByBase: liveEvidence.sitesByBase,
       momentumByBase,
