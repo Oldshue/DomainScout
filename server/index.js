@@ -159,6 +159,7 @@ const {
   readIndexedLiveSiblingSites,
   readMaterializedExtensionEvidence,
 } = require('./portfolio-radar-indexes');
+const portfolioRadarCache = require('./portfolio-radar-cache');
 const { normalizePrefix } = require('./research-prefix-index');
 const { ACTIVE_AUCTION_STREAMS, activeAuctionWhere, inactiveListingWhere, purgeEndedAuctions } = require('./auction-cleanup');
 const { applyCurrentListingsToSaved, savedDomains, upsertCurrentListings } = require('./saved-listings');
@@ -10132,6 +10133,27 @@ require('./live-sites-feed').registerLiveSitesFeedRoutes(app, liveSitesFeed);
 app.get('/api/portfolio-radar', async (req, res) => {
   try {
     const options = parsePortfolioRadarQuery(req.query, PORTFOLIO_RADAR_STREAMS);
+    const sourceRevisions = options.streams.map(requestedStream => {
+      const stream = requestedStream === 'dropped' ? 'just-dropped' : requestedStream;
+      if (isLargeProviderStream(stream)) {
+        const meta = readLargeProviderSnapshotMeta(stream);
+        return {
+          stream: requestedStream,
+          snapshotSha256: meta?.snapshotSha256 || null,
+          generatedAt: meta?.generatedAt || meta?.verifiedAt || null,
+          count: Number(meta?.count || 0),
+        };
+      }
+      const scrape = latestScrapeForStream(stream);
+      return { stream: requestedStream, ranAt: sqliteUtc(scrape?.ran_at) || null };
+    });
+    const radarCacheKey = portfolioRadarCache.keyFor({ schema: 1, options, sourceRevisions });
+    const cachedRadar = await portfolioRadarCache.read({ dataDir: DATA_BASE_PATH, key: radarCacheKey });
+    if (cachedRadar) {
+      res.set('Cache-Control', 'private, max-age=30');
+      res.set('X-DomainScout-Radar-Cache', 'hit');
+      return res.json(cachedRadar);
+    }
     const poolLimit = Math.min(2_000, Math.max(250, options.limit * 8));
     const nowMs = Date.now();
     const dateWindow = options.endingWithinHours == null ? null : {
@@ -10281,7 +10303,12 @@ app.get('/api/portfolio-radar', async (req, res) => {
       && result.coverage.liveSites.complete
       && result.coverage.keywordMomentum.complete;
     result.coverage.partial = !result.coverage.complete;
+    result.cache = { hit: false, storedAt: result.generatedAt, ttlMs: portfolioRadarCache.DEFAULT_TTL_MS };
+    await portfolioRadarCache.write({ dataDir: DATA_BASE_PATH, key: radarCacheKey, result }).catch(error => {
+      console.warn('[PortfolioRadar] bounded response cache write failed:', error.message);
+    });
     res.set('Cache-Control', 'private, max-age=30');
+    res.set('X-DomainScout-Radar-Cache', 'miss');
     return res.json(result);
   } catch (error) {
     const status = Number(error?.statusCode) || 500;
