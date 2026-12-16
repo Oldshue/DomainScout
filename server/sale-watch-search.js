@@ -695,11 +695,12 @@ async function backfillTrendDocuments(db, {
   const max = Number.isFinite(Number(limit)) && Number(limit) >= 0 ? Math.floor(Number(limit)) : Infinity;
   const size = Math.max(1, Math.floor(Number(batch)) || 1000);
   const select = db.prepare(`SELECT d.id, d.report_day AS day, c.domain, c.evidence_json
-    FROM ${DOCS_TABLE} d JOIN sale_watch_candidates c ON c.domain = d.domain
+    FROM ${DOCS_TABLE} AS d INDEXED BY idx_sale_watch_search_docs_census
+    JOIN sale_watch_candidates c ON c.domain = d.domain
     WHERE d.report_day >= @cutoff
       AND (d.search_version IS NULL OR d.search_version <> @version)
-      AND (d.report_day, d.id) < (@day, @id)
-    ORDER BY d.report_day DESC, d.id DESC LIMIT @take`);
+      AND (d.report_day, d.domain) < (@day, @domain)
+    ORDER BY d.report_day DESC, d.domain DESC LIMIT @take`);
   const update = db.prepare(`UPDATE ${DOCS_TABLE} SET
     label_words = @labelWords, destination_key = @destinationKey,
     expiry_origin = @expiryOrigin, site_class = @siteClass,
@@ -729,7 +730,7 @@ async function backfillTrendDocuments(db, {
     return indexed;
   });
   let cursorDay = DAY_SENTINEL;
-  let cursorId = Number.MAX_SAFE_INTEGER;
+  let cursorDomain = '\uffff';
   let examined = 0;
   let indexed = 0;
   let pages = 0;
@@ -737,14 +738,14 @@ async function backfillTrendDocuments(db, {
   let nextProgress = progressEvery;
   while (examined < max) {
     const take = Math.min(size, max - examined);
-    const rows = select.all({ cutoff, version: SEARCH_VERSION, day: cursorDay, id: cursorId, take });
+    const rows = select.all({ cutoff, version: SEARCH_VERSION, day: cursorDay, domain: cursorDomain, take });
     if (rows.length) {
       indexed += write(rows);
       examined += rows.length;
       pages += 1;
       const last = rows[rows.length - 1];
       cursorDay = last.day;
-      cursorId = last.id;
+      cursorDomain = last.domain;
     }
     if (rows.length < take) exhausted = true;
     if (onProgress && progressEvery > 0 && examined >= nextProgress) {
@@ -1034,6 +1035,7 @@ module.exports = {
   buildSearchDocument,
   domainSubstringMatch,
   censusFacts,
+  contentJunk,
   matchDocument,
   evaluateMatch,
   resultRank,

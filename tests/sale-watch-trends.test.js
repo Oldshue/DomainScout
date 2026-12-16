@@ -11,10 +11,10 @@ const search = require('../server/sale-watch-search');
 function fixture() {
   const db = new Database(':memory:');
   db.exec(`CREATE TABLE sale_watch_search_docs (
-    id INTEGER PRIMARY KEY, domain TEXT UNIQUE, label_words TEXT, report_day TEXT, tld TEXT,
+    id INTEGER PRIMARY KEY, domain TEXT UNIQUE, name TEXT, label_words TEXT, site TEXT, theme TEXT, report_day TEXT, tld TEXT,
     site_class TEXT, buyer_use INTEGER, destination_url TEXT, destination_title TEXT,
     junk INTEGER, kit INTEGER, expiry_origin INTEGER, search_version TEXT, updated_at INTEGER
-  ); CREATE INDEX trend_days ON sale_watch_search_docs(search_version, report_day, tld);
+  ); CREATE INDEX idx_sale_watch_search_docs_census ON sale_watch_search_docs(report_day, domain, tld, site_class, buyer_use);
   CREATE TABLE sale_watch_meta (key TEXT PRIMARY KEY, value TEXT);`);
   const add = db.prepare(`INSERT INTO sale_watch_search_docs
     (domain,label_words,report_day,tld,site_class,buyer_use,destination_url,destination_title,junk,kit,expiry_origin,search_version)

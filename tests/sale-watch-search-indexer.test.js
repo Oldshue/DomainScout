@@ -59,7 +59,7 @@ function fileDb() {
 const unindexed = db => db.prepare('SELECT COUNT(*) AS n FROM sale_watch_candidates WHERE search_text IS NULL').get().n;
 const byVersion = db => Object.fromEntries(db.prepare(`SELECT COALESCE(search_version, 'null') AS v, COUNT(*) AS n FROM ${search.DOCS_TABLE} GROUP BY 1`).all().map(r => [r.v, r.n]));
 
-test('trend-only backfill refreshes recent facts without rewriting FTS or older documents', async () => {
+test('trend-only pass materializes recent facts without rewriting FTS or documents', async () => {
   const db = new Database(':memory:');
   ensureReconstructionSchema(db);
   search.ensureSearchSchema(db);
@@ -73,9 +73,10 @@ test('trend-only backfill refreshes recent facts without rewriting FTS or older 
     assessments: false, candidateKeys: false, probeBacklog: false,
     destinationDays: false, ledger: false,
   });
-  assert.equal(result.indexed, 1);
+  assert.equal(result.examined, 1);
+  assert.equal(result.trendSummary.summary, true);
   assert.equal(search.searchCandidates(db, 'copper').matches.size, ftsBefore);
-  assert.deepEqual(byVersion(db), { [search.SEARCH_VERSION]: 1, older: 1 });
+  assert.deepEqual(byVersion(db), { older: 2 });
   const recent = db.prepare(`SELECT label_words, tld FROM ${search.DOCS_TABLE} WHERE domain = ?`).get('copperlantern.com');
   assert.equal(recent.label_words, 'copper lantern');
   assert.equal(recent.tld, 'com');

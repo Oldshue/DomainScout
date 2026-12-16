@@ -125,11 +125,11 @@ async function runBulkPass(db, options = {}, { onProgress = null, onBatch = null
   const slicedAssessments = (stage, extra) => timed(stage, () => require('./sale-watch-assessments').ensureStoredAssessments(db, { now: now(), onProgress, onBatch, sliceRows, onSlice: ledgerBetweenSlices, ...extra }));
   if (options.assessments !== false) windowResult = await slicedAssessments('assess-window', { windowOnly: true });
   if (options.search !== false) {
-    Object.assign(result, await timed('search', () => options.trendsOnly === true
-      ? search.backfillTrendDocuments(db, { ...options, onProgress, onBatch })
-      : search.ensureSearchIndex(db, { ...options, onProgress, onBatch })));
-    if (options.trendsOnly === true && result.exhausted !== false) {
-      result.trendSummary = await timed('trend-summary', () => require('./sale-watch-trends').rebuildTrendSummary(db, { ...options, onProgress, onBatch }));
+    if (options.trendsOnly === true) {
+      result.trendSummary = await timed('trend-summary', () => require('./sale-watch-trends').rebuildTrendSummary(db, { ...options, batch: options.summaryBatch || 20000, onProgress, onBatch }));
+      Object.assign(result, { indexed: result.trendSummary.indexed, examined: result.trendSummary.examined, exhausted: result.trendSummary.exhausted });
+    } else {
+      Object.assign(result, await timed('search', () => search.ensureSearchIndex(db, { ...options, onProgress, onBatch })));
     }
   }
   // The candidate API's bounded pass depends on the trigger-maintained
