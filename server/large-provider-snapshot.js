@@ -242,6 +242,9 @@ function readSnapshotJsonPhysical(filePath, maxBytes = DEFAULT_MAX_BYTES, option
   const decoder = new StringDecoder('utf8');
   const buffer = Buffer.allocUnsafe(Math.min(chunkBytes, Math.max(64, stat.size || chunkBytes)));
   const rows = [];
+  const collectRows = options.collectRows !== false;
+  const onHeader = typeof options.onHeader === 'function' ? options.onHeader : null;
+  const onRow = typeof options.onRow === 'function' ? options.onRow : null;
   let header = null;
   let headerText = '';
   let rowParts = [];
@@ -298,7 +301,9 @@ function readSnapshotJsonPhysical(filePath, maxBytes = DEFAULT_MAX_BYTES, option
         if (rowDepth < 0) throw new Error('invalid provider snapshot row nesting');
         if (rowDepth === 0) {
           pushRowPart(text.slice(segmentStart, index + 1));
-          rows.push(JSON.parse(rowParts.join('')));
+          const parsedRow = JSON.parse(rowParts.join(''));
+          if (collectRows) rows.push(parsedRow);
+          if (onRow) onRow(parsedRow, collectRows ? rows.length - 1 : null);
           rowParts = [];
           rowBytes = 0;
           segmentStart = -1;
@@ -324,6 +329,7 @@ function readSnapshotJsonPhysical(filePath, maxBytes = DEFAULT_MAX_BYTES, option
         // array, so keep scanning without relying on provider-controlled text.
         continue;
       }
+      if (onHeader) onHeader(header);
       const remainder = headerText.slice(bracketOffset + 1);
       headerText = '';
       consumeDomains(remainder);
@@ -347,6 +353,26 @@ function readSnapshotJsonPhysical(filePath, maxBytes = DEFAULT_MAX_BYTES, option
     throw new Error('incomplete provider snapshot artifact');
   }
   return { ...header, domains: rows };
+}
+
+// Visit a current immutable snapshot one row at a time without retaining its full
+// tuple array. Latency-sensitive bounded projections use this in worker threads so
+// several provider lanes can be read concurrently without multiplying heap usage.
+function visitLargeProviderSnapshotRows(stream, visitor) {
+  const generation = currentGeneration(stream);
+  if (!generation) return null;
+  let header = null;
+  let visited = 0;
+  const raw = readSnapshotJsonPhysical(generation.artifactPath, generation.descriptor.maxSnapshotBytes, {
+    collectRows: false,
+    onHeader(value) { header = value; },
+    onRow(row) { visitor(row, header, visited); visited += 1; },
+  });
+  if (raw.format !== FORMAT || raw.stream !== stream || raw.generationId !== generation.pointer.generationId ||
+      !Array.isArray(raw.columns) || visited !== Number(raw.count)) {
+    throw new Error(`invalid streamed provider snapshot for ${stream}`);
+  }
+  return { ...raw, domains: undefined, visited };
 }
 
 function currentGeneration(stream) {
@@ -731,6 +757,7 @@ module.exports = {
   readLargeProviderDomainMap,
   readLargeProviderDomainMapIfCached,
   readLargeProviderSnapshotIndex,
+  visitLargeProviderSnapshotRows,
   releaseLargeProviderSnapshotCaches,
   adviseLargeProviderSnapshotFileCache,
   releaseLargeProviderSnapshotIndex,
