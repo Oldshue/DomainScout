@@ -122,3 +122,10 @@ test('frontend exposes a direct one-click Sale Trends stream and drill-down', ()
   assert.match(appJs, /stream === '_sale_trends'[\s\S]*showSaleTrendsPanel/);
   assert.match(ui, /stream=_salewatch&q=/);
 });
+
+test('a versioned trend read model starts backfilling without waiting for a probe wave', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'server', 'index.js'), 'utf8');
+  assert.match(source, /pass: 'search-startup'/);
+  assert.match(source, /assessments: false, probeBacklog: false, candidateKeys: false/);
+  assert.ok(source.indexOf("pass: 'search-startup'") < source.indexOf("runScheduledProbeWave('startup')"));
+});
