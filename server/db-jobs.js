@@ -162,6 +162,50 @@ const JOBS = {
       try { zoneDb.close(); } catch { /* advisory */ }
     }
   },
+  // Sale Watch daily universe diff & exit enqueue: runs 250+ chunked SQLite
+  // write transactions against sale_watch.db. When another worker holds the
+  // write lock, synchronous busy_timeout waits on the web process froze the
+  // entire Express event loop for 10-18s per chunk and timed out /live.
+  'sale-watch-daily-universe-pass': async (_domainsDb, args) => {
+    const Database = require('better-sqlite3');
+    const recon = require('./sale-watch-reconstruction');
+    const db = new Database(args.saleWatchDbPath);
+    try {
+      db.pragma('busy_timeout = 30000');
+      recon.configureSaleWatchDb(db);
+      return await recon.runDailyUniversePass(db, { dir: args.universeDir });
+    } finally {
+      try { db.close(); } catch { /* advisory */ }
+    }
+  },
+  // Sale Watch versioned assessment re-score: writes across trailing 30d rows
+  // of sale_watch.db; keep off the web thread so HTTP routes never stall.
+  'sale-watch-reassess': async (_domainsDb, args) => {
+    const Database = require('better-sqlite3');
+    const recon = require('./sale-watch-reconstruction');
+    const db = new Database(args.saleWatchDbPath);
+    try {
+      db.pragma('busy_timeout = 30000');
+      recon.configureSaleWatchDb(db);
+      return recon.ensureAssessmentVersion(db);
+    } finally {
+      try { db.close(); } catch { /* advisory */ }
+    }
+  },
+  // Sale Watch versioned intake backfill: writes across historical candidates
+  // of sale_watch.db; keep off the web thread so HTTP routes never stall.
+  'sale-watch-intake-backfill': async (_domainsDb, args) => {
+    const Database = require('better-sqlite3');
+    const recon = require('./sale-watch-reconstruction');
+    const db = new Database(args.saleWatchDbPath);
+    try {
+      db.pragma('busy_timeout = 30000');
+      recon.configureSaleWatchDb(db);
+      return await recon.ensureIntakeBackfill(db, {});
+    } finally {
+      try { db.close(); } catch { /* advisory */ }
+    }
+  },
 };
 const DEFAULT_TIMEOUT_MS = 30 * 60_000;
 const LOCK_WAIT_MS = Math.max(15_000, parseInt(process.env.DOMAINSCOUT_DB_JOB_LOCK_WAIT_MS || '600000', 10) || 600_000);
