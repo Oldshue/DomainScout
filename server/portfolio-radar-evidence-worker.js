@@ -16,6 +16,12 @@ try {
   } finally {
     database.close();
   }
+  // Preserve the exact extension projection even when the independent live-site
+  // store is cold or contended long enough to hit the caller's hard deadline.
+  parentPort.postMessage({
+    stage: 'extensions',
+    extensionEvidence: [...extensionEvidenceByBase.entries()],
+  });
   const domainsByBase = new Map();
   for (const base of workerData.bases) {
     const evidenceTlds = extensionEvidenceByBase.get(base)?.tlds || [];
@@ -24,6 +30,7 @@ try {
   }
   const liveEvidence = readIndexedLiveSiblingSites(workerData.universeDir, domainsByBase, { days: 7 });
   parentPort.postMessage({
+    stage: 'complete',
     ok: true,
     extensionEvidence: [...extensionEvidenceByBase.entries()],
     liveSites: [...liveEvidence.sitesByBase.entries()],

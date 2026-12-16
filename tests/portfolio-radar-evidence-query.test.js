@@ -4,6 +4,7 @@ const assert = require('node:assert');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { EventEmitter } = require('node:events');
 const test = require('node:test');
 const Database = require('better-sqlite3');
 const { query } = require('../server/portfolio-radar-evidence-query');
@@ -36,6 +37,25 @@ test('portfolio radar evidence joins exact indexed rows outside the caller threa
   assert.strictEqual(result.ok, true);
   assert.deepStrictEqual(result.extensionEvidence[0][1].tlds, ['.ai', '.com']);
   assert.deepStrictEqual(result.liveReceipts, []);
+});
+
+test('a live-site deadline preserves the completed exact extension projection', async () => {
+  class StagedWorker extends EventEmitter {
+    constructor() {
+      super();
+      setImmediate(() => this.emit('message', {
+        stage: 'extensions',
+        extensionEvidence: [['lanternorchard', { tlds: ['.ai', '.com'], source: 'materialized-index' }]],
+      }));
+    }
+    terminate() { this.terminated = true; return Promise.resolve(0); }
+  }
+  const result = await query({}, { timeoutMs: 20, WorkerImpl: StagedWorker });
+  assert.strictEqual(result.ok, false);
+  assert.match(result.error, /bounded deadline/);
+  assert.deepStrictEqual(result.extensionEvidence[0][1].tlds, ['.ai', '.com']);
+  assert.deepStrictEqual(result.liveSites, []);
+  assert.strictEqual(result.liveReceipts[0].complete, false);
 });
 
 test('default Radar candidate pool is proportional while post-join filters retain breadth', () => {
