@@ -471,10 +471,11 @@ function ensureSearchSchema(db) {
       ON ${DOCS_TABLE} (report_day, domain, destination_key, expiry_origin, site_class, buyer_use);
     CREATE INDEX IF NOT EXISTS idx_sale_watch_search_docs_version
       ON ${DOCS_TABLE} (search_version, report_day);
-    CREATE INDEX IF NOT EXISTS idx_sale_watch_search_docs_trends
-      ON ${DOCS_TABLE} (report_day, tld, junk, kit, expiry_origin, site_class, buyer_use);
-    CREATE INDEX IF NOT EXISTS idx_sale_watch_search_docs_updated
-      ON ${DOCS_TABLE} (updated_at);
+    -- Sale trends deliberately reuse idx_sale_watch_search_docs_version.
+    -- Its (search_version, report_day) prefix bounds both equal windows before
+    -- the worker applies the remaining indexed row fields. Building additional
+    -- full-table indexes here would put release-critical work in the boot
+    -- migration on large production ledgers.
     CREATE INDEX IF NOT EXISTS idx_sale_watch_candidates_census
       ON sale_watch_candidates (domain, state, outcome, probe_count)
       WHERE evidence_json IS NOT NULL AND search_text IS NOT NULL;
