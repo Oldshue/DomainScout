@@ -19,6 +19,8 @@ const STOP_WORDS = new Set([
 ]);
 const CACHE_TTL_MS = 30_000;
 const cache = new Map();
+const SUMMARY_TABLE = 'sale_watch_trend_summary';
+const SUMMARY_META_KEY = 'sale_watch_trend_summary';
 
 class QueryError extends Error {}
 
@@ -65,8 +67,105 @@ function liftFor(current, prior) {
   return current / prior;
 }
 
+function summaryMeta(db) {
+  try {
+    const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(SUMMARY_TABLE);
+    if (!exists) return null;
+    const row = db.prepare('SELECT value FROM sale_watch_meta WHERE key = ?').get(SUMMARY_META_KEY);
+    return row ? JSON.parse(row.value) : { building: true };
+  } catch (_) {
+    return null;
+  }
+}
+
+function readSummary(db, query, meta, now) {
+  if (!meta || !meta.generation) return emptyResult(query, { building: true });
+  const suffix = String(query.days);
+  const currentSales = `current${suffix}`;
+  const priorSales = `prior${suffix}`;
+  const currentBuilt = `current${suffix}_built`;
+  const priorBuilt = `prior${suffix}_built`;
+  const countExpr = query.scope === 'built' ? `SUM(${currentBuilt})` : `SUM(${currentSales})`;
+  const priorExpr = query.scope === 'built' ? `SUM(${priorBuilt})` : `SUM(${priorSales})`;
+  const orderExpr = query.sort === 'count' ? 'currentCount DESC'
+    : query.sort === 'built' ? 'builtCount DESC'
+      : query.sort === 'lift' ? '(priorCount = 0) DESC, (1.0 * currentCount / NULLIF(priorCount, 0)) DESC'
+        : `(currentCount + builtCount * 1.5 + CASE WHEN priorCount = 0 THEN MIN(currentCount, 4) * 1.25 ELSE MAX(0, MIN(4, 1.0 * currentCount / priorCount - 1)) * 1.25 END) DESC`;
+  const rows = db.prepare(`SELECT keyword,
+      SUM(${currentSales}) salesCount, SUM(${currentBuilt}) builtCount,
+      ${countExpr} currentCount, ${priorExpr} priorCount
+    FROM ${SUMMARY_TABLE}
+    WHERE generation = @generation AND (@tld = '' OR tld = @tld)
+      AND (@q = '' OR keyword LIKE @like)
+    GROUP BY keyword HAVING currentCount > 0
+    ORDER BY ${orderExpr}, currentCount DESC, builtCount DESC, keyword
+    LIMIT @limit`).all({ generation: meta.generation, tld: query.tld, q: query.q, like: `%${query.q}%`, limit: query.limit });
+  const keywords = [];
+  for (const row of rows) {
+    const liftRatio = liftFor(row.currentCount, row.priorCount);
+    const liftBoost = row.priorCount === 0 ? Math.min(row.currentCount, 4) : Math.max(0, Math.min(4, liftRatio - 1));
+    keywords.push({
+      keyword: row.keyword,
+      score: Math.round((row.currentCount + row.builtCount * 1.5 + liftBoost * 1.25) * 100) / 100,
+      salesCount: row.salesCount,
+      builtCount: row.builtCount,
+      currentCount: row.currentCount,
+      priorCount: row.priorCount,
+      delta: row.currentCount - row.priorCount,
+      liftRatio,
+      isNew: row.priorCount === 0,
+      tldBreakdown: { com: 0, ai: 0, io: 0, other: 0 },
+      examples: [],
+    });
+  }
+  const metric = row => query.sort === 'count' ? row.currentCount
+    : query.sort === 'built' ? row.builtCount
+      : query.sort === 'lift' ? (row.isNew ? Number.MAX_SAFE_INTEGER : row.liftRatio || 0)
+        : row.score;
+  keywords.sort((a, b) => (metric(b) - metric(a)) || (b.currentCount - a.currentCount) || (b.builtCount - a.builtCount) || a.keyword.localeCompare(b.keyword));
+  const selected = keywords;
+  if (selected.length) {
+    const placeholders = selected.map(() => '?').join(',');
+    const detail = db.prepare(`SELECT keyword, tld, ${query.scope === 'built' ? currentBuilt : currentSales} n, examples, built_examples
+      FROM ${SUMMARY_TABLE} WHERE generation = ? AND keyword IN (${placeholders}) AND (? = '' OR tld = ?)`)
+      .all(meta.generation, ...selected.map(row => row.keyword), query.tld, query.tld);
+    const byKeyword = new Map(selected.map(row => [row.keyword, row]));
+    for (const part of detail) {
+      const row = byKeyword.get(part.keyword);
+      const tldKey = Object.hasOwn(row.tldBreakdown, part.tld) ? part.tld : 'other';
+      row.tldBreakdown[tldKey] += Number(part.n || 0);
+      let examples = [];
+      try { examples = JSON.parse(query.scope === 'built' ? part.built_examples : part.examples) || []; } catch (_) { /* empty */ }
+      row.examples.push(...examples.filter(example => example.day >= meta.windows[suffix].current.from));
+    }
+    for (const row of selected) row.examples = row.examples.sort((a, b) => b.day.localeCompare(a.day) || a.domain.localeCompare(b.domain)).slice(0, 5);
+  }
+  return {
+    schema: SCHEMA,
+    generatedAt: new Date(now()).toISOString(),
+    query,
+    keywords: selected,
+    meta: {
+      windowDays: query.days,
+      currentWindow: meta.windows[suffix].current,
+      priorWindow: meta.windows[suffix].prior,
+      latestIndexedDay: meta.latestIndexedDay,
+      indexedRowsInWindow: meta.windows[suffix].indexedRowsInWindow,
+      excludedLowQualityTldRows: meta.excludedLowQualityTldRows,
+      coverage: meta.coverage,
+      availableHistoryDays: meta.availableHistoryDays,
+      indexedRowsAcrossComparison: meta.indexedRowsAcrossComparison,
+      totalRowsAcrossComparison: meta.totalRowsAcrossComparison,
+      indexVersion: SEARCH_VERSION,
+      indexRevision: meta.generation,
+    },
+  };
+}
+
 function readSaleWatchTrends(db, rawQuery = {}, { now = Date.now } = {}) {
   const query = normalizeQuery(rawQuery);
+  const materialized = summaryMeta(db);
+  if (materialized) return readSummary(db, query, materialized, now);
   const revision = db.prepare(`SELECT MAX(report_day) latestDay, MAX(id) maxId, MAX(updated_at) updatedAt, COUNT(*) indexedRows
     FROM sale_watch_search_docs WHERE search_version = ?`).get(SEARCH_VERSION);
   const latestDay = revision && revision.latestDay;
@@ -192,14 +291,146 @@ function readSaleWatchTrends(db, rawQuery = {}, { now = Date.now } = {}) {
   return value;
 }
 
-function emptyResult(query) {
+function emptyResult(query, extraMeta = {}) {
   return {
     schema: SCHEMA,
     generatedAt: new Date().toISOString(),
     query,
     keywords: [],
-    meta: { windowDays: query.days, currentWindow: null, priorWindow: null, latestIndexedDay: null, indexedRowsInWindow: 0, excludedLowQualityTldRows: 0, coverage: 'partial', availableHistoryDays: 0, indexVersion: SEARCH_VERSION },
+    meta: { windowDays: query.days, currentWindow: null, priorWindow: null, latestIndexedDay: null, indexedRowsInWindow: 0, excludedLowQualityTldRows: 0, coverage: 'partial', availableHistoryDays: 0, indexVersion: SEARCH_VERSION, ...extraMeta },
   };
+}
+
+async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batch = 2000 } = {}) {
+  db.exec(`CREATE TABLE IF NOT EXISTS ${SUMMARY_TABLE} (
+    generation TEXT NOT NULL, keyword TEXT NOT NULL, tld TEXT NOT NULL,
+    current7 INTEGER, prior7 INTEGER, current7_built INTEGER, prior7_built INTEGER,
+    current14 INTEGER, prior14 INTEGER, current14_built INTEGER, prior14_built INTEGER,
+    current30 INTEGER, prior30 INTEGER, current30_built INTEGER, prior30_built INTEGER,
+    examples TEXT, built_examples TEXT,
+    PRIMARY KEY (generation, keyword, tld)
+  ) WITHOUT ROWID`);
+  const revision = db.prepare(`SELECT MAX(report_day) latestDay FROM sale_watch_search_docs WHERE search_version = ?`).get(SEARCH_VERSION);
+  if (!revision.latestDay) return { indexed: 0, examined: 0, exhausted: false, summary: false };
+  const latestDay = revision.latestDay;
+  const priorFrom = dayOffset(latestDay, -59);
+  const coverage = db.prepare(`SELECT COUNT(*) totalRows, SUM(search_version = @version) indexedRows,
+      MIN(CASE WHEN search_version = @version THEN report_day END) oldestDay
+    FROM sale_watch_search_docs WHERE report_day BETWEEN @from AND @to`)
+    .get({ version: SEARCH_VERSION, from: priorFrom, to: latestDay });
+  if (Number(coverage.indexedRows || 0) !== Number(coverage.totalRows || 0)) {
+    return { indexed: 0, examined: 0, exhausted: false, summary: false, pending: Number(coverage.totalRows || 0) - Number(coverage.indexedRows || 0) };
+  }
+  const select = db.prepare(`SELECT id, domain, label_words, report_day, tld, site_class, buyer_use,
+      destination_url, destination_title
+    FROM sale_watch_search_docs
+    WHERE search_version = @version AND report_day BETWEEN @from AND @to
+      AND junk = 0 AND kit = 0 AND expiry_origin = 0
+      AND tld NOT IN ('xyz','shop','info') AND (report_day, id) < (@day, @id)
+    ORDER BY report_day DESC, id DESC LIMIT @take`);
+  // First pass keeps only compact counters. A unique label token is not a
+  // trend; retaining heavyweight example objects for millions of one-offs
+  // would defeat the bounded worker contract.
+  const counters = new Map();
+  let day = '9999-12-31';
+  let id = Number.MAX_SAFE_INTEGER;
+  let examined = 0;
+  const latestMs = Date.parse(`${latestDay}T00:00:00Z`);
+  while (true) {
+    const rows = select.all({ version: SEARCH_VERSION, from: priorFrom, to: latestDay, day, id, take: batch });
+    for (const row of rows) {
+      examined += 1;
+      const age = Math.floor((latestMs - Date.parse(`${row.report_day}T00:00:00Z`)) / 86400000);
+      const built = isBuilt(row);
+      const words = [...new Set(String(row.label_words || '').split(/\s+/).filter(word => keepWord(word, row.tld)))];
+      for (const keyword of words) {
+        const key = `${keyword}\u0000${row.tld || 'other'}`;
+        let counts = counters.get(key);
+        if (!counts) { counts = new Uint32Array(12); counters.set(key, counts); }
+        for (const days of [7, 14, 30]) {
+          const period = age < days ? `current${days}` : (age < days * 2 ? `prior${days}` : null);
+          if (period) {
+            const base = days === 7 ? 0 : (days === 14 ? 4 : 8);
+            const prior = period.startsWith('prior') ? 1 : 0;
+            counts[base + prior] += 1;
+            if (built) counts[base + 2 + prior] += 1;
+          }
+        }
+      }
+    }
+    if (rows.length < batch) break;
+    const last = rows[rows.length - 1];
+    day = last.report_day;
+    id = last.id;
+    if (onProgress && examined % 10000 < batch) onProgress({ phase: 'trend summary', indexed: counters.size, examined });
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  const admitted = new Map();
+  const keywordCurrent = new Map();
+  for (const [key, counts] of counters) {
+    const keyword = key.slice(0, key.lastIndexOf('\u0000'));
+    keywordCurrent.set(keyword, (keywordCurrent.get(keyword) || 0) + counts[8]);
+  }
+  for (const [key, counts] of counters) {
+    const keyword = key.slice(0, key.lastIndexOf('\u0000'));
+    if ((keywordCurrent.get(keyword) || 0) >= 2) admitted.set(key, { counts, examples: [], builtExamples: [] });
+  }
+  counters.clear();
+  // Second pass attaches bounded concrete evidence only to repeated current
+  // keywords that can actually appear in the trend result.
+  day = '9999-12-31';
+  id = Number.MAX_SAFE_INTEGER;
+  while (true) {
+    const rows = select.all({ version: SEARCH_VERSION, from: priorFrom, to: latestDay, day, id, take: batch });
+    for (const row of rows) {
+      const age = Math.floor((latestMs - Date.parse(`${row.report_day}T00:00:00Z`)) / 86400000);
+      if (age >= 30) continue;
+      const built = isBuilt(row);
+      const words = [...new Set(String(row.label_words || '').split(/\s+/).filter(word => keepWord(word, row.tld)))];
+      for (const keyword of words) {
+        const bucket = admitted.get(`${keyword}\u0000${row.tld || 'other'}`);
+        if (!bucket || (bucket.examples.length >= 5 && (!built || bucket.builtExamples.length >= 5))) continue;
+        const example = { domain: row.domain, day: row.report_day, tld: row.tld, siteClass: row.site_class || null, built, destinationUrl: /^https?:\/\//i.test(String(row.destination_url || '')) ? row.destination_url : `https://${row.domain}/`, destinationTitle: row.destination_title || null };
+        if (bucket.examples.length < 5) bucket.examples.push(example);
+        if (built && bucket.builtExamples.length < 5) bucket.builtExamples.push(example);
+      }
+    }
+    if (rows.length < batch) break;
+    const last = rows[rows.length - 1];
+    day = last.report_day;
+    id = last.id;
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  const generation = `${SEARCH_VERSION}:${latestDay}:${Date.now()}`;
+  const insert = db.prepare(`INSERT INTO ${SUMMARY_TABLE} VALUES
+    (@generation,@keyword,@tld,@current7,@prior7,@current7_built,@prior7_built,
+     @current14,@prior14,@current14_built,@prior14_built,
+     @current30,@prior30,@current30_built,@prior30_built,@examples,@builtExamples)`);
+  const write = db.transaction(rows => {
+    for (const row of rows) insert.run({ ...row, generation, examples: JSON.stringify(row.examples), builtExamples: JSON.stringify(row.builtExamples) });
+    if (onBatch) onBatch(db);
+  });
+  const values = [];
+  for (const [key, bucket] of admitted) {
+    const split = key.lastIndexOf('\u0000');
+    const c = bucket.counts;
+    values.push({ keyword: key.slice(0, split), tld: key.slice(split + 1), current7: c[0], prior7: c[1], current7_built: c[2], prior7_built: c[3], current14: c[4], prior14: c[5], current14_built: c[6], prior14_built: c[7], current30: c[8], prior30: c[9], current30_built: c[10], prior30_built: c[11], examples: bucket.examples, builtExamples: bucket.builtExamples });
+  }
+  for (let offset = 0; offset < values.length; offset += 1000) {
+    write(values.slice(offset, offset + 1000));
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  const windows = {};
+  for (const days of [7, 14, 30]) {
+    const currentFrom = dayOffset(latestDay, -(days - 1));
+    windows[String(days)] = { current: { from: currentFrom, to: latestDay }, prior: { from: dayOffset(currentFrom, -days), to: dayOffset(currentFrom, -1) } };
+    windows[String(days)].indexedRowsInWindow = Number(db.prepare(`SELECT COUNT(*) n FROM sale_watch_search_docs WHERE search_version = ? AND report_day BETWEEN ? AND ?`).get(SEARCH_VERSION, currentFrom, latestDay).n || 0);
+  }
+  const excluded = Number(db.prepare(`SELECT COUNT(*) n FROM sale_watch_search_docs WHERE search_version = ? AND report_day BETWEEN ? AND ? AND tld IN ('xyz','shop','info')`).get(SEARCH_VERSION, priorFrom, latestDay).n || 0);
+  const meta = { generation, latestIndexedDay: latestDay, windows, excludedLowQualityTldRows: excluded, coverage: 'complete', availableHistoryDays: 60, indexedRowsAcrossComparison: Number(coverage.indexedRows || 0), totalRowsAcrossComparison: Number(coverage.totalRows || 0) };
+  db.prepare(`INSERT INTO sale_watch_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(SUMMARY_META_KEY, JSON.stringify(meta));
+  db.prepare(`DELETE FROM ${SUMMARY_TABLE} WHERE generation <> ?`).run(generation);
+  return { indexed: values.length, examined, exhausted: true, summary: true, generation };
 }
 
 function registerSaleWatchTrendRoutes(app, { loader }) {
@@ -213,4 +444,4 @@ function registerSaleWatchTrendRoutes(app, { loader }) {
   });
 }
 
-module.exports = { SCHEMA, QueryError, LOW_QUALITY_TLDS, normalizeQuery, keepWord, readSaleWatchTrends, registerSaleWatchTrendRoutes };
+module.exports = { SCHEMA, QueryError, LOW_QUALITY_TLDS, normalizeQuery, keepWord, readSaleWatchTrends, rebuildTrendSummary, registerSaleWatchTrendRoutes };
