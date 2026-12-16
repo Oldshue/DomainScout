@@ -319,11 +319,15 @@ const REFRESH_LANE_POLICIES = Object.freeze({
   discovery: { maxHeartbeatAgeMs: 4 * 60 * 60_000, terminationGraceMs: 5_000 },
   'namecheap-auction': { maxHeartbeatAgeMs: 30 * 60_000, terminationGraceMs: 5_000 },
   'dynadot-auction': { maxHeartbeatAgeMs: 30 * 60_000, terminationGraceMs: 5_000 },
+  'dropcatch-auction': { maxHeartbeatAgeMs: 30 * 60_000, terminationGraceMs: 5_000 },
+  'pending-delete-drops': { maxHeartbeatAgeMs: 30 * 60_000, terminationGraceMs: 5_000 },
 });
 
 function refreshLaneForOptions(options = {}) {
   if (options.namecheapOnly) return 'namecheap-auction';
   if (options.dynadotOnly) return 'dynadot-auction';
+  if (options.dropcatchOnly) return 'dropcatch-auction';
+  if (options.pendingDeleteOnly) return 'pending-delete-drops';
   return 'discovery';
 }
 
@@ -332,6 +336,8 @@ function refreshLaneForOptions(options = {}) {
 function startProviderBoardRefresh(stream, reason) {
   if (stream === 'namecheap-auction') return startScrapeWorker(reason, { namecheapOnly: true });
   if (stream === 'dynadot-auction') return startScrapeWorker(reason, { dynadotOnly: true });
+  if (stream === 'dropcatch-auction') return startScrapeWorker(reason, { dropcatchOnly: true });
+  if (stream === 'pending-delete-drops') return startScrapeWorker(reason, { pendingDeleteOnly: true });
   return startGoDaddyRefreshWorker(reason);
 }
 
@@ -465,6 +471,8 @@ function startScrapeWorker(reason, options = {}) {
   if (options.includeCZDS) childArgs.push('--czds');
   if (options.namecheapOnly) childArgs.push('--namecheap-only');
   if (options.dynadotOnly) childArgs.push('--dynadot-only');
+  if (options.dropcatchOnly) childArgs.push('--dropcatch-only');
+  if (options.pendingDeleteOnly) childArgs.push('--pending-delete-only');
 
   let command = process.execPath;
   let args = childArgs;
@@ -2162,6 +2170,8 @@ function normalizeSaleInfo(row, { live = false } = {}) {
     'godaddy-closeout',
     'namecheap-auction',
     'dynadot-auction',
+    'dropcatch-auction',
+    'pending-delete-drops',
     'marketplace',
     'godaddy-premium',
   ]);
@@ -3745,6 +3755,14 @@ const AGENTFORGE_STREAM_ALIASES = new Map(Object.entries({
   dynadot: 'dynadot-auction',
   'dynadot auction': 'dynadot-auction',
   'dynadot auctions': 'dynadot-auction',
+  dropcatch: 'dropcatch-auction',
+  'dropcatch auction': 'dropcatch-auction',
+  'dropcatch auctions': 'dropcatch-auction',
+  'dropcatch-auction': 'dropcatch-auction',
+  'pending-delete-drops': 'pending-delete-drops',
+  'expiring-drops': 'pending-delete-drops',
+  deleting: 'pending-delete-drops',
+  droplist: 'pending-delete-drops',
   expired: '_expired30',
   'recent expired': '_expired30',
   'recent-expired': '_expired30',
@@ -3828,6 +3846,8 @@ function agentStreamLabel(stream) {
     'godaddy-closeout': 'GoDaddy closeout',
     'namecheap-auction': 'Namecheap auction',
     'dynadot-auction': 'Dynadot auction',
+    'dropcatch-auction': 'DropCatch auction',
+    'pending-delete-drops': 'Pending Delete drops (next 5-6d)',
     marketplace: 'marketplace/premium',
     'pending-delete': 'pending-delete',
     discovered: 'discovered',
@@ -4089,6 +4109,26 @@ function auctionInventoryCoverage(stream) {
         lastOkAt: savedListingWatch.lastOkAt,
         error: savedListingWatch.error,
       },
+    };
+  }
+  if (stream === 'dropcatch-auction') {
+    return {
+      board: 'complete-when-current',
+      configured: true,
+      includedInventory: ['dropped-public-auctions', 'prerelease-auctions'],
+      lifecycleDetail: 'Active DropCatch public auctions (just-caught) and PreRelease expiring auctions.',
+      separateInventory,
+      fallback: null,
+    };
+  }
+  if (stream === 'pending-delete-drops') {
+    return {
+      board: 'complete-when-current',
+      configured: true,
+      includedInventory: ['pending-delete-next-5-6d'],
+      lifecycleDetail: 'Upcoming Pending Delete drop queue across .com, .net, .org, .co.uk, .cc, .tv, and more from SnapNames deletinglist.zip.',
+      separateInventory: ['active-auction-listings', 'available-to-register'],
+      fallback: null,
     };
   }
   return null;
@@ -5662,6 +5702,8 @@ async function serveDomainsPage(req, res) {
     if (!inventoryHealth.serveable) {
       if (streamForCache === 'namecheap-auction') startScrapeWorker('namecheap-stale-live-view', { namecheapOnly: true });
       else if (streamForCache === 'dynadot-auction') startScrapeWorker('dynadot-stale-live-view', { dynadotOnly: true });
+      else if (streamForCache === 'dropcatch-auction') startScrapeWorker('dropcatch-stale-live-view', { dropcatchOnly: true });
+      else if (streamForCache === 'pending-delete-drops') startScrapeWorker('pending-delete-stale-live-view', { pendingDeleteOnly: true });
       else startGoDaddyRefreshWorker('stale-live-view');
       return res.status(503).json({
         error: 'inventory-not-current',
@@ -7255,6 +7297,36 @@ app.get('/api/dynadot-inventory', (_req, res) => {
     stream: 'dynadot-auction',
     running,
     coverage: auctionInventoryCoverage('dynadot-auction'),
+    inventory,
+  });
+});
+
+app.get('/api/dropcatch-inventory', (_req, res) => {
+  const inventory = largeProviderSnapshotHealth('dropcatch-auction');
+  const running = Boolean(readActiveRefreshLane('dropcatch-auction'));
+  if (!inventory.current && !running) {
+    startScrapeWorker('dropcatch-health-current-inventory', { dropcatchOnly: true });
+  }
+  res.json({
+    venue: 'dropcatch',
+    stream: 'dropcatch-auction',
+    running,
+    coverage: auctionInventoryCoverage('dropcatch-auction'),
+    inventory,
+  });
+});
+
+app.get('/api/pending-delete-inventory', (_req, res) => {
+  const inventory = largeProviderSnapshotHealth('pending-delete-drops');
+  const running = Boolean(readActiveRefreshLane('pending-delete-drops'));
+  if (!inventory.current && !running) {
+    startScrapeWorker('pending-delete-health-current-inventory', { pendingDeleteOnly: true });
+  }
+  res.json({
+    venue: 'pending-delete-drops',
+    stream: 'pending-delete-drops',
+    running,
+    coverage: auctionInventoryCoverage('pending-delete-drops'),
     inventory,
   });
 });
@@ -9108,11 +9180,27 @@ cron.schedule('40 */4 * * *', () => {
   if (!result.ok) console.log(`[Dynadot] Scheduled refresh skipped — ${result.message}`);
 });
 
+// DropCatch active public auctions (Dropped) + PreRelease expiring auctions.
+cron.schedule('25 */4 * * *', () => {
+  if (!BACKGROUND_BULK_REFRESH_ENABLED) return;
+  if (process.env.DOMAINSCOUT_DISABLE_SCRAPE_CRON === '1') return;
+  const result = startScrapeWorker('dropcatch-scheduled-current-inventory', { dropcatchOnly: true });
+  if (!result.ok) console.log(`[DropCatch] Scheduled refresh skipped — ${result.message}`);
+});
+
+// Complete next-5-to-6-day Pending Delete drop queue (SnapNames deletinglist.zip).
+cron.schedule('50 */6 * * *', () => {
+  if (!BACKGROUND_BULK_REFRESH_ENABLED) return;
+  if (process.env.DOMAINSCOUT_DISABLE_SCRAPE_CRON === '1') return;
+  const result = startScrapeWorker('pending-delete-scheduled-current-inventory', { pendingDeleteOnly: true });
+  if (!result.ok) console.log(`[PendingDeleteFeed] Scheduled refresh skipped — ${result.message}`);
+});
+
 // A venue whose board has gone stale is retried without waiting for its next
 // slot, and says so in the log; /api/health carries the same state.
 setInterval(() => {
   if (!BACKGROUND_JOBS_ENABLED || !BACKGROUND_BULK_REFRESH_ENABLED || process.env.DOMAINSCOUT_DISABLE_SCRAPE_CRON === '1') return;
-  for (const stream of ['namecheap-auction', 'dynadot-auction']) {
+  for (const stream of ['namecheap-auction', 'dynadot-auction', 'dropcatch-auction', 'pending-delete-drops']) {
     if (stream === 'dynadot-auction' && !dynadotBoardConfigured()) continue;
     const health = largeProviderSnapshotHealth(stream);
     if (!health || health.current) continue;
@@ -9169,7 +9257,7 @@ async function watchFlaggedNamesAtDynadot(reason) {
 if (BACKGROUND_JOBS_ENABLED) setTimeout(() => watchFlaggedNamesAtDynadot('startup'), 90_000).unref();
 cron.schedule('*/20 * * * *', () => watchFlaggedNamesAtDynadot('scheduled-20m'));
 
-const AUCTION_VENUE_STREAMS = ['godaddy-auction', 'namecheap-auction', 'dynadot-auction'];
+const AUCTION_VENUE_STREAMS = ['godaddy-auction', 'namecheap-auction', 'dynadot-auction', 'dropcatch-auction', 'pending-delete-drops'];
 function auctionVenueHealth() {
   const venues = {};
   let ok = true;
@@ -11007,6 +11095,17 @@ app.listen(PORT, () => {
       if (!result.ok) console.log(`[Dynadot] Startup refresh skipped — ${result.message}`);
     }
   }, 3_000);
+  setTimeout(() => {
+    if (!BACKGROUND_BULK_REFRESH_ENABLED) return;
+    if (!largeProviderSnapshotHealth('pending-delete-drops').current) {
+      const result = startScrapeWorker('pending-delete-startup-current-inventory', { pendingDeleteOnly: true });
+      if (!result.ok) console.log(`[PendingDeleteFeed] Startup refresh skipped — ${result.message}`);
+    }
+    if (!largeProviderSnapshotHealth('dropcatch-auction').current) {
+      const result = startScrapeWorker('dropcatch-startup-current-inventory', { dropcatchOnly: true });
+      if (!result.ok) console.log(`[DropCatch] Startup refresh skipped — ${result.message}`);
+    }
+  }, 20_000);
 
   // Pre-warm the off-main GoDaddy worker before the desktop declares itself ready.
   // The cache is hundreds of MB on production laptops, so a cold first-view parse can

@@ -18,6 +18,10 @@ const STREAM_DESCRIPTORS = [
   // Dynadot's board is read in public filter slices a few times a day; it stays
   // serveable across one missed run.
   { stream: 'dynadot-auction', minCount: 50_000, excludeEnded: true, maxAgeMs: 10 * 60 * 60 * 1000 },
+  // DropCatch active Dropped (public auctions) + PreRelease expiring auctions.
+  { stream: 'dropcatch-auction', minCount: 2_000, excludeEnded: true, maxAgeMs: 8 * 60 * 60 * 1000 },
+  // Complete next-5-to-6-day Pending Delete drop queue (SnapNames deletinglist.zip).
+  { stream: 'pending-delete-drops', minCount: 50_000, excludeEnded: true, maxAgeMs: 12 * 60 * 60 * 1000 },
 ];
 
 for (const descriptor of STREAM_DESCRIPTORS) {

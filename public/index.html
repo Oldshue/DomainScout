@@ -31,6 +31,9 @@
       <div class="stream-tab active" data-stream="all" onclick="app.setStream('all')">
         All <span class="count" id="count-all">—</span>
       </div>
+      <div class="stream-tab" data-stream="pending-delete-drops" onclick="app.setStream('pending-delete-drops')">
+        <span class="tab-icon" aria-hidden="true">🔥</span> Expiring (PD) <span class="count" id="count-pending-delete-drops">—</span>
+      </div>
       <div class="stream-tab" data-stream="pending-delete" onclick="app.setStream('pending-delete')">
         <span class="tab-icon" aria-hidden="true">⏳</span> Pending <span class="count" id="count-pending-delete">—</span>
       </div>
@@ -46,6 +49,9 @@
           <div class="stream-dropdown-item" data-stream="godaddy-closeout" onclick="app.setStreamDropdown('godaddy-closeout', 'godaddy-tab', 'godaddy-dropdown')">Closeouts <span class="count" id="count-godaddy-closeout">—</span></div>
           <div class="stream-dropdown-item" data-stream="godaddy-premium" onclick="app.setStreamDropdown('godaddy-premium', 'godaddy-tab', 'godaddy-dropdown')">Premium <span class="count" id="count-godaddy-premium">—</span></div>
         </div>
+      </div>
+      <div class="stream-tab" data-stream="dropcatch-auction" onclick="app.setStream('dropcatch-auction')">
+        <span class="tab-icon" aria-hidden="true">⚡</span> DropCatch <span class="count" id="count-dropcatch-auction">—</span>
       </div>
       <div class="stream-tab" data-stream="namecheap-auction" onclick="app.setStream('namecheap-auction')">
         <span class="tab-icon" aria-hidden="true">🏷</span> Namecheap <span class="count" id="count-namecheap-auction">—</span>

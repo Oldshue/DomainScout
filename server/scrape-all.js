@@ -16,6 +16,8 @@ const { runCRTSH }       = require('../scrapers/crtsh');
 const { runAuctions }    = require('../scrapers/auctions');
 const { scrapeNamecheap }= require('../scrapers/namecheap');
 const { scrapeDynadotAuctions } = require('../scrapers/dynadot');
+const { scrapeDropCatchAuctions } = require('../scrapers/dropcatch');
+const { scrapePendingDeleteFeed } = require('../scrapers/pending-delete-feed');
 const { applyCurrentListingsToSaved } = require('./saved-listings');
 const { scrapeGoDaddy, revalidateGoDaddyInventory } = require('../scrapers/godaddy');
 const { runMarketplaces }= require('../scrapers/marketplaces');
@@ -533,6 +535,14 @@ async function refreshDynadotInventory(summary = {}) {
   return refreshProviderInventory('dynadot-auction', 'Dynadot', () => scrapeDynadotAuctions(), summary);
 }
 
+async function refreshDropCatchInventory(summary = {}) {
+  return refreshProviderInventory('dropcatch-auction', 'DropCatch', () => scrapeDropCatchAuctions(), summary);
+}
+
+async function refreshPendingDeleteFeedInventory(summary = {}) {
+  return refreshProviderInventory('pending-delete-drops', 'Pending Delete Feed', () => scrapePendingDeleteFeed(), summary);
+}
+
 async function scrapeAll(options = {}) {
   const includeCZDS = options.includeCZDS === true;
   console.log('\n=== DomainScout Scrape ===', new Date().toISOString());
@@ -665,6 +675,10 @@ if (require.main === module) {
     run = refreshNamecheapInventory({});
   } else if (process.argv.includes('--dynadot-only')) {
     run = refreshDynadotInventory({});
+  } else if (process.argv.includes('--dropcatch-only')) {
+    run = refreshDropCatchInventory({});
+  } else if (process.argv.includes('--pending-delete-only')) {
+    run = refreshPendingDeleteFeedInventory({});
   } else {
     run = scrapeAll({ includeCZDS: process.argv.includes('--czds') });
   }
@@ -673,4 +687,12 @@ if (require.main === module) {
     .catch(err => { console.error(err); process.exit(1); });
 }
 
-module.exports = { scrapeAll, refreshGoDaddyInventory, refreshNamecheapInventory, refreshDynadotInventory, refreshExpiredAvailability };
+module.exports = {
+  scrapeAll,
+  refreshGoDaddyInventory,
+  refreshNamecheapInventory,
+  refreshDynadotInventory,
+  refreshDropCatchInventory,
+  refreshPendingDeleteFeedInventory,
+  refreshExpiredAvailability,
+};
