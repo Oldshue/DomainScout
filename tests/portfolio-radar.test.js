@@ -9,6 +9,7 @@ const Database = require('better-sqlite3');
 const {
   buildPortfolioRadarResult,
   parsePortfolioRadarQuery,
+  selectFairCandidatePool,
 } = require('../server/portfolio-radar');
 const {
   readIndexedLiveSiblingSites,
@@ -71,6 +72,22 @@ test('onlyWithLiveSibling filters using exact indexed observations', () => {
     coverage: { dropped: { stream: 'dropped', complete: false, partial: true, asOf: null } },
   });
   assert.deepEqual(result.candidates.map(row => row.domain), ['orchardlamp.com']);
+});
+
+test('evidence work uses one deterministic keyword-neutral pool across lanes', () => {
+  const candidates = [
+    { domain: 'lanternone.com', stream: 'lane-a' },
+    { domain: 'lanterntwo.com', stream: 'lane-a' },
+    { domain: 'lanternthree.com', stream: 'lane-a' },
+    { domain: 'orchardone.com', stream: 'lane-b' },
+    { domain: 'orchardtwo.com', stream: 'lane-b' },
+  ];
+  assert.deepEqual(
+    selectFairCandidatePool(candidates, 4).map(row => row.domain),
+    ['lanternone.com', 'orchardone.com', 'lanterntwo.com', 'orchardtwo.com'],
+  );
+  assert.deepEqual(selectFairCandidatePool(candidates, 20), candidates);
+  assert.deepEqual(selectFairCandidatePool(candidates, 0), []);
 });
 
 test('materialized extension joins use base-name indexes and return concrete lists', () => {

@@ -130,6 +130,35 @@ function transparentSignal(row) {
   };
 }
 
+// Provider queries are independently bounded so one slow/large lane cannot
+// monopolize a worker. Collapse those per-lane projections into one global,
+// deterministic pool before doing the more expensive exact evidence joins.
+// Round-robin preserves lane diversity without using a domain-specific score.
+function selectFairCandidatePool(candidates, limit) {
+  const boundedLimit = Math.max(0, Math.trunc(Number(limit) || 0));
+  if (!boundedLimit) return [];
+  if ((candidates || []).length <= boundedLimit) return [...(candidates || [])];
+  const lanes = new Map();
+  for (const candidate of candidates || []) {
+    const lane = String(candidate?.stream || candidate?.source || 'unknown');
+    if (!lanes.has(lane)) lanes.set(lane, []);
+    lanes.get(lane).push(candidate);
+  }
+  const queues = [...lanes.values()];
+  const selected = [];
+  for (let offset = 0; selected.length < boundedLimit; offset += 1) {
+    let added = false;
+    for (const queue of queues) {
+      if (offset >= queue.length) continue;
+      selected.push(queue[offset]);
+      added = true;
+      if (selected.length >= boundedLimit) break;
+    }
+    if (!added) break;
+  }
+  return selected;
+}
+
 function buildPortfolioRadarResult({
   options,
   candidates,
@@ -216,5 +245,6 @@ module.exports = {
   buildPortfolioRadarResult,
   normalizeExtensionEvidence,
   parsePortfolioRadarQuery,
+  selectFairCandidatePool,
   transparentSignal,
 };
