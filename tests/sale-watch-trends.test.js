@@ -127,5 +127,6 @@ test('a versioned trend read model starts backfilling without waiting for a prob
   const source = fs.readFileSync(path.join(__dirname, '..', 'server', 'index.js'), 'utf8');
   assert.match(source, /pass: 'search-startup'/);
   assert.match(source, /assessments: false, probeBacklog: false, candidateKeys: false/);
+  assert.match(source, /destinationDays: false, ledger: false, purgeOrphans: false/);
   assert.ok(source.indexOf("pass: 'search-startup'") < source.indexOf("runScheduledProbeWave('startup')"));
 });
