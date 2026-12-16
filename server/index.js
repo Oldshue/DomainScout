@@ -4428,6 +4428,7 @@ function dbReadLaneForSql(sql, laneHint = null) {
   if (laneHint === 'interactive') return 'interactive';
   // Its own worker: a list page's extension evidence never queues behind a long catalog sort.
   if (laneHint === 'page-evidence') return 'page-evidence';
+  if (laneHint === 'domains-page') return 'domains-page';
   if (laneHint === 'analytics') return 'analytics';
   return /\bzi\s*\./i.test(String(sql || '')) ? 'warehouse' : 'catalog';
 }
@@ -6543,7 +6544,7 @@ async function serveDomainsPage(req, res) {
       : computeLiveTotal();
   _mark('total');
 
-  function tryFastExpiringPage() {
+  function tryFastExpiringPageSync() {
     if (!isVirtualExpiring || !canUseFastList || sortBy !== 'expiring_at' || dir !== 'ASC') return null;
     if (hasNonTldCountFilters) return null;
     // The fast path fetches at most 5000 soonest-expiring rows per segment (the fetchLimit
@@ -6675,6 +6676,19 @@ async function serveDomainsPage(req, res) {
     return null;
   }
 
+  async function tryFastExpiringPage() {
+    if (!isVirtualExpiring || !canUseFastList || sortBy !== 'expiring_at' || dir !== 'ASC') return null;
+    if (hasNonTldCountFilters || offset + limitNum > 5000) return null;
+    if (!DB_READ_WORKER_ENABLED) return tryFastExpiringPageSync();
+    return dbReadQuery(null, {
+      days: virtualExpiringDays || 90,
+      offset,
+      limit: limitNum,
+      tld: tld || '',
+      params,
+    }, 30_000, 'domains-page', 'domains.fast-expiring');
+  }
+
   // Everything after the page-row fetch (enrich + JS page-dedupe + build/cache/respond) is
   // identical regardless of HOW the rows were fetched, so it lives in this closure. The
   // synchronous branches call it inline; the heavy expiring branch awaits the off-main
@@ -6765,11 +6779,11 @@ async function serveDomainsPage(req, res) {
     // non-auction catalog. Alternative sorts can require a large temp sort when
     // SQLite cannot preserve both sides' order. Keep that work off the HTTP loop;
     // the default discovered-at walk remains on-main because it is indexed/bounded.
-    (isAllView && sortBy !== 'discovered_at')
+    isAllView
   );
   const serveRows = (sql) => {
     if (offloadHeavyRead) {
-      dbReadQuery(sql, params, 30_000, 'catalog')
+      dbReadQuery(sql, params, 30_000, 'domains-page')
         .then(rows => finish(rows))
         .catch((err) => {
           // Never repeat a timed-out large read synchronously on the HTTP thread.
@@ -6797,7 +6811,19 @@ async function serveDomainsPage(req, res) {
     return finish([]);
   }
 
-  const fastExpiringRows = tryFastExpiringPage();
+  let fastExpiringRows;
+  try {
+    fastExpiringRows = await tryFastExpiringPage();
+  } catch (err) {
+    if (!res.headersSent) return res.status(503).json({
+      error: 'catalog-query-busy',
+      message: 'The bounded expiring-domain read is busy. Retry shortly.',
+      retryable: true,
+      retryAfterMs: 2000,
+      detail: String(err?.message || err).slice(0, 200),
+    });
+    return;
+  }
   if (fastExpiringRows) {
     return finish(fastExpiringRows);
   }

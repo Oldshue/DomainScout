@@ -93,7 +93,8 @@ test('large All-view sorts stay off-main and never retry synchronously after tim
   const offloadStart = server.indexOf('const offloadHeavyRead');
   const offloadEnd = server.indexOf('// Out-of-range page short-circuit', offloadStart);
   const offloadSource = server.slice(offloadStart, offloadEnd);
-  assert.match(offloadSource, /isAllView && sortBy !== 'discovered_at'/);
+  assert.match(offloadSource, /\bisAllView\b/);
+  assert.match(offloadSource, /'domains-page'/);
   assert.match(offloadSource, /catalog-query-busy/);
   const workerFailure = offloadSource.slice(offloadSource.indexOf('.catch((err)'), offloadSource.indexOf('    } else {'));
   assert.doesNotMatch(workerFailure, /finish\(db\.prepare\(sql\)\.all\(params\)\)/);
