@@ -450,7 +450,8 @@ function ensureSearchSchema(db) {
     CREATE TRIGGER IF NOT EXISTS ${DOCS_TABLE}_ad AFTER DELETE ON ${DOCS_TABLE} BEGIN
       INSERT INTO ${FTS_TABLE}(${FTS_TABLE}, rowid, name, site, theme) VALUES ('delete', old.id, old.name, old.site, old.theme);
     END;
-    CREATE TRIGGER IF NOT EXISTS ${DOCS_TABLE}_au AFTER UPDATE ON ${DOCS_TABLE} BEGIN
+    DROP TRIGGER IF EXISTS ${DOCS_TABLE}_au;
+    CREATE TRIGGER IF NOT EXISTS ${DOCS_TABLE}_au_fts AFTER UPDATE OF name, site, theme ON ${DOCS_TABLE} BEGIN
       INSERT INTO ${FTS_TABLE}(${FTS_TABLE}, rowid, name, site, theme) VALUES ('delete', old.id, old.name, old.site, old.theme);
       INSERT INTO ${FTS_TABLE}(rowid, name, site, theme) VALUES (new.id, new.name, new.site, new.theme);
     END;
@@ -675,6 +676,85 @@ async function indexStaleSearchDocuments(db, {
     if (exhausted) break;
   }
   return { indexed, failed: examined - indexed, examined, exhausted, pages, ms: Date.now() - started };
+}
+
+/**
+ * Refreshes only the compact facts used by Sale Trends for the recent
+ * comparison window. Unlike the full version rebuild, this deliberately does
+ * not touch name/site/theme and therefore does not rewrite FTS. Production
+ * runs it in the serialized index worker, never on the HTTP thread.
+ */
+async function backfillTrendDocuments(db, {
+  now = new Date(), sinceDays = 60, limit = Infinity, batch = 1000,
+  onProgress = null, progressEvery = 10000, onBatch = null,
+} = {}) {
+  const started = Date.now();
+  ensureSearchSchema(db);
+  const today = new Date(now || Date.now()).toISOString().slice(0, 10);
+  const cutoff = dayMinus(today, Math.max(0, Number(sinceDays) - 1));
+  const max = Number.isFinite(Number(limit)) && Number(limit) >= 0 ? Math.floor(Number(limit)) : Infinity;
+  const size = Math.max(1, Math.floor(Number(batch)) || 1000);
+  const select = db.prepare(`SELECT d.id, d.report_day AS day, c.domain, c.evidence_json
+    FROM ${DOCS_TABLE} d JOIN sale_watch_candidates c ON c.domain = d.domain
+    WHERE d.report_day >= @cutoff
+      AND (d.search_version IS NULL OR d.search_version <> @version)
+      AND (d.report_day, d.id) < (@day, @id)
+    ORDER BY d.report_day DESC, d.id DESC LIMIT @take`);
+  const update = db.prepare(`UPDATE ${DOCS_TABLE} SET
+    label_words = @labelWords, destination_key = @destinationKey,
+    expiry_origin = @expiryOrigin, site_class = @siteClass,
+    buyer_use = @buyerUse, search_version = @version, kit = @kit,
+    junk = @junk, tld = @tld, destination_url = @destinationUrl,
+    destination_title = @destinationTitle, updated_at = @updatedAt
+    WHERE id = @id`);
+  const write = db.transaction(rows => {
+    let indexed = 0;
+    for (const row of rows) {
+      const parsed = parseEvidence(row.evidence_json) || {};
+      const doc = buildSearchDocument(row.domain, parsed);
+      const facts = censusFacts(parsed);
+      const tld = String(row.domain || '').trim().toLowerCase().replace(/\.$/, '').split('.').slice(1).join('.');
+      indexed += update.run({
+        id: row.id,
+        labelWords: doc.labelWords.join(' '),
+        ...facts,
+        version: SEARCH_VERSION,
+        kit: doc.kit,
+        junk: doc.junk ? 1 : 0,
+        tld,
+        updatedAt: Date.now(),
+      }).changes;
+    }
+    if (onBatch) onBatch(db);
+    return indexed;
+  });
+  let cursorDay = DAY_SENTINEL;
+  let cursorId = Number.MAX_SAFE_INTEGER;
+  let examined = 0;
+  let indexed = 0;
+  let pages = 0;
+  let exhausted = false;
+  let nextProgress = progressEvery;
+  while (examined < max) {
+    const take = Math.min(size, max - examined);
+    const rows = select.all({ cutoff, version: SEARCH_VERSION, day: cursorDay, id: cursorId, take });
+    if (rows.length) {
+      indexed += write(rows);
+      examined += rows.length;
+      pages += 1;
+      const last = rows[rows.length - 1];
+      cursorDay = last.day;
+      cursorId = last.id;
+    }
+    if (rows.length < take) exhausted = true;
+    if (onProgress && progressEvery > 0 && examined >= nextProgress) {
+      nextProgress = examined + progressEvery;
+      try { onProgress({ phase: 'trend facts', indexed, examined, pages, ms: Date.now() - started }); } catch (_) { /* advisory */ }
+    }
+    await yieldToEventLoop();
+    if (exhausted) break;
+  }
+  return { version: SEARCH_VERSION, indexed, failed: examined - indexed, examined, exhausted, pages, cutoff, ms: Date.now() - started };
 }
 
 function storedSearchVersion(db) {
@@ -965,6 +1045,7 @@ module.exports = {
   indexMissingSearchDocuments,
   indexAllMissingSearchDocuments,
   indexStaleSearchDocuments,
+  backfillTrendDocuments,
   storedSearchVersion,
   writeIndexerStatus,
   searchIndexerStatus,
