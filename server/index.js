@@ -160,6 +160,7 @@ const {
   readMaterializedExtensionEvidence,
 } = require('./portfolio-radar-indexes');
 const portfolioRadarCache = require('./portfolio-radar-cache');
+const portfolioRadarProviderQuery = require('./portfolio-radar-provider-query');
 const { normalizePrefix } = require('./research-prefix-index');
 const { ACTIVE_AUCTION_STREAMS, activeAuctionWhere, inactiveListingWhere, purgeEndedAuctions } = require('./auction-cleanup');
 const { applyCurrentListingsToSaved, savedDomains, upsertCurrentListings } = require('./saved-listings');
@@ -10168,6 +10169,26 @@ app.get('/api/portfolio-radar', async (req, res) => {
     const coverage = {};
     const candidates = [];
     const snapshotSort = options.sortBy === 'signal' ? 'tlds_taken' : options.sortBy;
+    const providerQueries = new Map(options.streams.map(requestedStream => {
+      const stream = requestedStream === 'dropped' ? 'just-dropped' : requestedStream;
+      if (!isLargeProviderStream(stream)) return null;
+      const health = largeProviderSnapshotHealth(stream);
+      if (!health?.current || !health?.serveable) return null;
+      return [requestedStream, portfolioRadarProviderQuery.query({
+        stream,
+        query: {
+          tld: options.tld,
+          ...(options.q ? { q: options.q, searchMode: 'contains' } : {}),
+          ...(options.maxPrice != null ? { maxPrice: String(options.maxPrice) } : {}),
+        },
+        sortBy: snapshotSort,
+        sortDir: snapshotSort === 'auction_end' || snapshotSort === 'auction_price' ? 'ASC' : 'DESC',
+        limit: poolLimit,
+        dateWindow: stream === 'godaddy-closeout' ? null : dateWindow,
+        dateFilterIgnoredReason: stream === 'godaddy-closeout' && dateWindow ? 'closeout-has-no-active-end' : null,
+        nowMs,
+      }).catch(error => ({ ok: false, error: error.message }))];
+    }).filter(Boolean));
 
     for (const requestedStream of options.streams) {
       const stream = requestedStream === 'dropped' ? 'just-dropped' : requestedStream;
@@ -10185,24 +10206,10 @@ app.get('/api/portfolio-radar', async (req, res) => {
           reason: complete ? null : (health?.reason || 'current validated provider snapshot unavailable'),
         };
         if (!complete) continue;
-        const query = { tld: options.tld };
-        if (options.q) { query.q = options.q; query.searchMode = 'contains'; }
-        if (options.maxPrice != null) query.maxPrice = String(options.maxPrice);
         // minTlds is evaluated only after the exact materialized extension join.
         // Snapshot rows can carry an older/null projection and must not suppress
         // candidates before their current concrete list is read.
-        const result = await largeProviderWorkerQuery({
-          stream,
-          query,
-          sortBy: snapshotSort,
-          sortDir: snapshotSort === 'auction_end' || snapshotSort === 'auction_price' ? 'ASC' : 'DESC',
-          pageNum: 1,
-          limitNum: poolLimit,
-          dateWindow: stream === 'godaddy-closeout' ? null : dateWindow,
-          dateFilterIgnoredReason: stream === 'godaddy-closeout' && dateWindow ? 'closeout-has-no-active-end' : null,
-          overrides: null,
-          nowMs,
-        }, 30_000);
+        const result = await providerQueries.get(requestedStream);
         if (!result?.ok || result.missing) {
           coverage[requestedStream] = { ...coverage[requestedStream], complete: false, partial: true, reason: result?.error || 'snapshot query unavailable' };
           continue;

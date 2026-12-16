@@ -893,6 +893,7 @@ module.exports = {
   cacheSortValue,
   sortGoDaddyCacheRows,
   buildPageFromIndex,
+  compileQueryFilter,
   prepareSparseEvidenceIndex,
   selectBoundedRankedWindow,
   // Plain-data override contract (normalizer/projector).
