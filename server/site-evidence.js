@@ -209,7 +209,12 @@ async function refreshSiteEvidence(db, domains, opts = {}) {
           continue;
         }
         const checkedAt = new Date().toISOString();
+        let prevBusy = null;
         try {
+          if (typeof db.pragma === 'function') {
+            prevBusy = db.pragma('busy_timeout', { simple: true });
+            db.pragma('busy_timeout = 500');
+          }
           upsert.run({
             domain,
             checkedAt,
@@ -222,6 +227,10 @@ async function refreshSiteEvidence(db, domains, opts = {}) {
           });
         } catch (err) {
           console.warn(`[SiteEvidence] refreshSiteEvidence: upsert failed for ${domain}: ${err.message}`);
+        } finally {
+          if (prevBusy != null && typeof db.pragma === 'function') {
+            try { db.pragma(`busy_timeout = ${prevBusy}`); } catch (_) {}
+          }
         }
         summary.checked += 1;
         if (classified.status === 'built') summary.built += 1;

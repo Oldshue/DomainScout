@@ -301,48 +301,12 @@ function pronounceable(term) {
   return /^[a-z]{4,15}$/.test(term) && /[aeiouy]/.test(term) && !/(.)\1\1/.test(term) && !/[^aeiouy]{5}/.test(term);
 }
 
-/**
- * Scores every term of the indexed days for each window and scope.
- * `days` are day indexes, oldest first. Returns the rankings document.
- */
-function rankDays(days, options = {}) {
+function scoreCandidates(dayMeta, candidates, options = {}) {
   const minNames = options.minNames || MIN_NAMES;
   const gainMinDaily = options.gainMinDaily || GAIN_MIN_DAILY;
-  const count = days.length;
-  const seriesDays = days.slice(-SERIES_DAYS).map(day => day.day);
-  const widest = Math.min(count, Math.max(...WINDOWS));
-  // Candidates: terms with enough names somewhere in the widest window.
-  const candidates = new Map();
-  const floor = Math.min(...Object.values(minNames.com));
-  for (const kindKey of Object.keys(KINDS)) {
-    const sums = new Map();
-    for (const day of days.slice(count - widest)) {
-      for (const term in day[kindKey]) sums.set(term, (sums.get(term) || 0) + day[kindKey][term][0]);
-    }
-    for (const [term, sum] of sums) {
-      if (sum < floor || term.length < 3) continue;
-      if (kindKey === 'coins' && !pronounceable(term)) continue;
-      candidates.set(`${kindKey}\t${term}`, { kind: KINDS[kindKey], term, names: new Uint32Array(count * 2), shapes: new Uint32Array(count * 2), examples: [] });
-    }
-  }
-  for (let index = count - 1; index >= 0; index--) {
-    const day = days[index];
-    for (const kindKey of Object.keys(KINDS)) {
-      const entries = day[kindKey];
-      for (const term in entries) {
-        const candidate = candidates.get(`${kindKey}\t${term}`);
-        if (!candidate) continue;
-        const entry = entries[term];
-        candidate.names[index * 2] = entry[0];
-        candidate.names[index * 2 + 1] = entry[1];
-        candidate.shapes[index * 2] = entry[2];
-        candidate.shapes[index * 2 + 1] = entry[3];
-        // Newest days first, so examples are the most recent names.
-        for (let slot = 4; slot < entry.length && candidate.examples.length < 4; slot++) candidate.examples.push(entry[slot]);
-      }
-    }
-  }
-  const totals = days.map(day => [day.total, day.totalCom]);
+  const count = dayMeta.length;
+  const seriesDays = dayMeta.slice(-SERIES_DAYS).map(day => day.day);
+  const totals = dayMeta.map(day => [day.total, day.totalCom]);
   const lists = {};
   const kept = new Set();
   for (const window of WINDOWS) {
@@ -471,15 +435,98 @@ function rankDays(days, options = {}) {
     schema: 'domainscout.emergent-keywords/v1',
     version: INDEX_VERSION,
     rankVersion: RANK_VERSION,
-    latestDay: days.at(-1)?.day || null,
-    oldestDay: days[0]?.day || null,
-    indexedDays: days.map(day => day.day),
+    latestDay: dayMeta.at(-1)?.day || null,
+    oldestDay: dayMeta[0]?.day || null,
+    indexedDays: dayMeta.map(day => day.day),
     seriesDays,
-    totals: Object.fromEntries(days.slice(-SERIES_DAYS).map(day => [day.day, { all: day.total, com: day.totalCom }])),
+    totals: Object.fromEntries(dayMeta.slice(-SERIES_DAYS).map(day => [day.day, { all: day.total, com: day.totalCom }])),
     excludedExtensions: Object.keys(SUFFIX_WEIGHTS).filter(zone => SUFFIX_WEIGHTS[zone] === 0).sort(),
     terms,
     lists,
   };
+}
+
+function accumulateDayIntoCandidates(day, index, candidates) {
+  for (const kindKey of Object.keys(KINDS)) {
+    const entries = day[kindKey];
+    for (const term in entries) {
+      const candidate = candidates.get(`${kindKey}\t${term}`);
+      if (!candidate) continue;
+      const entry = entries[term];
+      candidate.names[index * 2] = entry[0];
+      candidate.names[index * 2 + 1] = entry[1];
+      candidate.shapes[index * 2] = entry[2];
+      candidate.shapes[index * 2 + 1] = entry[3];
+      // Newest days first, so examples are the most recent names.
+      for (let slot = 4; slot < entry.length && candidate.examples.length < 4; slot++) candidate.examples.push(entry[slot]);
+    }
+  }
+}
+
+/**
+ * Scores every term of the indexed days for each window and scope.
+ * `days` are day indexes, oldest first. Returns the rankings document.
+ */
+function rankDays(days, options = {}) {
+  const minNames = options.minNames || MIN_NAMES;
+  const count = days.length;
+  const widest = Math.min(count, Math.max(...WINDOWS));
+  const candidates = new Map();
+  const floor = Math.min(...Object.values(minNames.com));
+  for (const kindKey of Object.keys(KINDS)) {
+    const sums = new Map();
+    for (const day of days.slice(count - widest)) {
+      for (const term in day[kindKey]) sums.set(term, (sums.get(term) || 0) + day[kindKey][term][0]);
+    }
+    for (const [term, sum] of sums) {
+      if (sum < floor || term.length < 3) continue;
+      if (kindKey === 'coins' && !pronounceable(term)) continue;
+      candidates.set(`${kindKey}\t${term}`, { kind: KINDS[kindKey], term, names: new Uint32Array(count * 2), shapes: new Uint32Array(count * 2), examples: [] });
+    }
+  }
+  for (let index = count - 1; index >= 0; index--) {
+    accumulateDayIntoCandidates(days[index], index, candidates);
+  }
+  const dayMeta = days.map(day => ({ day: day.day, total: day.total, totalCom: day.totalCom }));
+  return scoreCandidates(dayMeta, candidates, options);
+}
+
+/**
+ * Streaming form of rankDays: reads at most ONE parsed day index into heap at
+ * a time instead of retaining all 56 days (~3 GB) concurrently. Produces
+ * byte-identical rankings to rankDays().
+ */
+async function rankDaysStreaming(sources, loadDay, options = {}) {
+  const minNames = options.minNames || MIN_NAMES;
+  const count = sources.length;
+  const widest = Math.min(count, Math.max(...WINDOWS));
+  const floor = Math.min(...Object.values(minNames.com));
+  const sumsByKind = { words: new Map(), phrases: new Map(), coins: new Map() };
+  for (let index = count - widest; index < count; index++) {
+    const day = await loadDay(sources[index]);
+    for (const kindKey of Object.keys(KINDS)) {
+      const sums = sumsByKind[kindKey];
+      const entries = day[kindKey];
+      for (const term in entries) sums.set(term, (sums.get(term) || 0) + entries[term][0]);
+    }
+  }
+  const candidates = new Map();
+  for (const kindKey of Object.keys(KINDS)) {
+    const sums = sumsByKind[kindKey];
+    for (const [term, sum] of sums) {
+      if (sum < floor || term.length < 3) continue;
+      if (kindKey === 'coins' && !pronounceable(term)) continue;
+      candidates.set(`${kindKey}\t${term}`, { kind: KINDS[kindKey], term, names: new Uint32Array(count * 2), shapes: new Uint32Array(count * 2), examples: [] });
+    }
+    sums.clear();
+  }
+  const dayMeta = new Array(count);
+  for (let index = count - 1; index >= 0; index--) {
+    const day = await loadDay(sources[index]);
+    dayMeta[index] = { day: day.day, total: day.total, totalCom: day.totalCom };
+    accumulateDayIntoCandidates(day, index, candidates);
+  }
+  return scoreCandidates(dayMeta, candidates, options);
 }
 
 /** The size and time of a day's site records, or null when it has none. */
@@ -586,14 +633,11 @@ async function build(universeDir, { log = () => {}, now = Date.now() } = {}) {
       built += 1;
       if (series === 'reg') log(`[EmergentKeywords] indexed ${source.day}: ${index.total} names in ${Date.now() - started} ms`);
     }
-    const days = [];
-    for (const source of sources) {
+    const ranked = await rankDaysStreaming(sources, async source => {
       const index = await readDayIndex(universeDir, source, series);
       if (!index) throw new Error(`${series} day index for ${source.day} is missing after the build`);
-      days.push(index);
-    }
-    const ranked = rankDays(days, SERIES[series]);
-    days.length = 0;
+      return index;
+    }, SERIES[series]);
     ranked.sources = sources;
     return ranked;
   };
@@ -718,7 +762,7 @@ function createEmergentKeywords(options = {}) {
       try {
         return await new Promise(resolve => {
           const startedAt = new Date().toISOString();
-          const emergentHeapMb = Math.max(512, parseInt(process.env.DOMAINSCOUT_EMERGENT_KEYWORDS_HEAP_MB || '2560', 10) || 2560);
+          const emergentHeapMb = Math.max(512, parseInt(process.env.DOMAINSCOUT_EMERGENT_KEYWORDS_HEAP_MB || '1024', 10) || 1024);
           const child = child_process.fork(__filename, ['--build', universeDir], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'], execArgv: [`--max-old-space-size=${emergentHeapMb}`] });
           let result = null;
           child.on('message', message => { result = message; });
