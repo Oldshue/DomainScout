@@ -47,6 +47,7 @@ const { Worker, isMainThread, parentPort, workerData } = require('node:worker_th
 
 const { lexicalParse, FUNCTION_WORDS } = require('./keyword-language');
 const { signalWeight, SUFFIX_WEIGHTS } = require('./domain-signal-policy');
+const { releaseOwnFileCache } = require('./file-cache-advice');
 
 const INDEX_VERSION = 2;
 const WINDOWS = [1, 3, 7, 14];
@@ -521,10 +522,12 @@ async function deriveLiveTapes(universeDir, { log = () => {} } = {}) {
     // One publishable row a domain, chosen as the feed chooses it: the daily stage's row
     // (observations) owns a domain, the certificate journal fills in the rest.
     const sites = new Map();
+    const readFiles = [];
     for (const file of SITE_FILES) {
       const ct = file === 'ct-launches.jsonl';
       const full = path.join(universeDir, day, 'sites', file);
       try { await fsp.access(full); } catch { continue; }
+      readFiles.push(full);
       const lines = readline.createInterface({ input: fs.createReadStream(full), crlfDelay: Infinity });
       for await (const line of lines) {
         if (!line) continue;
@@ -549,11 +552,14 @@ async function deriveLiveTapes(universeDir, { log = () => {} } = {}) {
       built.add(`${site.label}\t${site.zone}`);
       if (site.zone === 'ai') aiBuilt.add(site.label);
     }
+    sites.clear();
+    titles.clear();
     const body = (names, zone) => [...names].sort().map(name => `${name}${zone ? `\t${zone}` : ''}\t${day}`).join('\n') + '\n';
     await writeAtomic(tapePath(universeDir, day, 'ai'), body(ai, 'ai'));
     await writeAtomic(tapePath(universeDir, day, 'aibuilt'), body(aiBuilt, 'ai'));
     await writeAtomic(tapePath(universeDir, day, 'built'), body(built, ''));
     await writeAtomic(receipt, JSON.stringify({ signature, ai: ai.size, built: built.size, aibuilt: aiBuilt.size }));
+    if (readFiles.length) await releaseOwnFileCache(readFiles).catch(() => {});
     log(`[EmergentKeywords] site names for ${day}: ${ai.size} .ai, ${built.size} built, in ${Date.now() - started} ms`);
   }
   return signatures;
@@ -573,8 +579,10 @@ async function build(universeDir, { log = () => {}, now = Date.now() } = {}) {
     for (const source of [...sources].reverse()) {
       if (await readDayIndex(universeDir, source, series)) continue;
       const started = Date.now();
-      const index = indexDayText(await fsp.readFile(tapePath(universeDir, source.day, series), 'utf8'), dictionary);
+      const sourceFile = tapePath(universeDir, source.day, series);
+      const index = indexDayText(await fsp.readFile(sourceFile, 'utf8'), dictionary);
       await writeAtomic(dayIndexPath(universeDir, source.day, series), zlib.gzipSync(JSON.stringify({ version: INDEX_VERSION, day: source.day, source: { size: source.size, mtimeMs: source.mtimeMs }, ...index })));
+      await releaseOwnFileCache([sourceFile]).catch(() => {});
       built += 1;
       if (series === 'reg') log(`[EmergentKeywords] indexed ${source.day}: ${index.total} names in ${Date.now() - started} ms`);
     }
@@ -585,6 +593,7 @@ async function build(universeDir, { log = () => {}, now = Date.now() } = {}) {
       days.push(index);
     }
     const ranked = rankDays(days, SERIES[series]);
+    days.length = 0;
     ranked.sources = sources;
     return ranked;
   };
@@ -736,7 +745,8 @@ function createEmergentKeywords(options = {}) {
   }
 
   function start() {
-    setTimeout(() => { void ensureCurrent(); }, options.bootDelayMs ?? 90_000).unref();
+    const defaultDelay = Number(process.env.DOMAINSCOUT_EMERGENT_KEYWORDS_BOOT_DELAY_MS) || 180_000;
+    setTimeout(() => { void ensureCurrent(); }, options.bootDelayMs ?? defaultDelay).unref();
     setInterval(() => { void ensureCurrent(); }, recheckMs).unref();
   }
 

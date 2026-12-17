@@ -807,8 +807,8 @@ function syncDomainFts(batchSize = 5000) {
 // populate it once. ~30s for 1.6M rows; only happens when domain_fts has no entries.
 if (_domainFtsReady && _domainFtsMaintenanceEnabled) {
   try {
-    const indexed = db.prepare('SELECT COUNT(*) AS n FROM domain_fts_docsize').get().n;
-    if (indexed === 0) {
+    const hasIndexed = Boolean(db.prepare('SELECT 1 FROM domain_fts_docsize LIMIT 1').get());
+    if (!hasIndexed) {
       const haveRows = db.prepare('SELECT 1 FROM domains LIMIT 1').get();
       if (haveRows) {
         console.log('[FTS] building domain_fts index (one-time)…');
@@ -833,7 +833,15 @@ db.syncDomainFts = syncDomainFts;
 // so it is safe to run on every startup. The wal-watchdog re-runs it periodically
 // to track the continuously-growing table. Skipped in maintenance helpers.
 if (!process.env.DOMAINSCOUT_SKIP_DB_MAINTENANCE && !deferHeavyMaintenance) {
-  try { db.pragma('optimize'); } catch (err) { console.warn('[DB] PRAGMA optimize skipped:', err.message); }
+  try {
+    // Bound each analyzed index to 400 rows (SQLite's documented large-DB cap)
+    // so boot PRAGMA optimize finishes in milliseconds instead of reading
+    // gigabytes of the 33 GB domains table into OS page cache.
+    db.pragma('analysis_limit = 400');
+    db.pragma('optimize');
+  } catch (err) {
+    console.warn('[DB] PRAGMA optimize skipped:', err.message);
+  }
 }
 
 // True when this process skipped heavy maintenance (it runs in db-maintenance-child.js).

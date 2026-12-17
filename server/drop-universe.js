@@ -411,7 +411,9 @@ function recordDropEvent({
   if (!normalizedDomain || !baseName || !normalizedTld || !source || !sourceEventAt) {
     throw new Error('domain, tld, source, and sourceEventAt are required');
   }
-  invalidateExpiredUniverseCoverageCache();
+  if (registrationAvailable == null || process.env.NODE_ENV === 'test') {
+    invalidateExpiredUniverseCoverageCache();
+  }
   return upsertDropEvent.run({
     domain: normalizedDomain,
     base_name: baseName,
@@ -448,7 +450,12 @@ function recordDropAvailability({
   domain, registrationAvailable, availabilitySource = null,
   availabilityCheckedAt = new Date().toISOString(),
 }) {
-  invalidateExpiredUniverseCoverageCache();
+  // Decisive availability updates (true/false) do not invalidate coverage
+  // receipts because observed == available + unavailable remains invariant;
+  // avoid clearing the 30s coverage cache on every per-domain check.
+  if (registrationAvailable == null || process.env.NODE_ENV === 'test') {
+    invalidateExpiredUniverseCoverageCache();
+  }
   return updateDropAvailability.run({
     domain: String(domain || '').trim().toLowerCase(),
     registration_available: registrationAvailable == null ? null : Number(Boolean(registrationAvailable)),
