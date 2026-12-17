@@ -1,84 +1,70 @@
-# Sale Watch fast snapshot trends — production result
+# Sale Watch Trends word segmentation — production result
 
-Verified on `hamps-Mac-mini.local` against production on 2026-12-16 CST (2026-12-17 UTC).
+Verified from `hamps-Mac-mini.local` against production on 2026-12-16 CST (2026-12-17 UTC).
 
 ## Delivery
 
-- Primary implementation: [PR #628](https://github.com/Oldshue/DomainScout/pull/628)
-- Expiry text correction: [PR #629](https://github.com/Oldshue/DomainScout/pull/629)
-- Majority-expired cohort correction: [PR #630](https://github.com/Oldshue/DomainScout/pull/630)
-- Production code commit: `322929f5d623b4b1aac8e99c8dedac6c6704bd81`
-- GitHub release gate: [run 49957320579](https://github.com/Oldshue/DomainScout/actions/runs/49957320579), success
-- Railway deployment: `b3cf9e02-85ef-41f6-9280-dc797d481c17`, `SUCCESS`
+- Segmentation fix: [PR #632](https://github.com/Oldshue/DomainScout/pull/632)
+- Acceptance-found cold-path optimization: [PR #633](https://github.com/Oldshue/DomainScout/pull/633)
+- Final production commit: `33cc4820d1acf868e36d71d6e3658427b2b6dc1d`
+- GitHub release gate: [run 49962141208](https://github.com/Oldshue/DomainScout/actions/runs/49962141208), success
+- Railway deployment: `d4f44d49-984f-48f7-9113-7f19cfe68083`, `SUCCESS`
 - Production URL: <https://domainscout-production-ea0f.up.railway.app/?stream=_sale_trends>
 
-`GET /api/sale-watch/trends` now reads the boot-loaded daily snapshot and ledger-derived words entirely in memory. Startup no longer schedules the `trendsOnly` search-document backfill or trend-summary materialization over `sale_watch_search_docs`.
+`snapshotWords` now retains an existing strict `derived.words` parse, otherwise reuses the exact `nameTerms` output already persisted in `row.search.name`, with a direct `nameTerms(row.domain).segments` fallback for legacy rows lacking both. Extracted words are memoized per snapshot behind a `WeakMap`, so a replacement snapshot releases its cache. Explicit `q` filters use exact tokens and return a matching keyword with one current sale; they do not substring-match a shorter stem inside a longer word.
 
-## Production acceptance
+## Performance and tests
 
-All measurements include the public HTTPS round trip from the mini and use the authenticated production route.
+- Production-shaped 65,000-row benchmark (37,700 rows / 58% with empty strict derivation): **148.26 ms cold**, **0.039 ms warm**, 74.82 MiB bounded heap delta.
+- Focused Sale Trends/search/ledger/MCP suite: 65 passed.
+- Full `npm test` production gate passed twice on the mini, including after the acceptance-found optimization.
+- GitHub independently passed the full release gate on the final merge commit.
+- The compact MCP route-index budget remained below 7 KB.
 
-| Request | HTTP | Latency | Keywords | Matched current rows | Coverage | Expired cohort present |
-|---|---:|---:|---:|---:|---|---|
-| `days=30&limit=15` | 200 | 499.9 ms | 15 | 20,618 | complete | no |
-| `days=30&tld=com&limit=15` | 200 | 504.9 ms | 15 | 17,536 | complete | no |
-| `days=30&scope=built&tld=com&limit=15` | 200 | 453.1 ms | 15 | 6,073 | complete | no |
-| `days=30&sort=lift&limit=15` | 200 | 348.4 ms | 15 | 20,618 | complete | no |
+The first request to the newly deployed process was the `scope=all&q=robotics` request below and completed in 717.8 ms. A seller-scope request made while the container was concurrently active measured 2,193.2 ms; three immediate acceptance repeats returned the identical result in 335.9 ms, 271.2 ms, and 149.5 ms. The recorded accepted seller latency is 335.9 ms.
 
-The source snapshot contains 21,381 raw 30-day aftermarket rows. The seller view truthfully returns 20,618 after removing current-window expired-page noise and other indexed quality exclusions. The formerly visible same-label expiry batch is absent from every acceptance response.
+## Live acceptance
 
-Production default-scope venue counts after filtering: Afternic 11,852; HugeDomains 2,414; DomainMarket 1,879; Atom 1,275; 4.cn 831; Sedo 567; Dan 496; Juming 406; BuyDomains 259; Efty 165; GoDaddy NameFind 156; BrandBucket 74. The response also retains the smaller attributed venues.
+All calls used Railway-injected authentication without printing the token.
 
-An unauthenticated production request returned HTTP 401 with `{"error":"Unauthorized"}`. The MCP `tools/list` descriptor is 2,056 bytes against the 7,168-byte budget.
+| Request | HTTP | Accepted latency | Result |
+|---|---:|---:|---|
+| `days=30&scope=all&q=robotics` | 200 | 717.8 ms cold | 6 departures, 4 seller sales, 3 built |
+| `days=30&scope=sellers&q=robotics` | 200 | 335.9 ms | 4 seller sales, 3 built |
+| `days=30&limit=15` | 200 | 624.7 ms | 15 clean keywords; no `dominus` |
+| `days=30&scope=built&tld=com&limit=15` | 200 | 542.9 ms | 15 buyer-built `.com` keywords |
 
-Startup logs contain no Sale Watch trends backfill, trend-summary materialization, or trend-related SQLite lock error. Four `database is locked` lines were emitted by the separate CT launch tailer; they are not from the removed Sale Watch startup path and are recorded here rather than misreported as a globally lock-free boot.
+Both robotics responses were sourced from `daily-snapshot-ledger-words` through indexed day `2026-12-16`.
 
-## Top 15 30-day `.com` end-user sales keywords
+### Exact live `robotics` results
 
-| Keyword | Sales | Built | Lift | Top venues | Examples |
-|---|---:|---:|---:|---|---|
-| home | 46 | 20 | 1.59x | Afternic, DomainMarket, Atom, GoDaddy NameFind, HugeDomains, BuyDomains | homegrowncustoms.com, flow-home.com, dubaihomefinance.com |
-| world | 41 | 17 | 2.73x | Afternic, DomainMarket, Atom, Dan, HugeDomains, BuyDomains | worldtiredirect.com, baldingsworld.com, myworldmarketplace.com |
-| service | 43 | 12 | 2.87x | Afternic, DomainMarket, Atom, Dan, Dynadot Parking, HugeDomains | sacramentoplumbingservice.com, roofingseoservice.com, hilltreeservice.com |
-| art | 37 | 15 | 2.64x | DomainMarket, Afternic, HugeDomains, Atom, Dan | artbricks.com, fineartlease.com, fineartgalleries.com |
-| group | 40 | 9 | 1.38x | Afternic, DomainMarket, HugeDomains, BuyDomains, Atom | thesoulgroup.com, northwardgroup.com, piranhagroup.com |
-| club | 33 | 14 | 1.74x | Afternic, DomainMarket, HugeDomains, Atom, Dan | wisewomanclub.com, ultravioletclub.com, sealbeachclub.com |
-| pro | 31 | 13 | 1.29x | Afternic, Atom, DomainMarket, BuyDomains, HugeDomains, Nameify | doomsdaypro.com, pro-fence.com, tryproactive.com |
-| free | 28 | 14 | 2.33x | Afternic, HugeDomains, Atom, DomainMarket, AfterMarket.pl, BuyDomains | thebreathfree.com, proudfree.com, practicetestfree.com |
-| care | 37 | 9 | 2.85x | DomainMarket, Afternic, HugeDomains, Atom, Dan, Sedo | homecaretucson.com, pulsecarehub.com, weekenddentalcare.com |
-| best | 31 | 11 | 1.82x | Afternic, DomainMarket, Atom, BuyDomains, GoDaddy NameFind, HugeDomains | sendbestoffer.com, bestviolin.com, bestchristmaslights.com |
-| hub | 26 | 12 | 1.73x | Afternic, HugeDomains, DomainMarket, Atom | cocainehub.com, precasthub.com, snippingtoolshub.com |
-| open | 26 | 13 | 1.86x | Afternic, HugeDomains, Atom, DomainMarket, Sedo | opentoolkit.com, openpremise.com, theopenagents.com |
-| services | 31 | 10 | 1.72x | Afternic, DomainMarket, Atom, HugeDomains | sigmahomeservices.com, technicalfoamservices.com, automobilelocksmithservices.com |
-| health | 28 | 12 | 1.65x | Afternic, DomainMarket, HugeDomains, Atom, BuyDomains | healthinsurancemom.com, volarhealth.com, health-map.com |
-| china | 41 | 1 | 6.83x | Afternic, DomainMarket, 4.cn, Juming | titan-china.com, chinacolour.com, chinamemo.com |
+| Scope | Current | Seller sales | Built | Prior | Returned examples |
+|---|---:|---:|---:|---:|---|
+| All departures | 6 | 4 | 3 | 6 | `argosrobotics.com`, `coffeerobotics.com`, `tinyrobotics.com`, `dronerobotics.com`, `mutantrobotics.com` |
+| End-user sellers | 4 | 4 | 3 | 6 | `argosrobotics.com`, `coffeerobotics.com`, `tinyrobotics.com`, `robotics.shopping` |
 
-## Top 15 breakout lift keywords
+### Exact live default Top 15
 
-`NEW` means the current equal 30-day window has observations and the complete prior 30-day window has zero.
+`global`, `home`, `agent`, `design`, `system`, `health`, `world`, `service`, `art`, `free`, `media`, `best`, `care`, `life`, `pro`. The response contained no `dominus` keyword.
 
-| Keyword | Recent | Prior | Lift | Built | Examples |
-|---|---:|---:|---|---:|---|
-| wall | 12 | 0 | NEW | 2 | praywall.com, uniquewallart.com, ninthwall.com |
-| gene | 9 | 0 | NEW | 1 | gene.pro, humanoidgene.com, mygenewellness.com |
-| nebraska | 9 | 0 | NEW | 1 | nebraskavacationrentals.com, nebraskadroneagency.com, nebraskadronephotography.com |
-| architects | 8 | 0 | NEW | 7 | architectsblackpool.net, architectsyorkshire.net, architectsblackpool.com |
-| association | 8 | 0 | NEW | 3 | directorsassociation.com, roofersassociation.com, rooferassociation.com |
-| keith | 8 | 0 | NEW | 0 | keithurbanboston.com, keithurbancharlotte.com, keithurbancincinnati.com |
-| yorkshire | 7 | 0 | NEW | 6 | architectsyorkshire.net, architectyorkshire.net, architectsyorkshire.online |
-| ham | 7 | 0 | NEW | 3 | fredlatham.com, hamday.com, chathamcourt.com |
-| quantum | 7 | 0 | NEW | 3 | quantumpickleball.com, myquantumhealth.com, quantum.energy |
-| vpn | 7 | 0 | NEW | 3 | echovpn.app, vpnland.com, hitvpn.com |
-| blood | 7 | 0 | NEW | 2 | monitorbloodpressure.com, campredblood.com, bloodorchids.com |
-| hit | 7 | 0 | NEW | 2 | hitrip.pro, hitvpn.com, cryptomegahit.com |
-| university | 7 | 0 | NEW | 2 | universityhospitalcincinnati.com, harvestuniversity.com, theuniversitytimes.com |
-| airport | 7 | 0 | NEW | 1 | greenairportservice.com, airportchauffeurservice.com, marthasvineyardairport.com |
-| electro | 7 | 0 | NEW | 1 | electroflex.com, electrocastle.com, electrocave.com |
+### Exact live Top 15 buyer-built `.com` results
 
-## Verification performed
+| Rank | Keyword | Built `.com` | Seller sales in `.com` | Prior built | Returned examples |
+|---:|---|---:|---:|---:|---|
+| 1 | global | 39 | 54 | 10 | `globalbanking360.com`, `globalbankingwithoutbanks.com`, `globalbasemoney.com`, `globalcapitalmarketsystem.com`, `globalcentralbankingsystem.com` |
+| 2 | system | 28 | 31 | 3 | `globalcapitalmarketsystem.com`, `globalcentralbankingsystem.com`, `globaldigitalbankingsystem.com`, `globaldigitaltwinsystem.com`, `globaldigitalwalletsystem.com` |
+| 3 | home | 24 | 58 | 25 | `homefinder-sy.com`, `homegrowncustoms.com`, `flow-home.com`, `dubaihomefinance.com`, `sigmahomeservices.com` |
+| 4 | agent | 20 | 31 | 11 | `agentplatforms.com`, `agentcoffee.com`, `arcticagent.com`, `agenticfinance360.com`, `agenticpayments360.com` |
+| 5 | free | 19 | 37 | 7 | `thebreathfree.com`, `proudfree.com`, `thefreeaitools.com`, `globalfreetradesystem.com`, `globalinterestfreesystem.com` |
+| 6 | design | 20 | 48 | 14 | `superyachtinteriordesign.com`, `artfulbydesign.com`, `newstonedesign.com`, `meadedesign.com`, `kitchendesign-inc.com` |
+| 7 | book | 17 | 29 | 4 | `bookmynest.com`, `blogmarketingbook.com`, `bookmytripadvisor.com`, `bookmytriponline.com`, `childrensbookcontest.com` |
+| 8 | art | 20 | 47 | 8 | `art-db.com`, `artbricks.com`, `artny.com`, `fineartlease.com`, `fineartgalleries.com` |
+| 9 | health | 18 | 42 | 10 | `orsohealth.com`, `healthinsurancemom.com`, `volarhealth.com`, `health-map.com`, `sabihealth.com` |
+| 10 | pro | 17 | 38 | 14 | `realtybotpro.com`, `bottechpro.com`, `doomsdaypro.com`, `pro-fence.com`, `tryproactive.com` |
+| 11 | business | 19 | 26 | 9 | `ohiobusinessinsurance.com`, `halalonlinebusiness.com`, `scaleaibusiness.com`, `myfriskybusiness.com`, `adonaibusiness.com` |
+| 12 | open | 17 | 30 | 7 | `opentoolkit.com`, `openpremise.com`, `theopenagents.com`, `globalopenbanking.com`, `globalopenbankingsystem.com` |
+| 13 | digital | 16 | 32 | 7 | `yourdigitalraw.com`, `lienzodigital.com`, `digitalassetecosystem.com`, `globaldigitalbankingnetwork.com`, `globaldigitalbankingsystem.com` |
+| 14 | media | 18 | 40 | 16 | `nightstandmedia.com`, `okgroupmedia.com`, `justmediakits.com`, `urban-media.com`, `okanaganmedia.com` |
+| 15 | world | 18 | 48 | 8 | `worldtiredirect.com`, `baldingsworld.com`, `myworldmarketplace.com`, `worldofroleplay.com`, `familyfunworld.com` |
 
-- Focused snapshot, API, startup, auth, expiry, venue, lift, TLD-weight, UI, and descriptor tests passed.
-- A synthetic 65,000-row cold in-memory projection completed in 79.2 ms on the mini.
-- The complete `npm test` production gate passed on the mini after each production-discovered correction.
-- GitHub independently passed the complete release gate on the final code SHA.
-- Railway reported the exact final code deployment `SUCCESS` before live requests were measured.
+The `.xyz`, `.shop`, and `.info` zero-weight policy remained active throughout the projection and tests.
