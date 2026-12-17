@@ -456,9 +456,10 @@ test("the lane keeps to a tenth of the main database's write lock", async () => 
     ...dropUniverse,
     recordDropEvent(args) {
       const started = Date.now();
-      while (Date.now() < started + 40) { /* a slow write into a large database */ }
+      const monotonicStart = process.hrtime.bigint();
+      while (process.hrtime.bigint() - monotonicStart < 40_000_000n) { /* a slow write into a large database */ }
       const result = dropUniverse.recordDropEvent(args);
-      writes.push({ started, ended: Date.now() });
+      writes.push({ started, ended: Date.now(), heldMs: Number(process.hrtime.bigint() - monotonicStart) / 1e6 });
       return result;
     },
   };
@@ -476,7 +477,7 @@ test("the lane keeps to a tenth of the main database's write lock", async () => 
     assert.equal(watch.computeHealth().checks.toWrite + writes.length <= 3, true);
   }
   for (let i = 1; i < writes.length; i += 1) {
-    const held = writes[i - 1].ended - writes[i - 1].started;
+    const held = writes[i - 1].heldMs;
     assert.ok(held >= 40);
     assert.ok(writes[i].started - writes[i - 1].ended >= held * 8, `stayed away ${writes[i].started - writes[i - 1].ended} ms after holding the lock ${held} ms`);
   }

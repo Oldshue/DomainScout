@@ -1,14 +1,14 @@
 'use strict';
 
 (() => {
-  const trends = { days: 30, scope: 'all', tld: '', sort: 'score', q: '', data: null, request: 0, timer: null };
+  const trends = { days: 30, scope: 'sellers', tld: '', sort: 'score', q: '', data: null, request: 0, timer: null };
   const esc = value => String(value == null ? '' : value).replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
   const fmt = value => Number(value || 0).toLocaleString();
 
   function readUrl() {
     const p = new URLSearchParams(location.search);
     if ([7, 14, 30].includes(Number(p.get('days')))) trends.days = Number(p.get('days'));
-    if (['all', 'built'].includes(p.get('scope'))) trends.scope = p.get('scope');
+    if (['sellers', 'built', 'all'].includes(p.get('scope'))) trends.scope = p.get('scope');
     if (/^[a-z0-9-]{2,24}$/.test(p.get('tld') || '')) trends.tld = p.get('tld');
     if (['score', 'count', 'built', 'lift'].includes(p.get('sort'))) trends.sort = p.get('sort');
     trends.q = (p.get('q') || '').slice(0, 40).toLowerCase();
@@ -18,7 +18,7 @@
     const p = new URLSearchParams();
     p.set('stream', '_sale_trends');
     if (trends.days !== 30) p.set('days', trends.days);
-    if (trends.scope !== 'all') p.set('scope', trends.scope);
+    if (trends.scope !== 'sellers') p.set('scope', trends.scope);
     if (trends.tld) p.set('tld', trends.tld);
     if (trends.sort !== 'score') p.set('sort', trends.sort);
     if (trends.q) p.set('q', trends.q);
@@ -51,10 +51,10 @@
     host.innerHTML = data.keywords.map(row => {
       const href = `/?stream=_salewatch&q=${encodeURIComponent(row.keyword)}`;
       const mix = Object.entries(row.tldBreakdown || {}).filter(([, count]) => count).map(([tld, count]) => `.${esc(tld)} ${fmt(count)}`).join(' · ');
-      const samples = (row.examples || []).map(example => `<a href="${esc(example.destinationUrl || `https://${example.domain}/`)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" title="${esc(example.destinationTitle || example.domain)}">${esc(example.domain)}</a>`).join(' · ');
+      const samples = (row.examples || []).map(example => `<span><a href="${esc(example.destinationUrl || `https://${example.domain}/`)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" title="${esc(example.destinationTitle || example.domain)}">${esc(example.domain)}</a>${example.seller ? ` <em>from ${esc(example.seller)}</em>` : ''}</span>`).join(' · ');
       return `<article class="sale-trends-row">
         <div class="sale-trends-keyword"><a href="${href}" onclick="return app.openSaleTrendKeyword(event,'${esc(row.keyword)}')">${esc(row.keyword)}</a><small>Trend score ${Number(row.score || 0).toFixed(1)}</small></div>
-        <div class="sale-trends-sales"><strong>${fmt(row.salesCount)}</strong><span>sales</span>${lift(row)}<small>${fmt(row.priorCount)} prior</small></div>
+        <div class="sale-trends-sales"><strong>${fmt(row.currentCount)}</strong><span>${trends.scope === 'all' ? 'departures' : trends.scope === 'built' ? 'buyer-built' : 'end-user sales'}</span>${lift(row)}<small>${fmt(row.priorCount)} prior</small></div>
         <div class="sale-trends-built"><strong>${fmt(row.builtCount)}</strong><span>buyer-built</span></div>
         <div class="sale-trends-mix"><span>${mix || '—'}</span><small>${samples || 'No destination sample yet'}</small></div>
       </article>`;

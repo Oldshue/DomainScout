@@ -13,15 +13,15 @@ function fixture() {
   db.exec(`CREATE TABLE sale_watch_search_docs (
     id INTEGER PRIMARY KEY, domain TEXT UNIQUE, name TEXT, label_words TEXT, site TEXT, theme TEXT, report_day TEXT, tld TEXT,
     site_class TEXT, buyer_use INTEGER, destination_url TEXT, destination_title TEXT,
-    junk INTEGER, kit INTEGER, expiry_origin INTEGER, search_version TEXT, updated_at INTEGER
+    junk INTEGER, kit INTEGER, expiry_origin INTEGER, seller_origin INTEGER, seller_provider TEXT, search_version TEXT, updated_at INTEGER
   ); CREATE INDEX idx_sale_watch_search_docs_census ON sale_watch_search_docs(report_day, domain, tld, site_class, buyer_use);
   CREATE TABLE sale_watch_meta (key TEXT PRIMARY KEY, value TEXT);`);
   const add = db.prepare(`INSERT INTO sale_watch_search_docs
-    (domain,label_words,report_day,tld,site_class,buyer_use,destination_url,destination_title,junk,kit,expiry_origin,search_version)
-    VALUES (@domain,@words,@day,@tld,@site,@buyer,@url,@title,@junk,@kit,@expiry,@version)`);
+    (domain,label_words,report_day,tld,site_class,buyer_use,destination_url,destination_title,junk,kit,expiry_origin,seller_origin,seller_provider,search_version)
+    VALUES (@domain,@words,@day,@tld,@site,@buyer,@url,@title,@junk,@kit,@expiry,@seller,@provider,@version)`);
   const row = (domain, words, day, extra = {}) => add.run({
     domain, words, day, tld: domain.split('.').slice(1).join('.'), site: null, buyer: 0,
-    url: `https://${domain}/`, title: null, junk: 0, kit: 0, expiry: 0,
+    url: `https://${domain}/`, title: null, junk: 0, kit: 0, expiry: 0, seller: 1, provider: 'Fixture Seller',
     version: search.SEARCH_VERSION, ...extra,
   });
   row('brasslantern.com', 'brass lantern', '2026-12-16', { site: 'built', buyer: 1, title: 'Brass Lantern' });
@@ -32,26 +32,28 @@ function fixture() {
   row('orchardhouse.io', 'orchard house', '2026-10-25');
   row('thistlegrove.net', 'thistle grove', '2026-10-18');
   row('copperfield.com', 'copper field', '2026-12-15', { site: 'built', buyer: 1 });
-  row('roboticsbay.com', 'robotics bay', '2026-12-14');
+  row('thistlebay.com', 'thistle bay', '2026-12-14');
   row('lanternbatch.com', 'lantern batch', '2026-12-13', { kit: 1 });
   row('lanternspam.com', 'lantern spam', '2026-12-12', { junk: 1 });
   row('lanternrenewal.com', 'lantern renewal', '2026-12-11', { expiry: 1 });
   row('lantern.xyz', 'lantern', '2026-12-10');
   row('lantern.shop', 'lantern', '2026-12-09');
   row('lantern.info', 'lantern', '2026-12-08');
+  row('bulknoise.casino', 'bulk noise', '2026-12-16', { seller: 0, provider: null });
   return db;
 }
 
-test('exact segmented words aggregate with prior-window lift and never stem robotics into robot', () => {
+test('exact segmented words aggregate with prior-window lift without inventing related roots', () => {
   const db = fixture();
   const out = trends.readSaleWatchTrends(db, { days: 30, limit: 200 }, { now: () => Date.parse('2026-12-16T12:00:00Z') });
   const lantern = out.keywords.find(row => row.keyword === 'lantern');
   assert.deepEqual({ current: lantern.currentCount, prior: lantern.priorCount, delta: lantern.delta, lift: lantern.liftRatio }, { current: 2, prior: 1, delta: 1, lift: 2 });
   assert.equal(lantern.salesCount, 2);
+  assert.equal(lantern.departureCount, 2);
   assert.equal(lantern.builtCount, 1);
   assert.equal(lantern.examples[0].destinationTitle, 'Brass Lantern');
-  assert.equal(out.keywords.some(row => row.keyword === 'robot'), false);
-  assert.equal(out.keywords.some(row => row.keyword === 'robotics'), true);
+  assert.equal(out.keywords.some(row => row.keyword === 'thistles'), false);
+  assert.equal(out.keywords.some(row => row.keyword === 'thistle'), true);
   db.close();
 });
 
@@ -77,6 +79,17 @@ test('built scope changes current/prior counts and examples while retaining sale
   assert.equal(row.builtCount, 1);
   assert.deepEqual(row.tldBreakdown, { com: 1, ai: 0, io: 0, other: 0 });
   assert.ok(row.examples.every(example => example.built));
+  db.close();
+});
+
+test('default seller scope excludes unprobed departure junk while all keeps an explicit diagnostic view', () => {
+  const db = fixture();
+  const clean = trends.readSaleWatchTrends(db, { days: 30, q: 'bulk' });
+  assert.deepEqual(clean.keywords, []);
+  const all = trends.readSaleWatchTrends(db, { days: 30, scope: 'all', q: 'bulk' });
+  assert.equal(all.keywords[0].currentCount, 1);
+  assert.equal(all.keywords[0].salesCount, 0);
+  assert.equal(all.keywords[0].departureCount, 1);
   db.close();
 });
 
@@ -131,6 +144,10 @@ test('search documents persist exact label words and indexed spam/destination fa
   const facts = search.censusFacts({ buyerUrl: 'https://copperlantern.com/welcome', buyerTitle: 'Copper Lantern' });
   assert.equal(facts.destinationUrl, 'https://copperlantern.com/welcome');
   assert.equal(facts.destinationTitle, 'Copper Lantern');
+  assert.equal(facts.sellerOrigin, 0);
+  const sellerFacts = search.censusFacts({ sellerNameservers: ['ns1.brandpa.com', 'ns2.brandpa.com'] });
+  assert.equal(sellerFacts.sellerOrigin, 1);
+  assert.equal(sellerFacts.sellerProvider, 'BrandPa');
 });
 
 test('frontend exposes a direct one-click Sale Trends stream and drill-down', () => {
@@ -138,7 +155,7 @@ test('frontend exposes a direct one-click Sale Trends stream and drill-down', ()
   const appJs = fs.readFileSync(path.join(__dirname, '../public/js/app.js'), 'utf8');
   const ui = fs.readFileSync(path.join(__dirname, '../public/js/sale-watch-trends.js'), 'utf8');
   assert.match(html, /data-stream="_sale_trends"[^>]*>[\s\S]*?Sale Trends/);
-  assert.match(html, /7d[\s\S]*14d[\s\S]*30d[\s\S]*Buyer-Built Only/);
+  assert.match(html, /7d[\s\S]*14d[\s\S]*30d[\s\S]*End-User Sellers[\s\S]*Buyer-Built Only[\s\S]*All Departures/);
   assert.match(appJs, /stream === '_sale_trends'[\s\S]*showSaleTrendsPanel/);
   assert.match(ui, /stream=_salewatch&q=/);
 });

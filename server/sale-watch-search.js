@@ -45,7 +45,9 @@ const path = require('node:path');
 const { namingProfile, THEME_WORDS, themeMatches, themesForTerm, subthemeQualifies } = require('./movement-report-semantics');
 const { loadDictionary, classifyTermSignal } = require('./domainlab');
 const { assessNameAlpha } = require('./domain-quality');
-const { nsSetKey, isExpiryDestination } = require('./nameserver-classes');
+const {
+  nsSetKey, isExpiryDestination, buildClassifier, classifyNameservers, CLASS_SELLER,
+} = require('./nameserver-classes');
 
 // v2: documents also carry the narrow census facts the candidate tape needs
 // (departure day, destination key, expiry origin, site class, buyer use), so a
@@ -60,7 +62,7 @@ const { nsSetKey, isExpiryDestination } = require('./nameserver-classes');
 // gambling rows carry no site/theme words, and documents record kit rows.
 // v6: a sub-theme is tagged only when one of its own strong members is in the
 // document (serving/tokens/compute/accelerator never tag AI inference alone).
-const SEARCH_VERSION = 'sale-watch-search/v7';
+const SEARCH_VERSION = 'sale-watch-search/v8';
 const DOCS_TABLE = 'sale_watch_search_docs';
 const FTS_TABLE = 'sale_watch_search';
 const MAX_SITE_CHARS = 1200;
@@ -77,6 +79,7 @@ const DEFAULT_BATCH = 200;
 // sale_watch_meta row the indexer heartbeats while it runs (read by coverage).
 const INDEXER_META_KEY = 'search_indexer';
 const INDEXER_STALE_MS = 120000;
+const classifyDelegationHost = buildClassifier();
 
 function words(text) {
   return (String(text || '').toLowerCase().match(/[a-z0-9]+/g) || [])
@@ -299,6 +302,7 @@ function censusFacts(evidence) {
     : (Array.isArray(ev.buyerNameservers) ? ev.buyerNameservers : []);
   const seller = Array.isArray(ev.sellerNameservers) ? ev.sellerNameservers : [];
   const sellerKey = nsSetKey(seller);
+  const sellerClass = classifyNameservers(seller, classifyDelegationHost);
   const flag = value => value === true || value === 1;
   let siteClass = null;
   if (homepage.error !== undefined && homepage.error !== null) siteClass = null;
@@ -313,6 +317,8 @@ function censusFacts(evidence) {
     expiryOrigin: sellerKey && isExpiryDestination(seller).isExpiry === true ? 1 : 0,
     siteClass,
     buyerUse: (buyerUse === true || buyerUse === 1 || buyerUse === '1' || buyerUse === 'true') ? 1 : 0,
+    sellerOrigin: sellerClass.klass === CLASS_SELLER ? 1 : 0,
+    sellerProvider: sellerClass.klass === CLASS_SELLER ? sellerClass.provider : null,
     destinationUrl: String(homepage.finalUrl || ev.buyerUrl || '').trim() || null,
     destinationTitle: String(homepage.title || ev.buyerTitle || '').trim().slice(0, 240) || null,
   };
@@ -439,7 +445,8 @@ function ensureSearchSchema(db) {
       domain TEXT NOT NULL UNIQUE,
       name TEXT, label_words TEXT, site TEXT, theme TEXT, theme_terms TEXT,
       report_day TEXT, destination_key TEXT, expiry_origin INTEGER, site_class TEXT, buyer_use INTEGER, kit INTEGER,
-      junk INTEGER, tld TEXT, destination_url TEXT, destination_title TEXT, updated_at INTEGER
+      junk INTEGER, tld TEXT, destination_url TEXT, destination_title TEXT,
+      seller_origin INTEGER, seller_provider TEXT, updated_at INTEGER
     );
     CREATE VIRTUAL TABLE IF NOT EXISTS ${FTS_TABLE} USING fts5(
       name, site, theme, content='${DOCS_TABLE}', content_rowid='id', tokenize='unicode61'
@@ -461,7 +468,7 @@ function ensureSearchSchema(db) {
   // search_version: the SEARCH_VERSION each row's document was built with.
   // A version bump re-renders rows in place; readers keep using whatever
   // document a row has until it is replaced.
-  for (const [name, type] of [['report_day', 'TEXT'], ['destination_key', 'TEXT'], ['expiry_origin', 'INTEGER'], ['site_class', 'TEXT'], ['buyer_use', 'INTEGER'], ['search_version', 'TEXT'], ['kit', 'INTEGER'], ['label_words', 'TEXT'], ['junk', 'INTEGER'], ['tld', 'TEXT'], ['destination_url', 'TEXT'], ['destination_title', 'TEXT'], ['updated_at', 'INTEGER']]) {
+  for (const [name, type] of [['report_day', 'TEXT'], ['destination_key', 'TEXT'], ['expiry_origin', 'INTEGER'], ['site_class', 'TEXT'], ['buyer_use', 'INTEGER'], ['search_version', 'TEXT'], ['kit', 'INTEGER'], ['label_words', 'TEXT'], ['junk', 'INTEGER'], ['tld', 'TEXT'], ['destination_url', 'TEXT'], ['destination_title', 'TEXT'], ['seller_origin', 'INTEGER'], ['seller_provider', 'TEXT'], ['updated_at', 'INTEGER']]) {
     if (!docColumns.includes(name)) db.exec(`ALTER TABLE ${DOCS_TABLE} ADD COLUMN ${name} ${type}`);
   }
   // Covering indexes for the window census: the docs side by departure day,
@@ -491,14 +498,15 @@ function statementsFor(db) {
   if (!statements) {
     statements = {
       setText: db.prepare('UPDATE sale_watch_candidates SET search_text = ? WHERE domain = ?'),
-      upsertDoc: db.prepare(`INSERT INTO ${DOCS_TABLE} (domain, name, label_words, site, theme, theme_terms, report_day, destination_key, expiry_origin, site_class, buyer_use, search_version, kit, junk, tld, destination_url, destination_title, updated_at)
+      upsertDoc: db.prepare(`INSERT INTO ${DOCS_TABLE} (domain, name, label_words, site, theme, theme_terms, report_day, destination_key, expiry_origin, site_class, buyer_use, search_version, kit, junk, tld, destination_url, destination_title, seller_origin, seller_provider, updated_at)
         VALUES (@domain, @name, @labelWords, @site, @theme, @themeTerms,
           COALESCE(NULLIF(@reportDay, ''), (SELECT exit_observed_day FROM sale_watch_candidates WHERE domain = @domain), ''),
-          @destinationKey, @expiryOrigin, @siteClass, @buyerUse, @version, @kit, @junk, @tld, @destinationUrl, @destinationTitle, @updatedAt)
+          @destinationKey, @expiryOrigin, @siteClass, @buyerUse, @version, @kit, @junk, @tld, @destinationUrl, @destinationTitle, @sellerOrigin, @sellerProvider, @updatedAt)
         ON CONFLICT(domain) DO UPDATE SET name = excluded.name, label_words = excluded.label_words, site = excluded.site, theme = excluded.theme, theme_terms = excluded.theme_terms,
           report_day = excluded.report_day, destination_key = excluded.destination_key, expiry_origin = excluded.expiry_origin,
           site_class = excluded.site_class, buyer_use = excluded.buyer_use, search_version = excluded.search_version, kit = excluded.kit,
           junk = excluded.junk, tld = excluded.tld, destination_url = excluded.destination_url, destination_title = excluded.destination_title,
+          seller_origin = excluded.seller_origin, seller_provider = excluded.seller_provider,
           updated_at = excluded.updated_at`),
     };
     writeStatements.set(db, statements);
@@ -706,7 +714,8 @@ async function backfillTrendDocuments(db, {
     expiry_origin = @expiryOrigin, site_class = @siteClass,
     buyer_use = @buyerUse, search_version = @version, kit = @kit,
     junk = @junk, tld = @tld, destination_url = @destinationUrl,
-    destination_title = @destinationTitle, updated_at = @updatedAt
+    destination_title = @destinationTitle, seller_origin = @sellerOrigin,
+    seller_provider = @sellerProvider, updated_at = @updatedAt
     WHERE id = @id`);
   const write = db.transaction(rows => {
     let indexed = 0;

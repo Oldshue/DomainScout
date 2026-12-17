@@ -329,6 +329,9 @@ test('the Spaceship pass reads the tapes once per rule and re-judges only depart
 
 const HUGEDOMAINS = ['nsg1.namebrightdns.com', 'nsg2.namebrightdns.com'];
 const HUGEDOMAINS_FORSALE = ['domain-for-sale.hugedomainsdns.com', 'forsale.hugedomainsdns.com'];
+const BUYDOMAINS = ['ns.buydomains.com', 'listing.this-domain-for-sale.com'];
+const DOMAINMARKET = ['ns1.domain-is-4-sale-at-domainmarket.com', 'ns2.domain-is-4-sale-at-domainmarket.com'];
+const NAMEFIND = ['ns1.namefind.com', 'ns2.namefind.com'];
 const GODADDY = ['ns75.domaincontrol.com', 'ns76.domaincontrol.com'];
 const PORKBUN = ['curitiba.ns.porkbun.com', 'fortaleza.ns.porkbun.com'];
 const after = (registrar, registered = '2015-06-01', expires = '2027-06-01', o = {}) => rdap(registrar, registered, expires, { checkedAt: '2026-12-02T14:13:00Z', statuses: ['client transfer prohibited', 'client renew prohibited'], ...o });
@@ -371,6 +374,20 @@ test('the same move with the record still at NameBright, TurnCommerce or a DropC
   assertNotSold(entry('unread.com', HUGEDOMAINS, GODADDY, { rdap: { error: 'Registry rate limit; retry scheduled', checkedAt: '2026-12-02T09:00:00Z', statuses: [], events: [] }, homepage: NO_SITE }));
 });
 
+test('BuyDomains, DomainMarket, and NameFind stock requires a transfer outside each seller house registrar family', () => {
+  const cases = [
+    [BUYDOMAINS, 'Network Solutions, LLC', 'Porkbun LLC', 'BuyDomains'],
+    [DOMAINMARKET, 'GoDaddy.com, LLC', 'NameCheap, Inc.', 'DomainMarket'],
+    [NAMEFIND, 'Wild West Domains, LLC', 'Tucows Domains Inc.', 'GoDaddy NameFind'],
+  ];
+  for (const [origin, house, external, provider] of cases) {
+    const held = assertNotSold(entry('orchardhouse.com', origin, GODADDY, { rdap: after(house), homepage: NO_SITE }));
+    assert.notEqual(held.assessment.leftSellerAccount, true, provider);
+    const sold = assertSold(entry('lanternworks.com', origin, PORKBUN, { rdap: after(external), homepage: NO_SITE }));
+    assert.match(sold.rationale, new RegExp(`outside ${provider.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  }
+});
+
 test('ctkcc.com: HugeDomains to GoDaddy on its expiry anniversary, record now at GoDaddy: a sale, not a lapse; a redemption status still wins', () => {
   const shape = (o = {}) => entry('ctkcc.com', HUGEDOMAINS, GODADDY, { rdap: after('GoDaddy.com, LLC', '2013-11-29', '2027-11-29', { checkedAt: '2026-12-01T08:00:20Z', ...o }), homepage: { active: false, status: 403, error: '403 Forbidden' } }, { day: '2026-11-29' });
   assertSold(shape());
@@ -410,6 +427,20 @@ test('newly cataloged seller nameservers: HugeDomains\' second pair, Sedo\'s sed
   const r = assertNotSold(entry('ne7.com', SEDO, ['ns1.4.cn', 'ns2.4.cn'], { rdap: after('GoDaddy.com, LLC'), homepage: NO_SITE }));
   assert.equal(r.classification, 'platform-destination');
   assertSold(entry('factota.com', HUGEDOMAINS_FORSALE, CLOUDFLARE, { rdap: after('TurnCommerce, Inc. DBA NameBright.com'), homepage: NO_SITE }));
+});
+
+test('retail seller catalog includes brandable, broker, legacy-market, and exact Sav marketplace nameservers', () => {
+  const classify = classes.buildClassifier();
+  for (const [host, provider] of [
+    ['ns1.brandpa.com', 'BrandPa'], ['ns2.namerific.com', 'Namerific'],
+    ['ns1.uniregistrymarket.link', 'Uniregistry Market'], ['ns2.verify-domain.com', 'GoDaddy / Afternic'],
+    ['ns1.domainagents.com', 'DomainAgents'], ['ns1.alter.com', 'Alter.com'],
+    ['ns1.sav.com', 'Sav.com'], ['ns2.sav.com', 'Sav.com'],
+  ]) {
+    assert.equal(classify(host).klass, classes.CLASS_SELLER, host);
+    assert.equal(classify(host).provider, provider, host);
+  }
+  assert.equal(classify('customer.sav.com').klass, classes.CLASS_REGISTRAR, 'Sav registrar-default DNS is not broadened to seller');
 });
 
 test('admitNewSellerOrigins: departures a stored tape classed "other" become candidates once, platform destinations and unrelated rows are left out', async () => {

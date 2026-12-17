@@ -345,13 +345,14 @@ const ENDPOINTS = [
     summary: 'Trending exact label words in clean Sale Watch seller departures, with an equal prior-window baseline and buyer-built confirmations.',
     params: [
       { name: 'days', type: 'integer', required: false, description: '7, 14, or 30. Default 30.' },
-      { name: 'scope', type: 'string', required: false, description: 'all or built. Default all; every row still reports both salesCount and builtCount.' },
+      { name: 'scope', type: 'string', required: false, description: 'sellers (default), built, or all. Sellers keeps recognized seller departures plus confirmed buyer-built sites; all includes raw departures.' },
+      { name: 'origin', type: 'string', required: false, description: 'Alias for scope for clients that describe the filter as origin.' },
       { name: 'tld', type: 'string', required: false, description: 'Optional bare extension such as com, ai, or io.' },
       { name: 'q', type: 'string', required: false, description: 'Optional keyword substring filter.' },
       { name: 'sort', type: 'string', required: false, description: 'score, count, built, or lift. Default score.' },
       { name: 'limit', type: 'integer', required: false, description: 'Rows to return, 1-200. Default 50.' },
     ],
-    response: 'JSON { keywords: [{ keyword, score, salesCount, builtCount, currentCount, priorCount, delta, liftRatio, isNew, tldBreakdown, examples }], meta: { windowDays, currentWindow, priorWindow, latestIndexedDay, indexedRowsInWindow, excludedLowQualityTldRows, coverage } }.',
+    response: 'JSON { keywords: [{ keyword, score, salesCount, departureCount, builtCount, currentCount, priorCount, delta, liftRatio, isNew, tldBreakdown, examples: [{ domain, seller }] }], meta: { windowDays, currentWindow, priorWindow, latestIndexedDay, indexedRowsInWindow, excludedLowQualityTldRows, coverage } }.',
   },
   {
     path: '/api/sale-watch/trend/rising',
