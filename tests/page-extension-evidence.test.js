@@ -113,7 +113,6 @@ test('list routes await the read lane; only the bulk export iterator reads in pl
   const syncCalls = source.split('\n').filter(line => /(^|[^.\w])enrichPageTldCounts\(/.test(line) && !/^function enrichPageTldCounts\(/.test(line));
   assert.deepEqual(syncCalls.map(l => l.trim()), [
     'if (!DB_READ_WORKER_ENABLED) return enrichPageTldCounts(domains);',
-    'return enrichPageTldCounts(domains);',
     'enrichPageTldCounts(buf);',
   ]);
   assert.match(source, /async function serveDomainsPage\(req, res\)/);
