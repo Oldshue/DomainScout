@@ -6816,7 +6816,7 @@ async function serveDomainsPage(req, res) {
   // Offload all catalog page SQL reads to the dedicated off-main read worker
   // whenever enabled so cold disk pages or heavy sorts never stall the HTTP
   // event loop or block /api/health.
-  const offloadHeavyRead = DB_READ_WORKER_ENABLED;
+  const offloadHeavyRead = DB_READ_WORKER_ENABLED && (isVirtualExpiring || isVirtualExpired || isAllView || Boolean(stream));
   const serveRows = (sql) => {
     if (offloadHeavyRead) {
       dbReadQuery(sql, params, 30_000, 'domains-page')
