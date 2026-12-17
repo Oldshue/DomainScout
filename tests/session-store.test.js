@@ -42,3 +42,19 @@ test('a login survives a restart, and logging out or expiring ends it', async ()
   store.sweep();
   assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM sessions').get().n, 0);
 });
+
+test('touch is throttled in memory so consecutive HTTP requests do not rewrite SQLite', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ds-sessions-throttle-'));
+  const store = new SqliteSessionStore({ dataDir, touchThrottleMs: 60_000 });
+  await new Promise((resolve, reject) => store.set('s1', { authed: true, cookie: { expires: new Date(Date.now() + 60_000) } }, err => (err ? reject(err) : resolve())));
+  let sqlTouches = 0;
+  const origRun = store.touchStmt.run.bind(store.touchStmt);
+  store.touchStmt.run = (...args) => { sqlTouches += 1; return origRun(...args); };
+  for (let i = 0; i < 5; i += 1) {
+    await new Promise((resolve, reject) => store.touch('s1', { authed: true, cookie: { expires: new Date(Date.now() + 120_000) } }, err => (err ? reject(err) : resolve())));
+  }
+  assert.equal(sqlTouches, 0, 'consecutive touches within the throttle window must skip SQLite');
+  store.cache.get('s1').touchedAt -= 61_000;
+  await new Promise((resolve, reject) => store.touch('s1', { authed: true, cookie: { expires: new Date(Date.now() + 180_000) } }, err => (err ? reject(err) : resolve())));
+  assert.equal(sqlTouches, 1, 'touch writes once the throttle window elapses');
+});
