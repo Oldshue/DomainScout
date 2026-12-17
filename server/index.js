@@ -3587,7 +3587,12 @@ registerSaleWatchRoutes(app, {
 });
 require('./sale-watch-trends').registerSaleWatchTrendRoutes(app, {
   loader: (query) => (RECON_ENABLED
-    ? (saleWatchMigration.assertMigrationReady(), dbReadQuery(null, query, 20000, 'sale-watch', 'sale-watch.trends'))
+    ? require('./sale-watch-trends').readSnapshotTrends(
+      saleWatchDailySnapshot.current(query.days === 30 ? 90 : query.days === 14 ? 30 : 14)
+        || saleWatchDailySnapshot.current(90)
+        || saleWatchDailySnapshot.current(30)
+        || saleWatchDailySnapshot.current(14),
+      query)
     : null),
 });
 
@@ -9632,29 +9637,6 @@ setTimeout(() => {
     else console.log(`[SaleWatchRecon] destination-day census: ${JSON.stringify(result?.destinationDays || { current: true })}`);
   }).catch(err => console.warn('[SaleWatchRecon] destination-day census request failed:', err.message));
 }, 15_000);
-
-// A search schema/version upgrade must begin independently of probe-wave
-// admission. Probe waves share the heavy-job gate with long provider scans;
-// waiting for one can leave versioned read models (including Sale Trends)
-// empty after an otherwise healthy deploy. The indexer is already a
-// serialized off-main worker and rebuilds newest departures first, so the
-// current trend window becomes readable while historical rows continue.
-setTimeout(() => {
-  if (!RECON_ENABLED) return;
-  Promise.resolve(afterSaleWatchMigration('search index startup backfill', () => {
-    const request = require('./sale-watch-search-indexer').requestSearchIndexPass(
-      { name: path.join(DATA_BASE_PATH, 'sale_watch.db'), memory: false },
-      { pass: 'search-startup', options: {
-        assessments: false, probeBacklog: false, candidateKeys: false,
-        destinationDays: false, ledger: false, purgeOrphans: false,
-        trendsOnly: true, sinceDays: 60, batch: 1000, summaryBatch: 1000,
-      } });
-    return request.promise;
-  })).then(result => {
-    if (result?.error) console.warn(`[SaleWatchRecon] search index startup backfill failed: ${result.error}`);
-    else console.log(`[SaleWatchRecon] search index startup backfill: ${JSON.stringify({ indexed: result?.indexed || 0, examined: result?.examined || 0, exhausted: result?.exhausted !== false })}`);
-  }).catch(err => console.warn('[SaleWatchRecon] search index startup backfill request failed:', err.message));
-}, 25_000);
 
 // One entry point for every scheduled probe wave. A wave that errors or
 // records stage errors schedules exactly one bounded-backoff retry (5, 10,
