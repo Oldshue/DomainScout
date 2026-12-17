@@ -59,7 +59,17 @@ function fileDb() {
 const unindexed = db => db.prepare('SELECT COUNT(*) AS n FROM sale_watch_candidates WHERE search_text IS NULL').get().n;
 const byVersion = db => Object.fromEntries(db.prepare(`SELECT COALESCE(search_version, 'null') AS v, COUNT(*) AS n FROM ${search.DOCS_TABLE} GROUP BY 1`).all().map(r => [r.v, r.n]));
 
-test('trend-only pass materializes recent facts without rewriting FTS or documents', async () => {
+test('production index worker bounds page cache and keeps trend grouping on disk', () => {
+  const worker = fs.readFileSync(path.join(__dirname, '../server/sale-watch-index-worker.js'), 'utf8');
+  const trends = fs.readFileSync(path.join(__dirname, '../server/sale-watch-trends.js'), 'utf8');
+  assert.match(worker, /cache_size = -8192/);
+  assert.match(worker, /mmap_size = 0/);
+  assert.match(worker, /temp_store = FILE/);
+  assert.match(trends, /sale_trend_work[\s\S]*cache_size = -4096/);
+  assert.match(trends, /CREATE TABLE IF NOT EXISTS \$\{workSchema\}\.facts/);
+});
+
+test('trend-only pass refreshes recent seller facts without rewriting FTS text', async () => {
   const db = new Database(':memory:');
   ensureReconstructionSchema(db);
   search.ensureSearchSchema(db);
@@ -74,12 +84,15 @@ test('trend-only pass materializes recent facts without rewriting FTS or documen
     destinationDays: false, ledger: false,
   });
   assert.equal(result.examined, 1);
+  assert.equal(result.trendFacts.indexed, 1);
   assert.equal(result.trendSummary.summary, true);
   assert.equal(search.searchCandidates(db, 'copper').matches.size, ftsBefore);
-  assert.deepEqual(byVersion(db), { older: 2 });
-  const recent = db.prepare(`SELECT label_words, tld FROM ${search.DOCS_TABLE} WHERE domain = ?`).get('copperlantern.com');
+  assert.deepEqual(byVersion(db), { older: 1, [search.SEARCH_VERSION]: 1 });
+  const recent = db.prepare(`SELECT label_words, tld, seller_origin, seller_provider FROM ${search.DOCS_TABLE} WHERE domain = ?`).get('copperlantern.com');
   assert.equal(recent.label_words, 'copper lantern');
   assert.equal(recent.tld, 'com');
+  assert.equal(recent.seller_origin, 1);
+  assert.equal(recent.seller_provider, 'Dan');
   db.close();
 });
 

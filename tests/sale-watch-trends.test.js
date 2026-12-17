@@ -181,6 +181,6 @@ test('a versioned trend read model starts backfilling without waiting for a prob
   assert.match(source, /pass: 'search-startup'/);
   assert.match(source, /assessments: false, probeBacklog: false, candidateKeys: false/);
   assert.match(source, /destinationDays: false, ledger: false, purgeOrphans: false/);
-  assert.match(source, /trendsOnly: true, sinceDays: 60, batch: 1000/);
+  assert.match(source, /trendsOnly: true, sinceDays: 60, batch: 1000, summaryBatch: 1000/);
   assert.ok(source.indexOf("pass: 'search-startup'") < source.indexOf("runScheduledProbeWave('startup')"));
 });

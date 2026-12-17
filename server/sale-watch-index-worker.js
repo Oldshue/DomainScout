@@ -36,6 +36,11 @@ async function main() {
     try {
       db.pragma('journal_mode = WAL');
       db.pragma('synchronous = NORMAL');
+      // Bulk lanes must not inherit an unbounded native page cache or hold
+      // temporary grouping state in memory while provider workers are live.
+      db.pragma('cache_size = -8192');
+      db.pragma('mmap_size = 0');
+      db.pragma('temp_store = FILE');
       // This connection writes more than any other (the stored verdicts), so it
       // is the one that most often restarts the log: without a size limit of
       // its own the -wal file was never cut back when it did (the limit is per
