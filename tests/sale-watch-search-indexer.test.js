@@ -61,12 +61,15 @@ const byVersion = db => Object.fromEntries(db.prepare(`SELECT COALESCE(search_ve
 
 test('production index worker bounds page cache and keeps trend grouping on disk', () => {
   const worker = fs.readFileSync(path.join(__dirname, '../server/sale-watch-index-worker.js'), 'utf8');
+  const indexer = fs.readFileSync(path.join(__dirname, '../server/sale-watch-search-indexer.js'), 'utf8');
   const trends = fs.readFileSync(path.join(__dirname, '../server/sale-watch-trends.js'), 'utf8');
   assert.match(worker, /cache_size = -8192/);
   assert.match(worker, /mmap_size = 0/);
   assert.match(worker, /temp_store = FILE/);
   assert.match(trends, /sale_trend_work[\s\S]*cache_size = -4096/);
   assert.match(trends, /CREATE TABLE IF NOT EXISTS \$\{workSchema\}\.facts/);
+  assert.match(trends, /append-v3-seller-facts/);
+  assert.match(indexer, /if \(result\.trendFacts\.error\) throw new Error/);
 });
 
 test('trend-only pass refreshes recent seller facts without rewriting FTS text', async () => {

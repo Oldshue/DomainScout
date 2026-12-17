@@ -749,7 +749,16 @@ async function backfillTrendDocuments(db, {
     const take = Math.min(size, max - examined);
     const rows = select.all({ cutoff, version: SEARCH_VERSION, day: cursorDay, domain: cursorDomain, take });
     if (rows.length) {
-      indexed += write(rows);
+      let written;
+      for (let attempt = 0; ; attempt += 1) {
+        try { written = write(rows); break; }
+        catch (error) {
+          const busy = error && (error.code === 'SQLITE_BUSY' || /database is locked/i.test(String(error.message || error)));
+          if (!busy || attempt >= 3) throw error;
+          await new Promise(resolve => setTimeout(resolve, 100 * (2 ** attempt)));
+        }
+      }
+      indexed += written;
       examined += rows.length;
       pages += 1;
       const last = rows[rows.length - 1];
