@@ -323,35 +323,36 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
     WHERE report_day BETWEEN @from AND @to
       AND (report_day, domain) < (@day, @domain)
     ORDER BY report_day DESC, domain DESC LIMIT @take`);
-  // First pass keeps only compact counters. A unique label token is not a
-  // trend; retaining heavyweight example objects for millions of one-offs
-  // would defeat the bounded worker contract.
-  const counters = new Map();
-  const firsts = new Map();
-  const repeated = new Set();
-  const firstBuiltExamples = new Map();
-  const examples = new Map();
-  const builtExamples = new Map();
-  const addCounts = (counts, age, built) => {
-    for (const days of [7, 14, 30]) {
-      const base = days === 7 ? 0 : (days === 14 ? 4 : 8);
-      if (age < days) {
-        counts[base] += 1;
-        if (built) counts[base + 2] += 1;
-      } else if (age < days * 2) {
-        counts[base + 1] += 1;
-        if (built) counts[base + 3] += 1;
-      }
-    }
-  };
-  let day = '9999-12-31';
-  let domain = '\uffff';
-  let examined = 0;
-  const latestMs = Date.parse(`${latestDay}T00:00:00Z`);
-  while (true) {
-    const rows = select.all({ from: priorFrom, to: latestDay, day, domain, take: batch });
+  // Aggregate into an attached temporary file rather than retaining one JS
+  // object per distinct token. Production has millions of one-off labels;
+  // even compact Maps eventually exhaust the worker heap. The attached file
+  // is private to this connection and disappears when it is detached.
+  const workSchema = 'sale_trend_work';
+  try { db.exec(`DETACH DATABASE ${workSchema}`); } catch (_) { /* not attached */ }
+  db.exec(`ATTACH DATABASE '' AS ${workSchema};
+    PRAGMA ${workSchema}.journal_mode = OFF;
+    CREATE TABLE ${workSchema}.counts (
+      keyword TEXT NOT NULL, tld TEXT NOT NULL,
+      current7 INTEGER NOT NULL, prior7 INTEGER NOT NULL, current7_built INTEGER NOT NULL, prior7_built INTEGER NOT NULL,
+      current14 INTEGER NOT NULL, prior14 INTEGER NOT NULL, current14_built INTEGER NOT NULL, prior14_built INTEGER NOT NULL,
+      current30 INTEGER NOT NULL, prior30 INTEGER NOT NULL, current30_built INTEGER NOT NULL, prior30_built INTEGER NOT NULL,
+      example TEXT, built_example TEXT,
+      PRIMARY KEY (keyword, tld)
+    ) WITHOUT ROWID`);
+  const upsert = db.prepare(`INSERT INTO ${workSchema}.counts VALUES
+    (@keyword,@tld,@current7,@prior7,@current7_built,@prior7_built,
+     @current14,@prior14,@current14_built,@prior14_built,
+     @current30,@prior30,@current30_built,@prior30_built,@example,@builtExample)
+    ON CONFLICT(keyword,tld) DO UPDATE SET
+      current7=current7+excluded.current7, prior7=prior7+excluded.prior7,
+      current7_built=current7_built+excluded.current7_built, prior7_built=prior7_built+excluded.prior7_built,
+      current14=current14+excluded.current14, prior14=prior14+excluded.prior14,
+      current14_built=current14_built+excluded.current14_built, prior14_built=prior14_built+excluded.prior14_built,
+      current30=current30+excluded.current30, prior30=prior30+excluded.prior30,
+      current30_built=current30_built+excluded.current30_built, prior30_built=prior30_built+excluded.prior30_built,
+      example=COALESCE(example,excluded.example), built_example=COALESCE(built_example,excluded.built_example)`);
+  const aggregateBatch = db.transaction(rows => {
     for (const row of rows) {
-      examined += 1;
       const rowTld = row.tld || String(row.domain || '').split('.').slice(1).join('.');
       if (LOW_QUALITY_TLDS.has(rowTld) || Number(row.kit) !== 0 || Number(row.expiry_origin) !== 0) continue;
       const age = Math.floor((latestMs - Date.parse(`${row.report_day}T00:00:00Z`)) / 86400000);
@@ -361,66 +362,37 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
         ? (row.site_class === 'built' && !row.site && !row.theme)
         : Number(row.junk) !== 0;
       if (junk) continue;
-      const words = [...new Set(rawWords.filter(word => keepWord(word, rowTld)))];
-      for (const keyword of words) {
-        const key = `${keyword}\u0000${rowTld || 'other'}`;
-        let counts;
-        if (repeated.has(keyword)) {
-          counts = counters.get(key);
-          if (!counts) { counts = new Uint32Array(12); counters.set(key, counts); }
-          addCounts(counts, age, built);
-        } else if (firsts.has(keyword)) {
-          const [firstTld, encoded] = firsts.get(keyword).split('\u0000');
-          const firstCode = Number(encoded);
-          const firstKey = `${keyword}\u0000${firstTld}`;
-          let firstCounts = counters.get(firstKey);
-          if (!firstCounts) { firstCounts = new Uint32Array(12); counters.set(firstKey, firstCounts); }
-          addCounts(firstCounts, firstCode & 63, (firstCode & 64) !== 0);
-          counts = counters.get(key);
-          if (!counts) { counts = new Uint32Array(12); counters.set(key, counts); }
-          addCounts(counts, age, built);
-          firsts.delete(keyword);
-          repeated.add(keyword);
-          if (firstBuiltExamples.has(keyword)) builtExamples.set(firstKey, [firstBuiltExamples.get(keyword)]);
-        } else {
-          firsts.set(keyword, `${rowTld || 'other'}\u0000${age | (built ? 64 : 0)}`);
-          if (built && age < 30) firstBuiltExamples.set(keyword, { domain: row.domain, day: row.report_day, tld: rowTld, siteClass: row.site_class || null, built, destinationUrl: /^https?:\/\//i.test(String(row.destination_url || '')) ? row.destination_url : `https://${row.domain}/`, destinationTitle: row.destination_title || null });
+      const example = age < 30 ? JSON.stringify({ domain: row.domain, day: row.report_day, tld: rowTld, siteClass: row.site_class || null, built, destinationUrl: /^https?:\/\//i.test(String(row.destination_url || '')) ? row.destination_url : `https://${row.domain}/`, destinationTitle: row.destination_title || null }) : null;
+      for (const keyword of new Set(rawWords.filter(word => keepWord(word, rowTld)))) {
+        const values = { keyword, tld: rowTld || 'other', current7: 0, prior7: 0, current7_built: 0, prior7_built: 0, current14: 0, prior14: 0, current14_built: 0, prior14_built: 0, current30: 0, prior30: 0, current30_built: 0, prior30_built: 0, example, builtExample: built ? example : null };
+        for (const days of [7, 14, 30]) {
+          const current = age < days;
+          const prior = !current && age < days * 2;
+          if (!current && !prior) continue;
+          values[`${current ? 'current' : 'prior'}${days}`] = 1;
+          if (built) values[`${current ? 'current' : 'prior'}${days}_built`] = 1;
         }
-        if (repeated.has(keyword) && age < 30) {
-          const example = { domain: row.domain, day: row.report_day, tld: rowTld, siteClass: row.site_class || null, built, destinationUrl: /^https?:\/\//i.test(String(row.destination_url || '')) ? row.destination_url : `https://${row.domain}/`, destinationTitle: row.destination_title || null };
-          let list = examples.get(key);
-          if (!list) { list = []; examples.set(key, list); }
-          if (list.length < 5) list.push(example);
-          if (built) {
-            let builtList = builtExamples.get(key);
-            if (!builtList) { builtList = []; builtExamples.set(key, builtList); }
-            if (builtList.length < 5) builtList.push(example);
-          }
-        }
+        upsert.run(values);
       }
     }
+  });
+  let day = '9999-12-31';
+  let domain = '\uffff';
+  let examined = 0;
+  const latestMs = Date.parse(`${latestDay}T00:00:00Z`);
+  while (true) {
+    const rows = select.all({ from: priorFrom, to: latestDay, day, domain, take: batch });
+    aggregateBatch(rows);
+    examined += rows.length;
     if (rows.length < batch) break;
     const last = rows[rows.length - 1];
     day = last.report_day;
     domain = last.domain;
-    if (onProgress && examined % 10000 < batch) onProgress({ phase: 'trend summary', indexed: repeated.size, examined });
+    const indexed = Number(db.prepare(`SELECT COUNT(*) n FROM ${workSchema}.counts`).get().n || 0);
+    if (onProgress && examined % 10000 < batch) onProgress({ phase: 'trend summary', indexed, examined });
+    if (onBatch) onBatch(db);
     await new Promise(resolve => setImmediate(resolve));
   }
-  const admitted = new Map();
-  const keywordCurrent = new Map();
-  for (const [key, counts] of counters) {
-    const keyword = key.slice(0, key.lastIndexOf('\u0000'));
-    keywordCurrent.set(keyword, (keywordCurrent.get(keyword) || 0) + counts[8]);
-  }
-  for (const [key, counts] of counters) {
-    const keyword = key.slice(0, key.lastIndexOf('\u0000'));
-    if ((keywordCurrent.get(keyword) || 0) >= 2) admitted.set(key, {
-      counts,
-      examples: examples.get(key) || builtExamples.get(key) || [],
-      builtExamples: builtExamples.get(key) || [],
-    });
-  }
-  counters.clear();
   const generation = `${SEARCH_VERSION}:${latestDay}:${Date.now()}`;
   const insert = db.prepare(`INSERT INTO ${SUMMARY_TABLE} VALUES
     (@generation,@keyword,@tld,@current7,@prior7,@current7_built,@prior7_built,
@@ -430,16 +402,22 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
     for (const row of rows) insert.run({ ...row, generation, examples: JSON.stringify(row.examples), builtExamples: JSON.stringify(row.builtExamples) });
     if (onBatch) onBatch(db);
   });
-  const values = [];
-  for (const [key, bucket] of admitted) {
-    const split = key.lastIndexOf('\u0000');
-    const c = bucket.counts;
-    values.push({ keyword: key.slice(0, split), tld: key.slice(split + 1), current7: c[0], prior7: c[1], current7_built: c[2], prior7_built: c[3], current14: c[4], prior14: c[5], current14_built: c[6], prior14_built: c[7], current30: c[8], prior30: c[9], current30_built: c[10], prior30_built: c[11], examples: bucket.examples, builtExamples: bucket.builtExamples });
-  }
-  for (let offset = 0; offset < values.length; offset += 1000) {
-    write(values.slice(offset, offset + 1000));
+  const admitted = db.prepare(`SELECT c.*, '[' || COALESCE(c.example,c.built_example) || ']' examples,
+      CASE WHEN c.built_example IS NULL THEN '[]' ELSE '[' || c.built_example || ']' END builtExamples
+    FROM ${workSchema}.counts c
+    JOIN (SELECT keyword FROM ${workSchema}.counts GROUP BY keyword HAVING SUM(current30) >= 2) a USING(keyword)
+    ORDER BY c.keyword, c.tld`);
+  let values = [];
+  let indexed = 0;
+  for (const row of admitted.iterate()) {
+    values.push({ ...row, examples: JSON.parse(row.examples), builtExamples: JSON.parse(row.builtExamples) });
+    if (values.length < 1000) continue;
+    write(values);
+    indexed += values.length;
+    values = [];
     await new Promise(resolve => setImmediate(resolve));
   }
+  if (values.length) { write(values); indexed += values.length; }
   const windows = {};
   for (const days of [7, 14, 30]) {
     const currentFrom = dayOffset(latestDay, -(days - 1));
@@ -451,7 +429,8 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
   const meta = { generation, latestIndexedDay: latestDay, windows, excludedLowQualityTldRows: excluded, coverage: availableHistoryDays >= 60 ? 'complete' : 'partial', availableHistoryDays, indexedRowsAcrossComparison: Number(coverage.totalRows || 0), totalRowsAcrossComparison: Number(coverage.totalRows || 0) };
   db.prepare(`INSERT INTO sale_watch_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(SUMMARY_META_KEY, JSON.stringify(meta));
   db.prepare(`DELETE FROM ${SUMMARY_TABLE} WHERE generation <> ?`).run(generation);
-  return { indexed: values.length, examined, exhausted: true, summary: true, generation };
+  db.exec(`DETACH DATABASE ${workSchema}`);
+  return { indexed, examined, exhausted: true, summary: true, generation };
 }
 
 function registerSaleWatchTrendRoutes(app, { loader }) {
