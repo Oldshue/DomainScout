@@ -66,6 +66,8 @@ function snapshotFixture() {
   add('orchardhouse.io', '2026-12-10', ['orchard'], 'Efty');
   add('oldorchard.com', '2026-11-05', ['orchard'], 'Atom');
   add('dominus.bet', '2026-12-16', ['dominus'], 'Afternic', { siteText: 'Domain registration has expired. Renew now.' });
+  add('dominus.deals', '2026-12-15', ['dominus'], 'Afternic');
+  rows.at(-1).search.site = 'Domain registration has expired Renew this domain';
   add('lantern.xyz', '2026-12-10', ['lantern'], 'Afternic');
   add('lantern.shop', '2026-12-09', ['lantern'], 'Afternic');
   add('lantern.info', '2026-12-08', ['lantern'], 'Afternic');
@@ -96,7 +98,7 @@ test('snapshot trend scopes, expired-page filtering, TLD filter, and lift sort s
   const lifted = trends.readSnapshotTrends(snapshot, { days: 30, sort: 'lift' });
   assert.equal(lifted.keywords[0].keyword, 'orchard');
   assert.equal(lifted.keywords.some(row => row.keyword === 'dominus'), false);
-  assert.equal(lifted.meta.excludedExpiredRows, 1);
+  assert.equal(lifted.meta.excludedExpiredRows, 2);
   assert.deepEqual(trends.readSnapshotTrends(snapshot, { days: 30, tld: 'xyz' }).keywords, []);
 });
 

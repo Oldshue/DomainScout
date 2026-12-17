@@ -106,6 +106,7 @@ function snapshotSellerSale(row) {
 
 function expiredPage(row) {
   return [row && row.siteText, row && row.siteTitle, row && row.buyerTitle,
+    row && row.search && row.search.site,
     row && row.derived && row.derived.buyerTitle]
     .some(value => EXPIRED_PAGE_RE.test(String(value || '')));
 }
