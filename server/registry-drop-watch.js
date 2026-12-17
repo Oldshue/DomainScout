@@ -241,11 +241,12 @@ function createRegistryDropWatch({
   `);
   const fileDone = db.prepare('SELECT 1 FROM registry_drop_watch_files WHERE tld = ? AND day = ? AND file = ?');
   const markFile = db.prepare('INSERT OR REPLACE INTO registry_drop_watch_files (tld, day, file, rows, ingested_at) VALUES (?, ?, ?, ?, ?)');
-  const dueRows = db.prepare(`
+  const DUE_ROWS_SQL = `
     SELECT * FROM registry_drop_watch
     WHERE tld = ? AND priority = ? AND closed_at IS NULL AND next_check_at <= ?
     ORDER BY next_check_at LIMIT ?
-  `);
+  `;
+  const dueRows = db.prepare(DUE_ROWS_SQL);
   const saveResult = db.prepare(`
     UPDATE registry_drop_watch SET
       stage = @stage, registry_status = @registry_status, registry_expiry = @registry_expiry, drop_at = @drop_at,
@@ -536,7 +537,11 @@ function createRegistryDropWatch({
         let busyHit = false;
         for (const priority of [PRIORITY_PENDING_DELETE, PRIORITY_DEPARTURE, PRIORITY_RECHECK, PRIORITY_SIBLING, PRIORITY_BACKLOG]) {
           try {
-            rows = withShortBusyTimeout(() => dueRows.all(tld, priority, iso(now()), 20));
+            // Prefer the off-thread DB read pool when available so cold B-tree reads
+            // on domains.db never stall the main HTTP event loop.
+            rows = typeof readQuery === 'function'
+              ? await readQuery(DUE_ROWS_SQL, [tld, priority, iso(now()), 20])
+              : withShortBusyTimeout(() => dueRows.all(tld, priority, iso(now()), 20));
           } catch (error) {
             if (isSqliteBusyError(error)) { busyHit = true; break; }
             throw error;

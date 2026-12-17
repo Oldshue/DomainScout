@@ -2664,11 +2664,23 @@ function setGoDaddyResponseCache(key, value) {
 function bustCache() { queryCache.clear(); goDaddyResponseCache.clear(); }
 setSiblingTldUpdateHook(() => bustCache());
 
+const PERSISTENT_CACHE_MEM_TTL_MS = 10_000;
+const persistentCacheMem = new Map();
+
 function getPersistentCache(key) {
+  const mem = persistentCacheMem.get(key);
+  if (mem && Date.now() - mem.cachedAt < PERSISTENT_CACHE_MEM_TTL_MS) {
+    return mem.entry;
+  }
   const row = db.prepare('SELECT value_json, updated_at FROM app_cache WHERE key = ?').get(key);
-  if (!row) return null;
+  if (!row) {
+    persistentCacheMem.set(key, { entry: null, cachedAt: Date.now() });
+    return null;
+  }
   try {
-    return { value: JSON.parse(row.value_json), updatedAt: row.updated_at };
+    const entry = { value: JSON.parse(row.value_json), updatedAt: row.updated_at };
+    persistentCacheMem.set(key, { entry, cachedAt: Date.now() });
+    return entry;
   } catch (_) {
     return null;
   }
@@ -2680,10 +2692,12 @@ function setPersistentCache(key, value) {
     VALUES (?, ?, datetime('now'))
     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
   `).run(key, JSON.stringify(value));
+  persistentCacheMem.delete(key);
 }
 
 function deletePersistentCache(key) {
   db.prepare('DELETE FROM app_cache WHERE key = ?').run(key);
+  persistentCacheMem.delete(key);
 }
 
 function persistentCacheAgeMs(updatedAt) {

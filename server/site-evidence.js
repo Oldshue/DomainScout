@@ -36,8 +36,11 @@ const QUEUE_CONCURRENCY_MAX = 64;
 
 const FOR_SALE_TEXT = /for sale|buy this domain|make an offer|is available|dan\.com|afternic|sedo|hugedomains|buydomains|squadhelp|atom\.com/i;
 
-/** Creates (IF NOT EXISTS) the site_evidence table this module owns. */
+const initializedSiteEvidenceDbs = new WeakSet();
+
+/** Creates (IF NOT EXISTS) the site_evidence table this module owns (memoized per DB handle). */
 function ensureSiteEvidenceSchema(db) {
+  if (!db || initializedSiteEvidenceDbs.has(db)) return;
   db.exec(`
     CREATE TABLE IF NOT EXISTS site_evidence (
       domain TEXT PRIMARY KEY,
@@ -53,6 +56,7 @@ function ensureSiteEvidenceSchema(db) {
   if (!columns.some((col) => col.name === 'summary')) {
     db.exec('ALTER TABLE site_evidence ADD COLUMN summary TEXT');
   }
+  initializedSiteEvidenceDbs.add(db);
 }
 
 // A registrar's or host's own page on a name nobody has built on: newly

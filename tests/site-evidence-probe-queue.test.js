@@ -115,3 +115,16 @@ test('empty enqueue() call is a no-op that never starts a drain', () => {
   assert.deepEqual(result, { queued: 0, pending: 0 });
   assert.equal(called, false);
 });
+
+test('ensureSiteEvidenceSchema is memoized per DB handle so HTTP requests never re-run DDL', () => {
+  const db = new Database(':memory:');
+  let execCount = 0;
+  const origExec = db.exec.bind(db);
+  db.exec = (...args) => { execCount += 1; return origExec(...args); };
+  ensureSiteEvidenceSchema(db);
+  const firstCount = execCount;
+  assert.ok(firstCount >= 1);
+  ensureSiteEvidenceSchema(db);
+  ensureSiteEvidenceSchema(db);
+  assert.equal(execCount, firstCount, 'subsequent calls on the same handle must not re-run DDL');
+});
