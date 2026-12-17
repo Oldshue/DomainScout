@@ -8,8 +8,8 @@ const Database = require('better-sqlite3');
 const trends = require('../server/sale-watch-trends');
 const search = require('../server/sale-watch-search');
 
-function fixture() {
-  const db = new Database(':memory:');
+function fixture(filename = ':memory:') {
+  const db = new Database(filename);
   db.exec(`CREATE TABLE sale_watch_search_docs (
     id INTEGER PRIMARY KEY, domain TEXT UNIQUE, name TEXT, label_words TEXT, site TEXT, theme TEXT, report_day TEXT, tld TEXT,
     site_class TEXT, buyer_use INTEGER, destination_url TEXT, destination_title TEXT,
@@ -118,6 +118,22 @@ test('materialized summary preserves counts, lift, TLD mix, and examples without
   db.prepare('DELETE FROM sale_watch_search_docs').run();
   assert.equal(trends.readSaleWatchTrends(db, { days: 30, q: 'lantern', sort: 'count' }).keywords[0].currentCount, 2);
   db.close();
+});
+
+test('a file-backed summary resumes its committed cursor after a worker restart', async () => {
+  const directory = fs.mkdtempSync(path.join(require('os').tmpdir(), 'sale-trends-resume-'));
+  const filename = path.join(directory, 'sale_watch.db');
+  let db = fixture(filename);
+  await assert.rejects(trends.rebuildTrendSummary(db, { batch: 3, onBatch: () => { throw new Error('restart'); } }), /restart/);
+  db.close();
+  assert.equal(fs.existsSync(path.join(directory, 'sale_watch_trends_work.db')), true);
+  db = new Database(filename);
+  const built = await trends.rebuildTrendSummary(db, { batch: 3 });
+  assert.equal(built.examined, 16);
+  assert.equal(trends.readSaleWatchTrends(db, { days: 30, q: 'lantern' }).keywords[0].currentCount, 2);
+  db.close();
+  assert.equal(fs.existsSync(path.join(directory, 'sale_watch_trends_work.db')), false);
+  fs.rmSync(directory, { recursive: true, force: true });
 });
 
 test('route validates parameters, calls the loader, and remains behind the shared API auth middleware', async () => {
