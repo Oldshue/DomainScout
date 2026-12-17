@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { SEARCH_VERSION } = require('./sale-watch-search');
+const { SEARCH_VERSION, nameTerms } = require('./sale-watch-search');
 
 const SCHEMA = 'domainscout.sale-watch-trends/v1';
 const VALID_DAYS = new Set([7, 14, 30]);
@@ -25,6 +25,7 @@ const SUMMARY_TABLE = 'sale_watch_trend_summary';
 const SUMMARY_META_KEY = 'sale_watch_trend_summary';
 const snapshotCache = new WeakMap();
 const snapshotQualityCache = new WeakMap();
+const snapshotWordCache = new WeakMap();
 const EXPIRED_PAGE_RE = /domain registration has expired/i;
 
 class QueryError extends Error {}
@@ -139,9 +140,25 @@ function expiredSnapshotCohorts(snapshot) {
   return labels;
 }
 
-function snapshotWords(row, tld) {
-  const words = row && row.derived && Array.isArray(row.derived.words) ? row.derived.words : [];
-  return [...new Set(words.map(word => String(word || '').trim().toLowerCase()).filter(word => keepWord(word, tld)))];
+function snapshotWords(snapshot, row, tld) {
+  let byDomain = snapshotWordCache.get(snapshot);
+  if (!byDomain) { byDomain = new Map(); snapshotWordCache.set(snapshot, byDomain); }
+  const domain = String(row && row.domain || '').trim().toLowerCase();
+  if (byDomain.has(domain)) return byDomain.get(domain);
+  const derived = row && row.derived && Array.isArray(row.derived.words) ? row.derived.words : [];
+  let segments = [];
+  // The derive pass is stricter than the search segmenter and deliberately
+  // emits nothing unless it can parse the whole label. Preserve that exact
+  // parse when present; recover an all-or-nothing miss through the same
+  // segment-bounded nameTerms path used by the Sale Watch ledger.
+  if (!derived.length) {
+    try { segments = nameTerms(domain).segments || []; } catch (_) { segments = []; }
+  }
+  const words = [...new Set((derived.length ? derived : segments)
+    .map(word => String(word || '').trim().toLowerCase())
+    .filter(word => keepWord(word, tld)))];
+  byDomain.set(domain, words);
+  return words;
 }
 
 function snapshotExample(row, built, venue) {
@@ -222,7 +239,7 @@ function readSnapshotTrends(snapshot, rawQuery = {}, { now = Date.now } = {}) {
       selectedCurrentRows += 1;
       if (venue) venueTotals.set(venue, (venueTotals.get(venue) || 0) + 1);
     }
-    for (const keyword of snapshotWords(row, tld)) {
+    for (const keyword of snapshotWords(snapshot, row, tld)) {
       let bucket = buckets.get(keyword);
       if (!bucket) {
         bucket = { keyword, currentSales: 0, priorSales: 0, currentBuilt: 0, priorBuilt: 0,
@@ -248,7 +265,7 @@ function readSnapshotTrends(snapshot, rawQuery = {}, { now = Date.now } = {}) {
   for (const bucket of buckets.values()) {
     const currentCount = selectedCount(bucket, query.scope, 'current');
     const priorCount = selectedCount(bucket, query.scope, 'prior');
-    if (!currentCount || (query.q && !bucket.keyword.includes(query.q))) continue;
+    if (!currentCount || (query.q && bucket.keyword !== query.q)) continue;
     const liftRatio = liftFor(currentCount, priorCount);
     const liftBoost = priorCount === 0 ? Math.min(currentCount, 4) : Math.max(0, Math.min(4, liftRatio - 1));
     const score = Math.round((currentCount + bucket.currentBuilt * 1.5 + bucket.currentRecent * 0.5 + liftBoost * 1.25) * 100) / 100;
@@ -328,10 +345,10 @@ function readSummary(db, query, meta, now) {
       ${countExpr} currentCount, ${priorExpr} priorCount
     FROM ${SUMMARY_TABLE}
     WHERE generation = @generation AND (@tld = '' OR tld = @tld)
-      AND (@q = '' OR keyword LIKE @like)
+      AND (@q = '' OR keyword = @q)
     GROUP BY keyword HAVING currentCount > 0
     ORDER BY ${orderExpr}, currentCount DESC, builtCount DESC, keyword
-    LIMIT @limit`).all({ generation: meta.generation, tld: query.tld, q: query.q, like: `%${query.q}%`, limit: query.limit });
+    LIMIT @limit`).all({ generation: meta.generation, tld: query.tld, q: query.q, limit: query.limit });
   const keywords = [];
   for (const row of rows) {
     const liftRatio = liftFor(row.currentCount, row.priorCount);
@@ -472,7 +489,7 @@ function readSaleWatchTrends(db, rawQuery = {}, { now = Date.now } = {}) {
   for (const bucket of buckets.values()) {
     const currentCount = selectedCount(bucket, query.scope, 'current');
     const priorCount = selectedCount(bucket, query.scope, 'prior');
-    if (currentCount === 0 || (query.q && !bucket.keyword.includes(query.q))) continue;
+    if (currentCount === 0 || (query.q && bucket.keyword !== query.q)) continue;
     const delta = currentCount - priorCount;
     const liftRatio = liftFor(currentCount, priorCount);
     const liftBoost = priorCount === 0 ? Math.min(currentCount, 4) : Math.max(0, Math.min(4, liftRatio - 1));
