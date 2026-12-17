@@ -107,14 +107,23 @@ test('a census-only maintenance pass makes candidate reads bounded without rebui
   assert.equal(candidates.destinationDaysReady(db), false);
   const result = await indexer.runBulkPass(db, {
     search: false, assessments: false, candidateKeys: false,
-    probeBacklog: false, destinationDays: true,
+    probeBacklog: false, destinationDays: true, ledger: false,
   });
   assert.equal(result.destinationDays.version, candidates.DESTINATION_DAY_VERSION);
+  assert.equal(result.ledger, undefined, 'a census-only pass never enters ledger maintenance');
   assert.equal(candidates.destinationDaysReady(db), true);
   assert.equal(unindexed(db), 2, 'search-document backlog was deliberately untouched');
   const tape = readSaleWatchCandidates(db, { now: NOW, days: 7 });
   assert.equal(tape.coverage.census, 'destination-day');
   db.close();
+});
+
+test('startup destination census is isolated from ledger maintenance', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../server/index.js'), 'utf8');
+  const start = source.indexOf("pass: 'destination-day-census'");
+  const end = source.indexOf('return request.promise', start);
+  assert.ok(start >= 0 && end > start);
+  assert.match(source.slice(start, end), /destinationDays: true, ledger: false/);
 });
 
 test('bulk indexing runs in a worker thread: the main event loop keeps turning (setInterval drift)', async t => {
