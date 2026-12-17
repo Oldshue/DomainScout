@@ -131,6 +131,10 @@ async function runBulkPass(db, options = {}, { onProgress = null, onBatch = null
       // recent compact facts first: this deliberately leaves FTS text alone
       // and bounds both reads and writes to the comparison window.
       result.trendFacts = await timed('trend-facts', () => search.backfillTrendDocuments(db, { ...options, onProgress, onBatch }));
+      // Never publish a summary over a partially upgraded fact window. The
+      // worker controller restarts failed jobs; rows already stamped v8 are
+      // skipped, so the next attempt resumes naturally.
+      if (result.trendFacts.error) throw new Error(`trend-facts failed: ${result.trendFacts.error}`);
       result.trendSummary = await timed('trend-summary', () => require('./sale-watch-trends').rebuildTrendSummary(db, { ...options, batch: options.summaryBatch || 2000, onProgress, onBatch }));
       Object.assign(result, { indexed: result.trendFacts.indexed, examined: result.trendFacts.examined, exhausted: result.trendFacts.exhausted && result.trendSummary.exhausted });
     } else {

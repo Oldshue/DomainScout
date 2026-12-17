@@ -363,7 +363,9 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
   const workSchema = 'sale_trend_work';
   const durableWork = Boolean(db.name && db.name !== ':memory:' && !db.memory);
   const workPath = durableWork ? path.join(path.dirname(db.name), 'sale_watch_trends_work.db') : '';
-  const workIdentity = `${SEARCH_VERSION}:${latestDay}:append-v2`;
+  // v3 requires the completed v8 seller-fact pass; never resume a work file
+  // produced from the earlier mixed v7/v8 window.
+  const workIdentity = `${SEARCH_VERSION}:${latestDay}:append-v3-seller-facts`;
   try { db.exec(`DETACH DATABASE ${workSchema}`); } catch (_) { /* not attached */ }
   db.prepare(`ATTACH DATABASE ? AS ${workSchema}`).run(workPath);
   db.exec(`
