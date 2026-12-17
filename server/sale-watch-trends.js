@@ -1,5 +1,7 @@
 'use strict';
 
+const fs = require('fs');
+const path = require('path');
 const { SEARCH_VERSION } = require('./sale-watch-search');
 
 const SCHEMA = 'domainscout.sale-watch-trends/v1';
@@ -359,10 +361,15 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
   // even compact Maps eventually exhaust the worker heap. The attached file
   // is private to this connection and disappears when it is detached.
   const workSchema = 'sale_trend_work';
+  const durableWork = Boolean(db.name && db.name !== ':memory:' && !db.memory);
+  const workPath = durableWork ? path.join(path.dirname(db.name), 'sale_watch_trends_work.db') : '';
+  const workIdentity = `${SEARCH_VERSION}:${latestDay}:append-v2`;
   try { db.exec(`DETACH DATABASE ${workSchema}`); } catch (_) { /* not attached */ }
-  db.exec(`ATTACH DATABASE '' AS ${workSchema};
+  db.prepare(`ATTACH DATABASE ? AS ${workSchema}`).run(workPath);
+  db.exec(`
     PRAGMA ${workSchema}.journal_mode = OFF;
-    CREATE TABLE ${workSchema}.facts (
+    CREATE TABLE IF NOT EXISTS ${workSchema}.state (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS ${workSchema}.facts (
       keyword TEXT NOT NULL, tld TEXT NOT NULL,
       current7 INTEGER NOT NULL, prior7 INTEGER NOT NULL, current7_built INTEGER NOT NULL, prior7_built INTEGER NOT NULL,
       current14 INTEGER NOT NULL, prior14 INTEGER NOT NULL, current14_built INTEGER NOT NULL, prior14_built INTEGER NOT NULL,
@@ -372,6 +379,16 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
       current30_seller INTEGER NOT NULL, prior30_seller INTEGER NOT NULL,
       example TEXT, built_example TEXT, seller_example TEXT
     )`);
+  const stateGet = key => db.prepare(`SELECT value FROM ${workSchema}.state WHERE key=?`).get(key)?.value || null;
+  const statePut = db.prepare(`INSERT INTO ${workSchema}.state(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`);
+  if (stateGet('identity') !== workIdentity) {
+    db.exec(`DELETE FROM ${workSchema}.facts; DELETE FROM ${workSchema}.state`);
+    statePut.run('identity', workIdentity);
+    statePut.run('day', '9999-12-31');
+    statePut.run('domain', '\uffff');
+    statePut.run('examined', '0');
+    statePut.run('indexed', '0');
+  }
   const append = db.prepare(`INSERT INTO ${workSchema}.facts VALUES
     (@keyword,@tld,@current7,@prior7,@current7_built,@prior7_built,
      @current14,@prior14,@current14_built,@prior14_built,
@@ -406,12 +423,19 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
         appended += 1;
       }
     }
+    if (rows.length) {
+      const last = rows[rows.length - 1];
+      statePut.run('day', last.report_day);
+      statePut.run('domain', last.domain);
+    }
+    statePut.run('examined', String(Number(stateGet('examined')) + rows.length));
+    statePut.run('indexed', String(Number(stateGet('indexed')) + appended));
     return appended;
   });
-  let day = '9999-12-31';
-  let domain = '\uffff';
-  let examined = 0;
-  let indexedFacts = 0;
+  let day = stateGet('day') || '9999-12-31';
+  let domain = stateGet('domain') || '\uffff';
+  let examined = Number(stateGet('examined')) || 0;
+  let indexedFacts = Number(stateGet('indexed')) || 0;
   const latestMs = Date.parse(`${latestDay}T00:00:00Z`);
   while (true) {
     const rows = select.all({ from: priorFrom, to: latestDay, day, domain, take: batch });
@@ -481,6 +505,7 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
   db.prepare(`INSERT INTO sale_watch_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(SUMMARY_META_KEY, JSON.stringify(meta));
   db.prepare(`DELETE FROM ${SUMMARY_TABLE} WHERE generation <> ?`).run(generation);
   db.exec(`DETACH DATABASE ${workSchema}`);
+  if (durableWork) { try { fs.unlinkSync(workPath); } catch (_) { /* staging cleanup is advisory */ } }
   return { indexed, examined, exhausted: true, summary: true, generation };
 }
 
