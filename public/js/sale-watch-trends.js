@@ -46,17 +46,18 @@
     const data = trends.data;
     if (!data) { host.innerHTML = '<div class="sale-trends-empty">Loading trends…</div>'; return; }
     const meta = data.meta || {};
-    if (status) status.textContent = `${fmt(meta.indexedRowsInWindow)} indexed departures through ${meta.latestIndexedDay || '—'} · ${meta.coverage || 'partial'} ${meta.windowDays || trends.days}-day coverage`;
+    if (status) status.textContent = `${fmt(meta.indexedRowsInWindow)} matched sales through ${meta.latestIndexedDay || '—'} · ${meta.coverage || 'partial'} ${meta.windowDays || trends.days}-day snapshot coverage`;
     if (!data.keywords.length) { host.innerHTML = '<div class="sale-trends-empty">No clean indexed keywords match these controls yet.</div>'; return; }
     host.innerHTML = data.keywords.map(row => {
       const href = `/?stream=_salewatch&q=${encodeURIComponent(row.keyword)}`;
       const mix = Object.entries(row.tldBreakdown || {}).filter(([, count]) => count).map(([tld, count]) => `.${esc(tld)} ${fmt(count)}`).join(' · ');
-      const samples = (row.examples || []).map(example => `<span><a href="${esc(example.destinationUrl || `https://${example.domain}/`)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" title="${esc(example.destinationTitle || example.domain)}">${esc(example.domain)}</a>${example.seller ? ` <em>from ${esc(example.seller)}</em>` : ''}</span>`).join(' · ');
+      const venues = (row.venues || []).map(item => `<span class="sale-trends-venue">${esc(item.venue || item)}${item.count ? ` ${fmt(item.count)}` : ''}</span>`).join(' ');
+      const samples = (row.examples || []).map(example => `<span><a href="${esc(example.destinationUrl || `https://${example.domain}/`)}" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer" title="${esc(example.destinationTitle || example.domain)}">${esc(example.domain)}</a>${example.venue ? ` <em>from ${esc(example.venue)}</em>` : ''}</span>`).join(' · ');
       return `<article class="sale-trends-row">
         <div class="sale-trends-keyword"><a href="${href}" onclick="return app.openSaleTrendKeyword(event,'${esc(row.keyword)}')">${esc(row.keyword)}</a><small>Trend score ${Number(row.score || 0).toFixed(1)}</small></div>
         <div class="sale-trends-sales"><strong>${fmt(row.currentCount)}</strong><span>${trends.scope === 'all' ? 'departures' : trends.scope === 'built' ? 'buyer-built' : 'end-user sales'}</span>${lift(row)}<small>${fmt(row.priorCount)} prior</small></div>
-        <div class="sale-trends-built"><strong>${fmt(row.builtCount)}</strong><span>buyer-built</span></div>
-        <div class="sale-trends-mix"><span>${mix || '—'}</span><small>${samples || 'No destination sample yet'}</small></div>
+        <div class="sale-trends-built"><strong>${fmt(row.builtCount)}</strong><span>buyer-built</span><small>${fmt(row.recentHandRegCount)} recent hand-regs</small></div>
+        <div class="sale-trends-mix"><span>${mix || '—'}</span><div class="sale-trends-venues">${venues || ''}</div><small>${samples || 'No destination sample yet'}</small></div>
       </article>`;
     }).join('');
   }

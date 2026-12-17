@@ -23,6 +23,8 @@ const CACHE_TTL_MS = 30_000;
 const cache = new Map();
 const SUMMARY_TABLE = 'sale_watch_trend_summary';
 const SUMMARY_META_KEY = 'sale_watch_trend_summary';
+const snapshotCache = new WeakMap();
+const EXPIRED_PAGE_RE = /domain registration has expired/i;
 
 class QueryError extends Error {}
 
@@ -74,6 +76,193 @@ function selectedCount(bucket, scope, period) {
 function liftFor(current, prior) {
   if (prior === 0) return current > 0 ? null : 1;
   return current / prior;
+}
+
+function canonicalVenue(value) {
+  const venue = String(value || '').trim();
+  if (!venue) return null;
+  if (/hugedomains/i.test(venue)) return 'HugeDomains';
+  if (/buydomains/i.test(venue)) return 'BuyDomains';
+  if (/domainmarket/i.test(venue)) return 'DomainMarket';
+  if (/afternic/i.test(venue)) return 'Afternic';
+  if (/squadhelp|atom(?:\.com)?/i.test(venue)) return 'Atom';
+  if (/\bsedo\b/i.test(venue)) return 'Sedo';
+  if (/\bdan(?:\.com)?\b|undeveloped/i.test(venue)) return 'Dan';
+  if (/\befty\b/i.test(venue)) return 'Efty';
+  if (/brandbucket/i.test(venue)) return 'BrandBucket';
+  if (/\bsaw(?:\.com)?\b/i.test(venue)) return 'Saw.com';
+  return venue.slice(0, 80);
+}
+
+function snapshotBuilt(row) {
+  const d = row && row.derived || {};
+  return d.sold === true && d.tape === 'aftermarket' && d.homepageState === 'live site';
+}
+
+function snapshotSellerSale(row) {
+  const d = row && row.derived || {};
+  return d.sold === true && d.tape === 'aftermarket';
+}
+
+function expiredPage(row) {
+  return [row && row.siteText, row && row.siteTitle, row && row.buyerTitle,
+    row && row.derived && row.derived.buyerTitle]
+    .some(value => EXPIRED_PAGE_RE.test(String(value || '')));
+}
+
+function snapshotWords(row, tld) {
+  const words = row && row.derived && Array.isArray(row.derived.words) ? row.derived.words : [];
+  return [...new Set(words.map(word => String(word || '').trim().toLowerCase()).filter(word => keepWord(word, tld)))];
+}
+
+function snapshotExample(row, built, venue) {
+  const d = row.derived || {};
+  const destinationUrl = /^https?:\/\//i.test(String(d.buyerUrl || '')) ? d.buyerUrl : `https://${row.domain}/`;
+  return {
+    domain: row.domain,
+    day: String(row.reportDate || '').slice(0, 10) || null,
+    tld: String(d.extension || row.domain.split('.').slice(1).join('.') || '').toLowerCase(),
+    built,
+    sellerProvider: venue,
+    venue,
+    destinationUrl,
+    destinationTitle: row.buyerTitle || d.buyerTitle || row.siteTitle || null,
+  };
+}
+
+function recentHandRegistration(row) {
+  const d = row.derived || {};
+  const registered = String(d.registeredDate || '').slice(0, 10);
+  const departed = String(row.reportDate || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(registered) || !/^\d{4}-\d{2}-\d{2}$/.test(departed)) return false;
+  const ageDays = Math.floor((Date.parse(`${departed}T00:00:00Z`) - Date.parse(`${registered}T00:00:00Z`)) / 86400000);
+  return ageDays >= 0 && ageDays <= 1096;
+}
+
+function selectedSnapshotRow(row, scope) {
+  if (scope === 'built') return snapshotBuilt(row);
+  if (scope === 'sellers') return snapshotSellerSale(row);
+  return true;
+}
+
+/**
+ * Fast production projection over the already-built in-memory daily snapshot.
+ * The snapshot contains the ledger's segmented words and seller adjudication;
+ * this request path performs no SQLite work and never touches search docs.
+ */
+function readSnapshotTrends(snapshot, rawQuery = {}, { now = Date.now } = {}) {
+  const query = normalizeQuery(rawQuery);
+  if (!snapshot || !Array.isArray(snapshot.rows) || !snapshot.to) return emptyResult(query, { source: 'daily-snapshot', status: 'pending' });
+  let byQuery = snapshotCache.get(snapshot);
+  if (!byQuery) { byQuery = new Map(); snapshotCache.set(snapshot, byQuery); }
+  const key = JSON.stringify(query);
+  if (byQuery.has(key)) return byQuery.get(key);
+
+  const latestDay = String(snapshot.to).slice(0, 10);
+  const currentFrom = dayOffset(latestDay, -(query.days - 1));
+  const priorTo = dayOffset(currentFrom, -1);
+  const priorFrom = dayOffset(priorTo, -(query.days - 1));
+  const fullBaseline = String(snapshot.from || '') <= priorFrom;
+  const buckets = new Map();
+  const venueTotals = new Map();
+  let currentRows = 0;
+  let selectedCurrentRows = 0;
+  let excludedLowQualityTldRows = 0;
+  let excludedExpiredRows = 0;
+
+  for (const row of snapshot.rows) {
+    if (!row || !row.domain) continue;
+    const day = String(row.reportDate || '').slice(0, 10);
+    if (day < priorFrom || day > latestDay) continue;
+    const d = row.derived || {};
+    const tld = String(d.extension || row.domain.split('.').slice(1).join('.') || '').toLowerCase();
+    if (day >= currentFrom) currentRows += 1;
+    if (LOW_QUALITY_TLDS.has(tld)) { excludedLowQualityTldRows += 1; continue; }
+    if (query.tld && tld !== query.tld) continue;
+    if (expiredPage(row)) { excludedExpiredRows += 1; continue; }
+    const search = row.search || {};
+    if (search.junk || Number(search.kit || 0) > 0) continue;
+    const current = day >= currentFrom;
+    const sellerSale = snapshotSellerSale(row);
+    const built = snapshotBuilt(row);
+    const selected = selectedSnapshotRow(row, query.scope);
+    const venue = canonicalVenue(d.venue);
+    const recent = sellerSale && recentHandRegistration(row);
+    if (current && selected) {
+      selectedCurrentRows += 1;
+      if (venue) venueTotals.set(venue, (venueTotals.get(venue) || 0) + 1);
+    }
+    for (const keyword of snapshotWords(row, tld)) {
+      let bucket = buckets.get(keyword);
+      if (!bucket) {
+        bucket = { keyword, currentSales: 0, priorSales: 0, currentBuilt: 0, priorBuilt: 0,
+          currentDepartures: 0, priorDepartures: 0, currentRecent: 0,
+          salesTlds: new Map(), builtTlds: new Map(), departureTlds: new Map(), venues: new Map(), examples: [] };
+        buckets.set(keyword, bucket);
+      }
+      const period = current ? 'current' : 'prior';
+      bucket[`${period}Departures`] += 1;
+      if (sellerSale) bucket[`${period}Sales`] += 1;
+      if (built) bucket[`${period}Built`] += 1;
+      if (!current) continue;
+      if (recent) bucket.currentRecent += 1;
+      bucket.departureTlds.set(tld, (bucket.departureTlds.get(tld) || 0) + 1);
+      if (sellerSale) bucket.salesTlds.set(tld, (bucket.salesTlds.get(tld) || 0) + 1);
+      if (built) bucket.builtTlds.set(tld, (bucket.builtTlds.get(tld) || 0) + 1);
+      if (selected && venue) bucket.venues.set(venue, (bucket.venues.get(venue) || 0) + 1);
+      if (selected) bucket.examples.push({ recent, item: snapshotExample(row, built, venue) });
+    }
+  }
+
+  const keywords = [];
+  for (const bucket of buckets.values()) {
+    const currentCount = selectedCount(bucket, query.scope, 'current');
+    const priorCount = selectedCount(bucket, query.scope, 'prior');
+    if (!currentCount || (query.q && !bucket.keyword.includes(query.q))) continue;
+    const liftRatio = liftFor(currentCount, priorCount);
+    const liftBoost = priorCount === 0 ? Math.min(currentCount, 4) : Math.max(0, Math.min(4, liftRatio - 1));
+    const score = Math.round((currentCount + bucket.currentBuilt * 1.5 + bucket.currentRecent * 0.5 + liftBoost * 1.25) * 100) / 100;
+    const tldBreakdown = { com: 0, ai: 0, io: 0, other: 0 };
+    const selectedTlds = query.scope === 'built' ? bucket.builtTlds : query.scope === 'all' ? bucket.departureTlds : bucket.salesTlds;
+    for (const [tld, count] of selectedTlds) tldBreakdown[Object.hasOwn(tldBreakdown, tld) ? tld : 'other'] += count;
+    const venues = [...bucket.venues].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 6).map(([venue, count]) => ({ venue, count }));
+    const examples = bucket.examples.sort((a, b) => Number(b.item.built) - Number(a.item.built) || Number(b.recent) - Number(a.recent)
+      || String(b.item.day).localeCompare(String(a.item.day)) || a.item.domain.localeCompare(b.item.domain)).slice(0, 5).map(value => value.item);
+    keywords.push({ keyword: bucket.keyword, score, salesCount: bucket.currentSales, builtCount: bucket.currentBuilt,
+      recentHandRegCount: bucket.currentRecent, currentCount, priorCount, delta: currentCount - priorCount,
+      liftRatio, isNew: fullBaseline && priorCount === 0, tldBreakdown, venues, examples });
+  }
+  const metric = row => query.sort === 'count' ? row.salesCount
+    : query.sort === 'built' ? row.builtCount
+      : query.sort === 'lift' ? (row.isNew ? Number.MAX_SAFE_INTEGER : row.liftRatio || 0)
+        : row.score;
+  keywords.sort((a, b) => metric(b) - metric(a) || b.currentCount - a.currentCount || b.builtCount - a.builtCount || a.keyword.localeCompare(b.keyword));
+  const value = {
+    schema: SCHEMA,
+    generatedAt: new Date(now()).toISOString(),
+    query,
+    keywords: keywords.slice(0, query.limit),
+    meta: {
+      source: 'daily-snapshot-ledger-words',
+      windowDays: query.days,
+      currentWindow: { from: currentFrom, to: latestDay },
+      priorWindow: { from: priorFrom, to: priorTo },
+      latestIndexedDay: latestDay,
+      indexedRowsInWindow: selectedCurrentRows,
+      totalRowsInWindow: currentRows,
+      matchedSales: selectedCurrentRows,
+      venueCounts: [...venueTotals].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([venue, count]) => ({ venue, count })),
+      excludedLowQualityTldRows,
+      excludedExpiredRows,
+      coverage: fullBaseline && snapshot.truncated !== true ? 'complete' : 'partial',
+      coverageDetail: { snapshotFrom: snapshot.from || null, snapshotTo: snapshot.to || null, baseline: 'equal-prior-window', truncated: snapshot.truncated === true },
+      snapshotGeneratedAt: snapshot.generatedAt || null,
+      snapshotWindowDays: snapshot.windowDays || null,
+      indexRevision: snapshot.ledgerVersion || snapshot.generatedAt || null,
+    },
+  };
+  byQuery.set(key, value);
+  return value;
 }
 
 function summaryMeta(db) {
@@ -524,4 +713,4 @@ function registerSaleWatchTrendRoutes(app, { loader }) {
   });
 }
 
-module.exports = { SCHEMA, QueryError, LOW_QUALITY_TLDS, normalizeQuery, keepWord, readSaleWatchTrends, rebuildTrendSummary, registerSaleWatchTrendRoutes };
+module.exports = { SCHEMA, QueryError, LOW_QUALITY_TLDS, EXPIRED_PAGE_RE, normalizeQuery, keepWord, canonicalVenue, expiredPage, readSnapshotTrends, readSaleWatchTrends, rebuildTrendSummary, registerSaleWatchTrendRoutes };

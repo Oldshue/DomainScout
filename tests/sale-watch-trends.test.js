@@ -43,6 +43,63 @@ function fixture(filename = ':memory:') {
   return db;
 }
 
+function snapshotFixture() {
+  const rows = [];
+  const add = (domain, reportDate, words, venue, extra = {}) => rows.push({
+    domain, reportDate, buyerTitle: extra.buyerTitle || null, siteTitle: extra.siteTitle || null,
+    siteText: extra.siteText || null, search: { junk: false, kit: 0 },
+    derived: {
+      words, extension: domain.split('.').slice(1).join('.'), tape: extra.tape || 'aftermarket',
+      sold: extra.sold !== false, homepageState: extra.built ? 'live site' : 'no site yet', venue,
+      registeredDate: extra.registeredDate || '2014-01-01', buyerUrl: extra.buyerUrl || null,
+    },
+  });
+  add('brasslantern.com', '2026-12-16', ['lantern'], 'Afternic', { built: true, registeredDate: '2025-06-01', buyerTitle: 'Brass Lantern' });
+  add('paperlantern.ai', '2026-12-15', ['lantern'], 'HugeDomains / NameBright', { registeredDate: '2024-12-01' });
+  add('copperlantern.com', '2026-12-14', ['lantern'], 'BuyDomains');
+  add('riverlantern.com', '2026-12-13', ['lantern'], 'DomainMarket', { built: true });
+  add('oldlantern.com', '2026-11-12', ['lantern'], 'Afternic');
+  add('olderlantern.net', '2026-11-10', ['lantern'], 'Sedo');
+  add('ancientlantern.org', '2026-11-08', ['lantern'], 'Dan');
+  add('orchardpath.com', '2026-12-12', ['orchard'], 'Atom', { built: true });
+  add('orchardlane.com', '2026-12-11', ['orchard'], 'Sedo');
+  add('orchardhouse.io', '2026-12-10', ['orchard'], 'Efty');
+  add('oldorchard.com', '2026-11-05', ['orchard'], 'Atom');
+  add('dominus.bet', '2026-12-16', ['dominus'], 'Afternic', { siteText: 'Domain registration has expired. Renew now.' });
+  add('lantern.xyz', '2026-12-10', ['lantern'], 'Afternic');
+  add('lantern.shop', '2026-12-09', ['lantern'], 'Afternic');
+  add('lantern.info', '2026-12-08', ['lantern'], 'Afternic');
+  add('grovepath.net', '2026-12-07', ['grove'], 'Registrar Default', { tape: 'noise', sold: false });
+  return { schema: 'domainscout.sale-watch-daily-snapshot/v1', status: 'ready', from: '2026-10-18', to: '2026-12-16', generatedAt: '2026-12-16T12:00:00Z', windowDays: 90, ledgerVersion: 'fixture-ledger', rows };
+}
+
+test('in-memory snapshot trends preserve venues, equal-window lift, rich examples, and zero-weight TLD policy', () => {
+  const out = trends.readSnapshotTrends(snapshotFixture(), { days: 30, limit: 200 }, { now: () => Date.parse('2026-12-16T12:00:00Z') });
+  const lantern = out.keywords.find(row => row.keyword === 'lantern');
+  assert.deepEqual({ sales: lantern.salesCount, built: lantern.builtCount, current: lantern.currentCount, prior: lantern.priorCount, lift: lantern.liftRatio }, { sales: 4, built: 2, current: 4, prior: 3, lift: 4 / 3 });
+  assert.deepEqual(lantern.tldBreakdown, { com: 3, ai: 1, io: 0, other: 0 });
+  assert.deepEqual(lantern.venues.map(item => item.venue), ['Afternic', 'BuyDomains', 'DomainMarket', 'HugeDomains']);
+  assert.ok(lantern.examples.every(example => example.sellerProvider && example.venue && example.destinationUrl));
+  assert.equal(lantern.recentHandRegCount, 2);
+  assert.equal(out.meta.source, 'daily-snapshot-ledger-words');
+  assert.equal(out.meta.coverage, 'complete');
+  assert.equal(out.meta.excludedLowQualityTldRows, 3);
+});
+
+test('snapshot trend scopes, expired-page filtering, TLD filter, and lift sort stay on the fast projection', () => {
+  const snapshot = snapshotFixture();
+  const built = trends.readSnapshotTrends(snapshot, { days: 30, scope: 'built', tld: 'com', q: 'lantern' });
+  assert.equal(built.keywords[0].currentCount, 2);
+  assert.ok(built.keywords[0].examples.every(example => example.built && example.tld === 'com'));
+  const all = trends.readSnapshotTrends(snapshot, { days: 30, scope: 'all', q: 'grove' });
+  assert.equal(all.keywords[0].currentCount, 1);
+  const lifted = trends.readSnapshotTrends(snapshot, { days: 30, sort: 'lift' });
+  assert.equal(lifted.keywords[0].keyword, 'orchard');
+  assert.equal(lifted.keywords.some(row => row.keyword === 'dominus'), false);
+  assert.equal(lifted.meta.excludedExpiredRows, 1);
+  assert.deepEqual(trends.readSnapshotTrends(snapshot, { days: 30, tld: 'xyz' }).keywords, []);
+});
+
 test('exact segmented words aggregate with prior-window lift without inventing related roots', () => {
   const db = fixture();
   const out = trends.readSaleWatchTrends(db, { days: 30, limit: 200 }, { now: () => Date.parse('2026-12-16T12:00:00Z') });
@@ -176,11 +233,9 @@ test('frontend exposes a direct one-click Sale Trends stream and drill-down', ()
   assert.match(ui, /stream=_salewatch&q=/);
 });
 
-test('a versioned trend read model starts backfilling without waiting for a probe wave', () => {
+test('startup trends use the in-memory snapshot and never launch the search-doc trend backfill', () => {
   const source = fs.readFileSync(path.join(__dirname, '..', 'server', 'index.js'), 'utf8');
-  assert.match(source, /pass: 'search-startup'/);
-  assert.match(source, /assessments: false, probeBacklog: false, candidateKeys: false/);
-  assert.match(source, /destinationDays: false, ledger: false, purgeOrphans: false/);
-  assert.match(source, /trendsOnly: true, sinceDays: 60, batch: 1000, summaryBatch: 1000/);
-  assert.ok(source.indexOf("pass: 'search-startup'") < source.indexOf("runScheduledProbeWave('startup')"));
+  assert.match(source, /readSnapshotTrends\(/);
+  assert.doesNotMatch(source, /pass: 'search-startup'/);
+  assert.doesNotMatch(source, /trendsOnly: true, sinceDays: 60/);
 });
