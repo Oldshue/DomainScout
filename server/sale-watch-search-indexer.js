@@ -126,8 +126,13 @@ async function runBulkPass(db, options = {}, { onProgress = null, onBatch = null
   if (options.assessments !== false) windowResult = await slicedAssessments('assess-window', { windowOnly: true });
   if (options.search !== false) {
     if (options.trendsOnly === true) {
-      result.trendSummary = await timed('trend-summary', () => require('./sale-watch-trends').rebuildTrendSummary(db, { ...options, batch: options.summaryBatch || 20000, onProgress, onBatch }));
-      Object.assign(result, { indexed: result.trendSummary.indexed, examined: result.trendSummary.examined, exhausted: result.trendSummary.exhausted });
+      // A SEARCH_VERSION bump can add facts that the materialized trend
+      // summary depends on (seller_origin/provider in v8). Refresh only the
+      // recent compact facts first: this deliberately leaves FTS text alone
+      // and bounds both reads and writes to the comparison window.
+      result.trendFacts = await timed('trend-facts', () => search.backfillTrendDocuments(db, { ...options, onProgress, onBatch }));
+      result.trendSummary = await timed('trend-summary', () => require('./sale-watch-trends').rebuildTrendSummary(db, { ...options, batch: options.summaryBatch || 2000, onProgress, onBatch }));
+      Object.assign(result, { indexed: result.trendFacts.indexed, examined: result.trendFacts.examined, exhausted: result.trendFacts.exhausted && result.trendSummary.exhausted });
     } else {
       Object.assign(result, await timed('search', () => search.ensureSearchIndex(db, { ...options, onProgress, onBatch })));
     }

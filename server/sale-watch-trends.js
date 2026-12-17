@@ -368,6 +368,8 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
   db.prepare(`ATTACH DATABASE ? AS ${workSchema}`).run(workPath);
   db.exec(`
     PRAGMA ${workSchema}.journal_mode = OFF;
+    PRAGMA ${workSchema}.cache_size = -4096;
+    PRAGMA ${workSchema}.mmap_size = 0;
     CREATE TABLE IF NOT EXISTS ${workSchema}.state (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS ${workSchema}.facts (
       keyword TEXT NOT NULL, tld TEXT NOT NULL,

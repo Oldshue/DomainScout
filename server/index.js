@@ -9647,7 +9647,7 @@ setTimeout(() => {
       { pass: 'search-startup', options: {
         assessments: false, probeBacklog: false, candidateKeys: false,
         destinationDays: false, ledger: false, purgeOrphans: false,
-        trendsOnly: true, sinceDays: 60, batch: 1000,
+        trendsOnly: true, sinceDays: 60, batch: 1000, summaryBatch: 1000,
       } });
     return request.promise;
   })).then(result => {
