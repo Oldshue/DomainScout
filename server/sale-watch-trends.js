@@ -362,7 +362,7 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
   try { db.exec(`DETACH DATABASE ${workSchema}`); } catch (_) { /* not attached */ }
   db.exec(`ATTACH DATABASE '' AS ${workSchema};
     PRAGMA ${workSchema}.journal_mode = OFF;
-    CREATE TABLE ${workSchema}.counts (
+    CREATE TABLE ${workSchema}.facts (
       keyword TEXT NOT NULL, tld TEXT NOT NULL,
       current7 INTEGER NOT NULL, prior7 INTEGER NOT NULL, current7_built INTEGER NOT NULL, prior7_built INTEGER NOT NULL,
       current14 INTEGER NOT NULL, prior14 INTEGER NOT NULL, current14_built INTEGER NOT NULL, prior14_built INTEGER NOT NULL,
@@ -370,28 +370,16 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
       current7_seller INTEGER NOT NULL, prior7_seller INTEGER NOT NULL,
       current14_seller INTEGER NOT NULL, prior14_seller INTEGER NOT NULL,
       current30_seller INTEGER NOT NULL, prior30_seller INTEGER NOT NULL,
-      example TEXT, built_example TEXT, seller_example TEXT,
-      PRIMARY KEY (keyword, tld)
-    ) WITHOUT ROWID`);
-  const upsert = db.prepare(`INSERT INTO ${workSchema}.counts VALUES
+      example TEXT, built_example TEXT, seller_example TEXT
+    )`);
+  const append = db.prepare(`INSERT INTO ${workSchema}.facts VALUES
     (@keyword,@tld,@current7,@prior7,@current7_built,@prior7_built,
      @current14,@prior14,@current14_built,@prior14_built,
      @current30,@prior30,@current30_built,@prior30_built,
      @current7_seller,@prior7_seller,@current14_seller,@prior14_seller,@current30_seller,@prior30_seller,
-     @example,@builtExample,@sellerExample)
-    ON CONFLICT(keyword,tld) DO UPDATE SET
-      current7=current7+excluded.current7, prior7=prior7+excluded.prior7,
-      current7_built=current7_built+excluded.current7_built, prior7_built=prior7_built+excluded.prior7_built,
-      current14=current14+excluded.current14, prior14=prior14+excluded.prior14,
-      current14_built=current14_built+excluded.current14_built, prior14_built=prior14_built+excluded.prior14_built,
-      current30=current30+excluded.current30, prior30=prior30+excluded.prior30,
-      current30_built=current30_built+excluded.current30_built, prior30_built=prior30_built+excluded.prior30_built,
-      current7_seller=current7_seller+excluded.current7_seller, prior7_seller=prior7_seller+excluded.prior7_seller,
-      current14_seller=current14_seller+excluded.current14_seller, prior14_seller=prior14_seller+excluded.prior14_seller,
-      current30_seller=current30_seller+excluded.current30_seller, prior30_seller=prior30_seller+excluded.prior30_seller,
-      example=COALESCE(example,excluded.example), built_example=COALESCE(built_example,excluded.built_example),
-      seller_example=COALESCE(seller_example,excluded.seller_example)`);
+     @example,@builtExample,@sellerExample)`);
   const aggregateBatch = db.transaction(rows => {
+    let appended = 0;
     for (const row of rows) {
       const rowTld = row.tld || String(row.domain || '').split('.').slice(1).join('.');
       if (LOW_QUALITY_TLDS.has(rowTld) || Number(row.kit) !== 0 || Number(row.expiry_origin) !== 0) continue;
@@ -414,24 +402,26 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
           if (built) values[`${current ? 'current' : 'prior'}${days}_built`] = 1;
           if (sellerSale) values[`${current ? 'current' : 'prior'}${days}_seller`] = 1;
         }
-        upsert.run(values);
+        append.run(values);
+        appended += 1;
       }
     }
+    return appended;
   });
   let day = '9999-12-31';
   let domain = '\uffff';
   let examined = 0;
+  let indexedFacts = 0;
   const latestMs = Date.parse(`${latestDay}T00:00:00Z`);
   while (true) {
     const rows = select.all({ from: priorFrom, to: latestDay, day, domain, take: batch });
-    aggregateBatch(rows);
+    indexedFacts += aggregateBatch(rows);
     examined += rows.length;
     if (rows.length < batch) break;
     const last = rows[rows.length - 1];
     day = last.report_day;
     domain = last.domain;
-    const indexed = Number(db.prepare(`SELECT COUNT(*) n FROM ${workSchema}.counts`).get().n || 0);
-    if (onProgress && examined % 10000 < batch) onProgress({ phase: 'trend summary', indexed, examined });
+    if (onProgress && examined % 10000 < batch) onProgress({ phase: 'trend summary', indexed: indexedFacts, examined });
     if (onBatch) onBatch(db);
     await new Promise(resolve => setImmediate(resolve));
   }
@@ -451,12 +441,23 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
     for (const row of rows) insert.run({ ...row, generation, examples: JSON.stringify(row.examples), builtExamples: JSON.stringify(row.builtExamples), sellerExamples: JSON.stringify(row.sellerExamples) });
     if (onBatch) onBatch(db);
   });
-  const admitted = db.prepare(`SELECT c.*, '[' || COALESCE(c.example,c.built_example,c.seller_example) || ']' examples,
-      CASE WHEN c.built_example IS NULL THEN '[]' ELSE '[' || c.built_example || ']' END builtExamples,
-      CASE WHEN c.seller_example IS NULL THEN '[]' ELSE '[' || c.seller_example || ']' END sellerExamples
-    FROM ${workSchema}.counts c
-    JOIN (SELECT keyword FROM ${workSchema}.counts GROUP BY keyword HAVING SUM(current30) >= 2) a USING(keyword)
-    ORDER BY c.keyword, c.tld`);
+  const admitted = db.prepare(`WITH grouped AS (
+      SELECT keyword,tld,
+        SUM(current7) current7,SUM(prior7) prior7,SUM(current7_built) current7_built,SUM(prior7_built) prior7_built,
+        SUM(current14) current14,SUM(prior14) prior14,SUM(current14_built) current14_built,SUM(prior14_built) prior14_built,
+        SUM(current30) current30,SUM(prior30) prior30,SUM(current30_built) current30_built,SUM(prior30_built) prior30_built,
+        SUM(current7_seller) current7_seller,SUM(prior7_seller) prior7_seller,
+        SUM(current14_seller) current14_seller,SUM(prior14_seller) prior14_seller,
+        SUM(current30_seller) current30_seller,SUM(prior30_seller) prior30_seller,
+        MAX(example) example,MAX(built_example) built_example,MAX(seller_example) seller_example
+      FROM ${workSchema}.facts GROUP BY keyword,tld
+    ), ranked AS (
+      SELECT grouped.*,SUM(current30) OVER (PARTITION BY keyword) keyword_current FROM grouped
+    )
+    SELECT ranked.*, '[' || COALESCE(example,built_example) || ']' examples,
+      CASE WHEN built_example IS NULL THEN '[]' ELSE '[' || built_example || ']' END builtExamples,
+      CASE WHEN seller_example IS NULL THEN '[]' ELSE '[' || seller_example || ']' END sellerExamples
+    FROM ranked WHERE keyword_current >= 2 ORDER BY keyword,tld`);
   let values = [];
   let indexed = 0;
   for (const row of admitted.iterate()) {
