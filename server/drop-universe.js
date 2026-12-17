@@ -99,8 +99,31 @@ function eventCoverageCounts(tlds, dates) {
   }]));
 }
 
-function getExpiredUniverseCoverage({ days = 30, tlds, now = new Date(), maxStatusAgeHours } = {}) {
+const COVERAGE_CACHE_TTL_MS = 30_000;
+const _coverageCache = new Map();
+
+function invalidateExpiredUniverseCoverageCache() {
+  _coverageCache.clear();
+}
+
+function getExpiredUniverseCoverage(options = {}) {
+  const { days = 30, tlds, maxStatusAgeHours } = options;
+  const hasExplicitNow = Object.prototype.hasOwnProperty.call(options, 'now') && options.now !== undefined;
+  const now = hasExplicitNow ? options.now : new Date();
   const requested = normalizeTlds(tlds);
+  const statusMaxAgeHours = Math.min(168, Math.max(
+    1,
+    Number(maxStatusAgeHours ?? process.env.DOMAINSCOUT_DROP_FEED_STATUS_MAX_AGE_HOURS ?? 36) || 36
+  ));
+  const cacheKey = !hasExplicitNow
+    ? `${parseInt(days, 10) || 30}|${requested.join(',')}|${statusMaxAgeHours}`
+    : null;
+  if (cacheKey) {
+    const cached = _coverageCache.get(cacheKey);
+    if (cached && (Date.now() - cached.ts) < COVERAGE_CACHE_TTL_MS) {
+      return cached.value;
+    }
+  }
   const selectedTlds = requested.length ? requested : catalogTlds();
   const sources = sourceRowsForTlds(selectedTlds);
   const sourcesByTld = new Map();
@@ -110,10 +133,6 @@ function getExpiredUniverseCoverage({ days = 30, tlds, now = new Date(), maxStat
   }
   const statuses = sourceStatusRows(sources);
   const statusBySource = new Map(statuses.map(row => [row.source, row]));
-  const statusMaxAgeHours = Math.min(168, Math.max(
-    1,
-    Number(maxStatusAgeHours ?? process.env.DOMAINSCOUT_DROP_FEED_STATUS_MAX_AGE_HOURS ?? 36) || 36
-  ));
   const nowMs = now instanceof Date ? now.getTime() : new Date(now).getTime();
   const usableStatus = row => {
     if (!row || row.status !== 'ok' || !/^\d{4}-\d{2}-\d{2}$/.test(String(row.last_update || ''))) return false;
@@ -195,7 +214,7 @@ function getExpiredUniverseCoverage({ days = 30, tlds, now = new Date(), maxStat
     return acc;
   }, { observed: 0, available: 0, unavailable: 0, unknown: 0 });
 
-  return {
+  const result = {
     complete: selectedTlds.length > 0 && missingSourceTlds.length === 0 && staleStatusTlds.length === 0 && missingDays.length === 0,
     failClosed: true,
     days: dates.length,
@@ -217,6 +236,11 @@ function getExpiredUniverseCoverage({ days = 30, tlds, now = new Date(), maxStat
     totals,
     reason,
   };
+  if (cacheKey) {
+    if (_coverageCache.size >= 64) _coverageCache.clear();
+    _coverageCache.set(cacheKey, { ts: Date.now(), value: result });
+  }
+  return result;
 }
 
 /** Per-day counts of one source's drop events for one extension, from the trigger-kept daily totals. */
@@ -287,6 +311,7 @@ function recordDropSourceStatus({
   checkedAt = new Date().toISOString(), status = 'ok', error = null,
 }) {
   if (!source || !provider) throw new Error('source and provider are required');
+  invalidateExpiredUniverseCoverageCache();
   return upsertSourceStatus.run({
     source: String(source).trim(),
     provider: String(provider).trim(),
@@ -306,6 +331,7 @@ function getDropSourceStatus(source) {
 }
 
 function registerDropSource({ tld, source, sourceKind, enabled = true, coverageStartedOn = null, metadata = null }) {
+  invalidateExpiredUniverseCoverageCache();
   return upsertCatalog.run({
     tld: normalizeTld(tld),
     source: String(source || '').trim(),
@@ -338,6 +364,7 @@ function recordCoverageReceipt({
   tld, date, source, status = 'complete', observed = 0,
   available = 0, unavailable = 0, unknown = 0, completedAt = new Date().toISOString(), error = null,
 }) {
+  invalidateExpiredUniverseCoverageCache();
   return upsertCoverage.run({
     tld: normalizeTld(tld),
     coverage_date: utcDate(date),
@@ -384,6 +411,7 @@ function recordDropEvent({
   if (!normalizedDomain || !baseName || !normalizedTld || !source || !sourceEventAt) {
     throw new Error('domain, tld, source, and sourceEventAt are required');
   }
+  invalidateExpiredUniverseCoverageCache();
   return upsertDropEvent.run({
     domain: normalizedDomain,
     base_name: baseName,
@@ -420,6 +448,7 @@ function recordDropAvailability({
   domain, registrationAvailable, availabilitySource = null,
   availabilityCheckedAt = new Date().toISOString(),
 }) {
+  invalidateExpiredUniverseCoverageCache();
   return updateDropAvailability.run({
     domain: String(domain || '').trim().toLowerCase(),
     registration_available: registrationAvailable == null ? null : Number(Boolean(registrationAvailable)),
@@ -442,6 +471,7 @@ module.exports = {
   getExpiredUniverseCoverage,
   getDropSourceStatus,
   hasDropEvent,
+  invalidateExpiredUniverseCoverageCache,
   normalizeTld,
   normalizeTlds,
   recordCoverageReceipt,

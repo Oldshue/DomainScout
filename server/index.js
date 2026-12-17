@@ -163,7 +163,7 @@ const { normalizePrefix } = require('./research-prefix-index');
 const { ACTIVE_AUCTION_STREAMS, activeAuctionWhere, inactiveListingWhere, purgeEndedAuctions } = require('./auction-cleanup');
 const { applyCurrentListingsToSaved, savedDomains, upsertCurrentListings } = require('./saved-listings');
 const { lookupDynadotListing, boardConfigured: dynadotBoardConfigured } = require('../scrapers/dynadot');
-const { knownStreams, streamCounts, shouldUseCachedTotal } = require('./known-streams');
+const { isStaticStream, knownStreams, knownStreamsAsync, streamCounts, streamCountsAsync, shouldUseCachedTotal } = require('./known-streams');
 const { getGoDaddyInventoryCacheMeta, isGoDaddyInventoryStream,
         readGoDaddyInventoryCache, readGoDaddyInventoryDomainMap, readGoDaddyInventoryDomainMapIfCached,
         readGoDaddyInventoryIndex, writeGoDaddyInventoryCache } = require('./godaddy-cache');
@@ -1286,6 +1286,7 @@ const fileCacheBudget = process.env.RAILWAY_VOLUME_MOUNT_PATH ? startFileCacheBu
 const GODADDY_REFRESH_MAX_OLD_SPACE_MB = childHeapCeilingMb({
   explicit: process.env.DOMAINSCOUT_GODADDY_REFRESH_MAX_OLD_SPACE_MB,
   limitBytes: containerMemoryLimitBytes(),
+  share: 0.38,
 });
 let lastGoDaddyRefreshAttempt = 0;
 let goDaddyRefreshFailures = 0;
@@ -3521,18 +3522,37 @@ let probableProjectionQueued = false;
 function buildProbableProjection(reason) {
   if (!fs.existsSync(SALE_WATCH_DISCOVERY_PATH)) return false;
   if (probableProjectionBuild) { probableProjectionQueued = true; return false; }
-  const child = spawn(process.execPath, [path.join(__dirname, '../scripts/build-sale-watch-probable.js'), SALE_WATCH_PROBABLE_DB_PATH, SALE_WATCH_LEDGER_PATH, SALE_WATCH_DISCOVERY_PATH], {
-    cwd: path.join(__dirname, '..'), stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  probableProjectionBuild = child;
-  let stdout = '', stderr = '';
-  child.stdout.on('data', chunk => { if (stdout.length < 65536) stdout += chunk; });
-  child.stderr.on('data', chunk => { if (stderr.length < 65536) stderr += chunk; });
-  child.once('exit', code => {
+  probableProjectionBuild = { waiting: true, reason };
+  heavyJobGate.wait('sale-watch-probable-projection').then((releaseGate) => {
+    let child;
+    try {
+      child = spawn(process.execPath, [path.join(__dirname, '../scripts/build-sale-watch-probable.js'), SALE_WATCH_PROBABLE_DB_PATH, SALE_WATCH_LEDGER_PATH, SALE_WATCH_DISCOVERY_PATH], {
+        cwd: path.join(__dirname, '..'), stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      probableProjectionBuild = null;
+      releaseGate();
+      console.warn(`[Sale Watch] ${reason} probable projection spawn failed: ${err.message}`);
+      return;
+    }
+    probableProjectionBuild = child;
+    let stdout = '', stderr = '';
+    child.stdout.on('data', chunk => { if (stdout.length < 65536) stdout += chunk; });
+    child.stderr.on('data', chunk => { if (stderr.length < 65536) stderr += chunk; });
+    const done = (code, errMsg = null) => {
+      probableProjectionBuild = null;
+      releaseGate();
+      if (errMsg) console.warn(`[Sale Watch] ${reason} probable projection error: ${errMsg}`);
+      else if (code === 0) console.log(`[Sale Watch] ${reason} indexed probable projection: ${stdout.trim()}`);
+      else console.warn(`[Sale Watch] ${reason} probable projection failed (exit ${code}): ${stderr.trim()}`);
+      if (probableProjectionQueued) { probableProjectionQueued = false; buildProbableProjection('queued'); }
+    };
+    let settled = false;
+    child.once('error', err => { if (!settled) { settled = true; done(null, err.message); } });
+    child.once('exit', code => { if (!settled) { settled = true; done(code); } });
+  }).catch((err) => {
     probableProjectionBuild = null;
-    if (code === 0) console.log(`[Sale Watch] ${reason} indexed probable projection: ${stdout.trim()}`);
-    else console.warn(`[Sale Watch] ${reason} probable projection failed (exit ${code}): ${stderr.trim()}`);
-    if (probableProjectionQueued) { probableProjectionQueued = false; buildProbableProjection('queued'); }
+    console.warn(`[Sale Watch] ${reason} probable projection gate error: ${err.message}`);
   });
   return true;
 }
@@ -5970,12 +5990,15 @@ async function serveDomainsPage(req, res) {
       effectiveSortDir = 'DESC';
     }
   } else if (stream && stream !== 'all') {
-    if (!knownStreams(db).has(stream)) {
-      return res.status(400).json({
-        error: 'unknown_stream',
-        stream,
-        known: Array.from(knownStreams(db)).sort(),
-      });
+    if (!isStaticStream(stream)) {
+      const streams = await knownStreamsAsync(db, DB_READ_WORKER_ENABLED ? (sql => dbReadQuery(sql, {}, 20_000, 'interactive')) : null);
+      if (!streams.has(stream)) {
+        return res.status(400).json({
+          error: 'unknown_stream',
+          stream,
+          known: Array.from(streams).sort(),
+        });
+      }
     }
     conditions.push('stream = @stream');
     params.stream = stream;
@@ -6790,21 +6813,10 @@ async function serveDomainsPage(req, res) {
     if (!res.headersSent) res.status(500).json({ error: String((err && err.message) || err) });
   });
 
-  // Heavy virtual-stream page queries that materialize + temp-sort a huge set freeze the
-  // synchronous event loop for their whole duration (expiring non-fast sorts ~6-17s; expired
-  // alt-column sorts ~1.4-2.5s over the 700k firehose). Run those off-main so one user's sort
-  // can't hang every other request. The indexed fast defaults (expiring_at ASC fast-path,
-  // expired drop_date) stay synchronous — they're already ~tens of ms and the worker IPC +
-  // row clone would only add latency. Same SQL either way → byte-identical results.
-  const offloadHeavyRead = DB_READ_WORKER_ENABLED && (
-    isVirtualExpiring ||
-    (isVirtualExpired && sortBy !== 'drop_date') ||
-    // The All predicate deliberately combines active-auction liveness with the
-    // non-auction catalog. Alternative sorts can require a large temp sort when
-    // SQLite cannot preserve both sides' order. Keep that work off the HTTP loop;
-    // the default discovered-at walk remains on-main because it is indexed/bounded.
-    isAllView
-  );
+  // Offload all catalog page SQL reads to the dedicated off-main read worker
+  // whenever enabled so cold disk pages or heavy sorts never stall the HTTP
+  // event loop or block /api/health.
+  const offloadHeavyRead = DB_READ_WORKER_ENABLED;
   const serveRows = (sql) => {
     if (offloadHeavyRead) {
       dbReadQuery(sql, params, 30_000, 'domains-page')
@@ -6856,19 +6868,19 @@ async function serveDomainsPage(req, res) {
     // the (small) set of base_names registered in the ccTLD, then sort the matched auction
     // rows. No 60k window, no per-row cache probe — ~30x faster and EXACT.
     if (cctldDriveTlds && !forcedIdxHint && !dedupeResults) {
-      return finish(db.prepare(`
+      serveRows(`
         SELECT domains.*${takenInProjection}, ${expiringAtSql()} AS expiring_at
         FROM domains INDEXED BY idx_base_name ${cctldDriveWhere}
         ORDER BY ${orderClause}
         LIMIT ${limitNum} OFFSET ${offset}
-      `).all(params));
+      `);
+      return;
     }
     if (takenInWhere) {
       // Bound the takenIn scan: take the newest TAKENIN_SCAN_CAP base rows, THEN apply the
       // takenIn EXISTS. A sparse TLD can no longer walk the whole table (which froze the
-      // single-threaded server and 502'd everything, agents included). Already bounded/fast,
-      // so kept synchronous.
-      return finish(db.prepare(`
+      // single-threaded server and 502'd everything, agents included).
+      serveRows(`
         SELECT * FROM (
           SELECT domains.*${takenInProjection}, ${expiringAtSql()} AS expiring_at
           FROM domains ${forcedIdxHint} ${where}
@@ -6877,7 +6889,8 @@ async function serveDomainsPage(req, res) {
         ) WHERE ${takenInWhere}
         ORDER BY ${orderClause}
         LIMIT ${limitNum} OFFSET ${offset}
-      `).all(params));
+      `);
+      return;
     }
     const plainSql = `
         SELECT domains.*${takenInProjection}, ${expiringAtSql()} AS expiring_at
@@ -6916,10 +6929,12 @@ async function serveDomainsPage(req, res) {
 }
 
 // ── AgentForge app-owned APIs ────────────────────────────────────────────────
-app.get('/api/streams', (_req, res) => {
+app.get('/api/streams', async (_req, res) => {
   try {
-    const counts = streamCounts(db);
-    const streams = Array.from(knownStreams(db)).sort().map(stream => ({
+    const reader = DB_READ_WORKER_ENABLED ? (sql => dbReadQuery(sql, {}, 20_000, 'interactive')) : null;
+    const counts = await streamCountsAsync(db, reader);
+    const known = await knownStreamsAsync(db, reader);
+    const streams = Array.from(known).sort().map(stream => ({
       stream,
       total: counts.get(stream) || 0,
     }));
@@ -10044,7 +10059,7 @@ registerUniverseThemeRoutes(app, universeThemeEngine);
 // thread, so nothing here holds this process's main thread. The builder checks
 // every 10 minutes and rebuilds whenever a new day's tape has landed.
 const emergentKeywordsModule = require('./emergent-keywords');
-const emergentKeywords = emergentKeywordsModule.createEmergentKeywords({ universeDir: universeLane.directory, log: console });
+const emergentKeywords = emergentKeywordsModule.createEmergentKeywords({ universeDir: universeLane.directory, log: console, gate: heavyJobGate });
 emergentKeywordsModule.registerEmergentKeywordRoutes(app, emergentKeywords);
 if (process.env.DOMAINSCOUT_EMERGENT_KEYWORDS_ENABLED !== '0' && process.env.NODE_ENV !== 'test') emergentKeywords.start();
 
@@ -11439,8 +11454,28 @@ app.listen(PORT, () => {
     const result = startScrapeWorker('startup-empty-db', { includeCZDS: false });
     if (!result.ok) console.log(`[Startup] Initial scrape skipped — ${result.message}`);
   }
-  setTimeout(() => {
-    if (!BACKGROUND_BULK_REFRESH_ENABLED) return;
+  // Defer startup venue refreshes whenever a memory-heavy job (such as the
+  // GoDaddy inventory refresh or Sale Watch scan) owns heavyJobGate so boot
+  // workers cannot stack past the container memory limit.
+  const scheduleStartupRefreshWhenGateFree = (label, delayMs, runFn, maxAttempts = 15) => {
+    let attempts = 0;
+    const attempt = () => {
+      if (!BACKGROUND_BULK_REFRESH_ENABLED) return;
+      const activeHeavy = heavyJobGate.current();
+      if (activeHeavy && attempts < maxAttempts) {
+        attempts += 1;
+        console.log(`[Startup] Deferring ${label} refresh while heavy job "${activeHeavy.name}" is active (retry ${attempts}/${maxAttempts} in 60s)`);
+        const retry = setTimeout(attempt, 60_000);
+        retry.unref?.();
+        return;
+      }
+      runFn();
+    };
+    const timer = setTimeout(attempt, delayMs);
+    timer.unref?.();
+  };
+
+  scheduleStartupRefreshWhenGateFree('namecheap/dynadot', 15_000, () => {
     const health = namecheapInventoryHealth();
     if (!health.current) {
       const result = startScrapeWorker('namecheap-startup-current-inventory', { namecheapOnly: true });
@@ -11450,9 +11485,8 @@ app.listen(PORT, () => {
       const result = startScrapeWorker('dynadot-startup-current-inventory', { dynadotOnly: true });
       if (!result.ok) console.log(`[Dynadot] Startup refresh skipped — ${result.message}`);
     }
-  }, 3_000);
-  setTimeout(() => {
-    if (!BACKGROUND_BULK_REFRESH_ENABLED) return;
+  });
+  scheduleStartupRefreshWhenGateFree('pending-delete/dropcatch', 30_000, () => {
     if (!largeProviderSnapshotHealth('pending-delete-drops').current) {
       const result = startScrapeWorker('pending-delete-startup-current-inventory', { pendingDeleteOnly: true });
       if (!result.ok) console.log(`[PendingDeleteFeed] Startup refresh skipped — ${result.message}`);
@@ -11461,7 +11495,7 @@ app.listen(PORT, () => {
       const result = startScrapeWorker('dropcatch-startup-current-inventory', { dropcatchOnly: true });
       if (!result.ok) console.log(`[DropCatch] Startup refresh skipped — ${result.message}`);
     }
-  }, 20_000);
+  });
 
   // Pre-warm the off-main GoDaddy worker before the desktop declares itself ready.
   // The cache is hundreds of MB on production laptops, so a cold first-view parse can

@@ -377,13 +377,14 @@ function createRegistryDropWatch({
   }
 
   let coveragePublishedAt = 0;
-  function publishCoverage({ force = false, zoneHealth = null } = {}) {
+  function publishCoverage({ force = false, zoneHealth = null, allowSyncHealth = true } = {}) {
     if (!dropUniverse || !zones.length) return null;
     const nowMs = now();
     if (!force && nowMs - coveragePublishedAt < 5 * 60000) return null;
+    const resolvedHealth = zoneHealth || (allowSyncHealth ? computeHealth() : healthCache?.value);
+    if (!resolvedHealth) return null;
     coveragePublishedAt = nowMs;
     const today = iso(nowMs).slice(0, 10);
-    const resolvedHealth = zoneHealth || computeHealth();
     const starts = [];
     for (const tld of zones) {
       const first = db.prepare('SELECT MIN(day) AS day FROM registry_drop_watch_files WHERE tld = ?').get(tld)?.day;
@@ -641,7 +642,7 @@ function createRegistryDropWatch({
       zoneHealth = typeof readQuery === 'function' ? await computeHealthAsync() : computeHealth();
       healthCache = { at: now(), value: zoneHealth };
     } catch (_) {}
-    try { publishCoverage({ zoneHealth }); }
+    try { publishCoverage({ zoneHealth, allowSyncHealth: typeof readQuery !== 'function' }); }
     catch (error) { log.error?.(`[DropWatch] coverage could not be published: ${error.message}`); }
     return results;
   }

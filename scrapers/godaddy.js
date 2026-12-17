@@ -465,11 +465,31 @@ function parseListing(item, stream, source, sourceFeed) {
 async function scrapeGoDaddy() {
   console.log('[GoDaddy] Downloading auction + closeout inventories...');
 
+  // Parse the JSON closeout archive FIRST while the auction map is empty, so
+  // the raw decompressed buffer, UTF-8 string, and JSON parse tree (~1+ GB)
+  // are eligible for GC before streaming the ~800k-row auction CSV. Preserves
+  // identical precedence: closeout_listings.json.zip overrides any BuyNow row
+  // from the auction file, and within each file the last listing of a domain wins.
+  const closeoutFilename = 'closeout_listings.json.zip';
+  const closeoutFromFile = new Map();
+  let closeoutEvidence;
+  try {
+    closeoutEvidence = await forEachInventoryItem(closeoutFilename, (item) => {
+      const parsed = parseListing(item, 'godaddy-closeout', 'GoDaddy Closeout', closeoutFilename);
+      if (!parsed) return;
+      parsed.bid_count = 0;
+      closeoutFromFile.set(parsed.domain, parsed);
+    });
+  } catch (err) {
+    console.warn(`[GoDaddy] closeout: ${closeoutFilename} unavailable (${err.response?.status || err.message})`);
+    throw err;
+  }
+
   // One file at a time, each listing reduced to its stored shape as it is
   // read; the last listing of a domain wins, at its first position (the
   // order a Map built from the listings in file order gives). Nothing raw survives its own file.
   const auctions = new Map();
-  const closeouts = new Map();
+  const auctionCloseouts = new Map();
 
   // Prefer the official CSV. It represents the same hourly biddable inventory but
   // is far smaller when expanded, so ingestion does not depend on V8's maximum JSON
@@ -479,7 +499,7 @@ async function scrapeGoDaddy() {
   let lastErr = null;
   for (const filename of ['expiring_service_auctions.csv.zip', 'all_biddable_auctions.json.zip']) {
     auctions.clear();
-    closeouts.clear();
+    auctionCloseouts.clear();
     try {
       auctionEvidence = await forEachInventoryItem(filename, (item) => {
         const auctionType = String(firstValue(item, ['auctionType', 'auctiontype']) || '').toLowerCase();
@@ -491,7 +511,11 @@ async function scrapeGoDaddy() {
           filename
         );
         if (!parsed) return;
-        (isCloseout ? closeouts : auctions).set(parsed.domain, parsed);
+        if (isCloseout) {
+          if (!closeoutFromFile.has(parsed.domain)) auctionCloseouts.set(parsed.domain, parsed);
+        } else {
+          auctions.set(parsed.domain, parsed);
+        }
       });
       auctionFilename = filename;
       break;
@@ -502,25 +526,13 @@ async function scrapeGoDaddy() {
   }
   if (!auctionFilename) throw lastErr || new Error('No auction inventory file available');
 
-  const closeoutFilename = 'closeout_listings.json.zip';
-  let closeoutEvidence;
-  try {
-    closeoutEvidence = await forEachInventoryItem(closeoutFilename, (item) => {
-      const parsed = parseListing(item, 'godaddy-closeout', 'GoDaddy Closeout', closeoutFilename);
-      if (!parsed) return;
-      parsed.bid_count = 0;
-      closeouts.set(parsed.domain, parsed);
-    });
-  } catch (err) {
-    console.warn(`[GoDaddy] closeout: ${closeoutFilename} unavailable (${err.response?.status || err.message})`);
-    throw err;
-  }
+  const closeoutTotal = auctionCloseouts.size + closeoutFromFile.size;
+  console.log(`[GoDaddy] ${auctions.size} auctions (${auctionFilename}) + ${closeoutTotal} closeouts (${closeoutFilename}) = ${auctions.size + closeoutTotal} total`);
 
-  console.log(`[GoDaddy] ${auctions.size} auctions (${auctionFilename}) + ${closeouts.size} closeouts (${closeoutFilename}) = ${auctions.size + closeouts.size} total`);
-
-  const domains = [...auctions.values(), ...closeouts.values()];
+  const domains = [...auctions.values(), ...auctionCloseouts.values(), ...closeoutFromFile.values()];
   auctions.clear();
-  closeouts.clear();
+  auctionCloseouts.clear();
+  closeoutFromFile.clear();
   Object.defineProperty(domains, 'snapshotEvidence', {
     value: {
       auction: auctionEvidence,

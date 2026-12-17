@@ -661,6 +661,7 @@ function requestError(message, statusCode = 400) {
 function createEmergentKeywords(options = {}) {
   const universeDir = options.universeDir;
   const log = options.log || console;
+  const gate = options.gate || null;
   const recheckMs = options.recheckMs || 10 * 60_000;
   let building = null;
   let lastBuild = null;
@@ -701,22 +702,31 @@ function createEmergentKeywords(options = {}) {
 
   function runBuild() {
     if (building) return building;
-    building = new Promise(resolve => {
-      const startedAt = new Date().toISOString();
-      const emergentHeapMb = Math.max(512, parseInt(process.env.DOMAINSCOUT_EMERGENT_KEYWORDS_HEAP_MB || '2560', 10) || 2560);
-      const child = child_process.fork(__filename, ['--build', universeDir], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'], execArgv: [`--max-old-space-size=${emergentHeapMb}`] });
-      let result = null;
-      child.on('message', message => { result = message; });
-      child.on('error', error => { result = { ok: false, error: error.message }; });
-      child.on('exit', code => {
-        const outcome = result || { ok: false, error: `build exited with code ${code}` };
-        lastBuild = { startedAt, finishedAt: new Date().toISOString(), ...outcome };
-        lastError = outcome.ok ? null : outcome.error;
-        if (!outcome.ok) log.error(`[EmergentKeywords] build failed: ${outcome.error}`);
+    building = (async () => {
+      const release = gate && typeof gate.wait === 'function'
+        ? await gate.wait('emergent-keywords-build')
+        : null;
+      try {
+        return await new Promise(resolve => {
+          const startedAt = new Date().toISOString();
+          const emergentHeapMb = Math.max(512, parseInt(process.env.DOMAINSCOUT_EMERGENT_KEYWORDS_HEAP_MB || '2560', 10) || 2560);
+          const child = child_process.fork(__filename, ['--build', universeDir], { stdio: ['ignore', 'inherit', 'inherit', 'ipc'], execArgv: [`--max-old-space-size=${emergentHeapMb}`] });
+          let result = null;
+          child.on('message', message => { result = message; });
+          child.on('error', error => { result = { ok: false, error: error.message }; });
+          child.on('exit', code => {
+            const outcome = result || { ok: false, error: `build exited with code ${code}` };
+            lastBuild = { startedAt, finishedAt: new Date().toISOString(), ...outcome };
+            lastError = outcome.ok ? null : outcome.error;
+            if (!outcome.ok) log.error(`[EmergentKeywords] build failed: ${outcome.error}`);
+            resolve(outcome);
+          });
+        });
+      } finally {
+        if (release) release();
         building = null;
-        resolve(outcome);
-      });
-    });
+      }
+    })();
     return building;
   }
 
