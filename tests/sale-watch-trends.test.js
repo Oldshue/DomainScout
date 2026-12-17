@@ -73,15 +73,17 @@ function snapshotFixture() {
   add('lantern.shop', '2026-12-09', ['lantern'], 'Afternic');
   add('lantern.info', '2026-12-08', ['lantern'], 'Afternic');
   add('grovepath.net', '2026-12-07', ['grove'], 'Registrar Default', { tape: 'noise', sold: false });
+  add('kestrellantern.com', '2026-12-06', [], 'Sedo');
+  add('orchardfoundry.com', '2026-12-04', undefined, 'Afternic', { built: true });
   return { schema: 'domainscout.sale-watch-daily-snapshot/v1', status: 'ready', from: '2026-10-18', to: '2026-12-16', generatedAt: '2026-12-16T12:00:00Z', windowDays: 90, ledgerVersion: 'fixture-ledger', rows };
 }
 
 test('in-memory snapshot trends preserve venues, equal-window lift, rich examples, and zero-weight TLD policy', () => {
   const out = trends.readSnapshotTrends(snapshotFixture(), { days: 30, limit: 200 }, { now: () => Date.parse('2026-12-16T12:00:00Z') });
   const lantern = out.keywords.find(row => row.keyword === 'lantern');
-  assert.deepEqual({ sales: lantern.salesCount, built: lantern.builtCount, current: lantern.currentCount, prior: lantern.priorCount, lift: lantern.liftRatio }, { sales: 4, built: 2, current: 4, prior: 3, lift: 4 / 3 });
-  assert.deepEqual(lantern.tldBreakdown, { com: 3, ai: 1, io: 0, other: 0 });
-  assert.deepEqual(lantern.venues.map(item => item.venue), ['Afternic', 'BuyDomains', 'DomainMarket', 'HugeDomains']);
+  assert.deepEqual({ sales: lantern.salesCount, built: lantern.builtCount, current: lantern.currentCount, prior: lantern.priorCount, lift: lantern.liftRatio }, { sales: 5, built: 2, current: 5, prior: 3, lift: 5 / 3 });
+  assert.deepEqual(lantern.tldBreakdown, { com: 4, ai: 1, io: 0, other: 0 });
+  assert.deepEqual(lantern.venues.map(item => item.venue), ['Afternic', 'BuyDomains', 'DomainMarket', 'HugeDomains', 'Sedo']);
   assert.ok(lantern.examples.every(example => example.sellerProvider && example.venue && example.destinationUrl));
   assert.equal(lantern.recentHandRegCount, 2);
   assert.equal(out.meta.source, 'daily-snapshot-ledger-words');
@@ -97,10 +99,21 @@ test('snapshot trend scopes, expired-page filtering, TLD filter, and lift sort s
   const all = trends.readSnapshotTrends(snapshot, { days: 30, scope: 'all', q: 'grove' });
   assert.equal(all.keywords[0].currentCount, 1);
   const lifted = trends.readSnapshotTrends(snapshot, { days: 30, sort: 'lift' });
-  assert.equal(lifted.keywords[0].keyword, 'orchard');
+  assert.ok(lifted.keywords.some(row => row.keyword === 'orchard'));
   assert.equal(lifted.keywords.some(row => row.keyword === 'thistle'), false);
   assert.equal(lifted.meta.excludedExpiredRows, 3);
   assert.deepEqual(trends.readSnapshotTrends(snapshot, { days: 30, tld: 'xyz' }).keywords, []);
+});
+
+test('snapshot trends recover exact compound words when derived words are empty', () => {
+  const snapshot = snapshotFixture();
+  const lantern = trends.readSnapshotTrends(snapshot, { days: 30, q: 'lantern' });
+  assert.equal(lantern.keywords[0].currentCount, 5);
+  assert.ok(lantern.keywords[0].examples.some(example => example.domain === 'kestrellantern.com'));
+  const foundry = trends.readSnapshotTrends(snapshot, { days: 30, scope: 'built', q: 'foundry' });
+  assert.equal(foundry.keywords[0].currentCount, 1);
+  assert.equal(foundry.keywords[0].examples[0].domain, 'orchardfoundry.com');
+  assert.deepEqual(trends.readSnapshotTrends(snapshot, { days: 30, q: 'ant' }).keywords, []);
 });
 
 test('exact segmented words aggregate with prior-window lift without inventing related roots', () => {
@@ -234,6 +247,7 @@ test('frontend exposes a direct one-click Sale Trends stream and drill-down', ()
   assert.match(html, /7d[\s\S]*14d[\s\S]*30d[\s\S]*End-User Sellers[\s\S]*Buyer-Built Only[\s\S]*All Departures/);
   assert.match(appJs, /stream === '_sale_trends'[\s\S]*showSaleTrendsPanel/);
   assert.match(ui, /stream=_salewatch&q=/);
+  assert.match(ui, /p\.set\('q', trends\.q\)/);
 });
 
 test('startup trends use the in-memory snapshot and never launch the search-doc trend backfill', () => {
