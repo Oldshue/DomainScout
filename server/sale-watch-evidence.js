@@ -107,6 +107,17 @@ const SPACESHIP_REGISTRAR = /spaceship/i;
 // is NOT one (customers' own names and DropCatch wins sit there).
 const INVENTORY_SELLERS = Object.freeze([
   { provider: 'HugeDomains', origin: /^(?:nsg\d*\.namebrightdns\.com|(?:[a-z0-9-]+\.)*hugedomainsdns\.com)$/, house: /namebright|turn ?commerce|drop ?catch|huge ?domains/i },
+  // BuyDomains is Newfold inventory. Production records use the operating
+  // brands below rather than one stable registrar label, so all Newfold house
+  // labels are retained as the seller account and an outside registrar is the
+  // transfer-out signal.
+  { provider: 'BuyDomains', origin: /^(?:[a-z0-9-]+\.)*(?:buydomains\.com|this-domain-for-sale\.com)$/, house: /buy ?domains|newfold|network solutions|register\.com|web\.com|domain\.com|\bname\.com\b/i },
+  // DomainMarket stock has historically sat in its GoDaddy/Wild West and
+  // Network Solutions house accounts. These broad registrar labels are used
+  // only negatively (they suppress an account-exit inference); a transfer to a
+  // registrar outside the family is the positive signal.
+  { provider: 'DomainMarket', origin: /^(?:[a-z0-9-]+\.)*domain-is-4-sale-at-domainmarket\.com$/, house: /domain ?market|godaddy|wild west domains|network solutions/i },
+  { provider: 'GoDaddy NameFind', origin: /^(?:[a-z0-9-]+\.)*namefind\.com$/, house: /namefind|godaddy|wild west domains/i },
 ]);
 // Single source of truth for "is this destination a static marketplace,
 // parking or investor platform" -- the exact same table (and matcher shape)

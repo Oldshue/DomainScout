@@ -259,6 +259,8 @@ const SELLER_NAMESERVERS = Object.freeze([
   { provider: 'Atom / Squadhelp', nameserver: 'ns4.squadhelp.com' },
   { provider: 'BrandBucket', nameserver: 'ns1.brandbucket.com' },
   { provider: 'BrandBucket', nameserver: 'ns2.brandbucket.com' },
+  { provider: 'BrandPa', nameserver: 'brandpa.com' },
+  { provider: 'Namerific', nameserver: 'namerific.com' },
   { provider: 'Nameshift', nameserver: 'ns1.nameshift.com' },
   { provider: 'Nameshift', nameserver: 'ns2.nameshift.com' },
   { provider: 'Bodis', nameserver: 'ns1.bodis.com' },
@@ -282,6 +284,7 @@ const SELLER_NAMESERVERS = Object.freeze([
   { provider: 'HugeDomains / NameBright internal', nameserver: 'ns4.namebrightdns.com' },
   { provider: 'BuyDomains', nameserver: 'ns.buydomains.com' },
   { provider: 'BuyDomains', nameserver: 'this-domain-for-sale.com' },
+  { provider: 'GoDaddy / Afternic', nameserver: 'verify-domain.com' },
   { provider: 'PerfectDomain', nameserver: 'perfectdomain.com' },
   { provider: 'Juming', nameserver: 'juming.com' },
   // Sale inventory seen as the largest uncataloged nameserver destinations in
@@ -291,6 +294,14 @@ const SELLER_NAMESERVERS = Object.freeze([
   { provider: 'GoDaddy NameFind', nameserver: 'namefind.com' },
   { provider: 'DomainMarket', nameserver: 'domain-is-4-sale-at-domainmarket.com' },
   { provider: 'Saw.com', nameserver: 'sawsells.com' },
+  { provider: 'DomainAgents', nameserver: 'domainagents.com' },
+  { provider: 'Alter.com', nameserver: 'alter.com' },
+  { provider: 'Uniregistry Market', nameserver: 'uniregistrymarket.link' },
+  // sav.com is also a registrar-default suffix. sale-watch-dns therefore
+  // derives exact-host patterns for these two marketplace hosts instead of
+  // broadening the seller class to every *.sav.com delegation.
+  { provider: 'Sav.com', nameserver: 'ns1.sav.com' },
+  { provider: 'Sav.com', nameserver: 'ns2.sav.com' },
   { provider: 'Nameify', nameserver: 'nameify.com' },
   { provider: 'NameAgents', nameserver: 'nameagents.com' },
   { provider: 'DNX', nameserver: 'dnx.com' },
@@ -307,7 +318,6 @@ const SELLER_NAMESERVERS = Object.freeze([
 
 const PARKING_NAMESERVERS = Object.freeze([
   { provider: 'Above.com', nameserver: 'above.com' },
-  { provider: 'Uniregistry Market', nameserver: 'uniregistrymarket.link' },
   { provider: 'ParkLogic', nameserver: 'parklogic.com' },
   { provider: 'SmartName', nameserver: 'smartname.com' },
   { provider: 'Dynadot Parking', nameserver: 'park1.dynadot.com' },
@@ -318,8 +328,6 @@ const PARKING_NAMESERVERS = Object.freeze([
   { provider: 'Epik', nameserver: 'epik.com' },
   { provider: 'Undeveloped', nameserver: 'ns1.undeveloped.com' },
   { provider: 'Undeveloped', nameserver: 'ns2.undeveloped.com' },
-  { provider: 'Sav.com', nameserver: 'ns1.sav.com' },
-  { provider: 'Sav.com', nameserver: 'ns2.sav.com' },
   { provider: 'Bodis', nameserver: 'ns1.bodis.com' },
   { provider: 'Bodis', nameserver: 'ns2.bodis.com' },
   { provider: 'Above.com', nameserver: 'abovedomains.com' },
@@ -673,13 +681,21 @@ function learnedPlatformDecision(hosts, { dailyCount = 0, trailingCount = 0 } = 
 // written with their rows classed 'other' (and so never selected as
 // departures). The ledger stage re-reads the stored tapes once for these alone
 // (server/sale-watch-ledger.js admitNewSellerOrigins). Bump `rule` when adding.
-const NEW_SELLER_ORIGINS = Object.freeze({ rule: 1, hosts: Object.freeze([
+const NEW_SELLER_ORIGINS = Object.freeze({ rule: 2, hosts: Object.freeze([
   Object.freeze({ suffix: 'hugedomainsdns.com', provider: 'HugeDomains' }),
   Object.freeze({ suffix: 'sedopark.net', provider: 'Sedo' }),
   Object.freeze({ suffix: '4.cn', provider: '4.cn' }),
   Object.freeze({ suffix: 'goldenname.com', provider: '4.cn' }),
   Object.freeze({ suffix: 'daaz.org', provider: 'Daaz' }),
   Object.freeze({ suffix: 'aftermarket.pl', provider: 'AfterMarket.pl' }),
+  Object.freeze({ suffix: 'brandpa.com', provider: 'BrandPa' }),
+  Object.freeze({ suffix: 'namerific.com', provider: 'Namerific' }),
+  Object.freeze({ suffix: 'verify-domain.com', provider: 'GoDaddy / Afternic' }),
+  Object.freeze({ suffix: 'domainagents.com', provider: 'DomainAgents' }),
+  Object.freeze({ suffix: 'alter.com', provider: 'Alter.com' }),
+  Object.freeze({ suffix: 'uniregistrymarket.link', provider: 'Uniregistry Market' }),
+  Object.freeze({ suffix: 'ns1.sav.com', provider: 'Sav.com' }),
+  Object.freeze({ suffix: 'ns2.sav.com', provider: 'Sav.com' }),
 ]) });
 
 module.exports = {

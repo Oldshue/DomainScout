@@ -39,57 +39,14 @@ function resolveSiteProbeTimeoutMs(raw = process.env[SITE_PROBE_TIMEOUT_ENV_VAR]
   return n;
 }
 
-// These are seller/lander delegations, not generic registrar nameservers. A
-// departure is a lead, never sale proof on its own.
-const SELLER_NAMESERVERS = Object.freeze([
-  { provider: 'Afternic', nameserver: 'ns1.afternic.com' },
-  { provider: 'Afternic', nameserver: 'ns2.afternic.com' },
-  { provider: 'Afternic', nameserver: 'ns3.afternic.com' },
-  { provider: 'Afternic', nameserver: 'ns4.afternic.com' },
-  { provider: 'Afternic', nameserver: 'ns5.afternic.com' },
-  { provider: 'Afternic', nameserver: 'ns6.afternic.com' },
-  { provider: 'Dan', nameserver: 'ns1.dan.com' },
-  { provider: 'Dan', nameserver: 'ns2.dan.com' },
-  { provider: 'Dan', nameserver: 'ns1.undeveloped.com' },
-  { provider: 'Dan', nameserver: 'ns2.undeveloped.com' },
-  { provider: 'Sedo', nameserver: 'ns1.sedoparking.com' },
-  { provider: 'Sedo', nameserver: 'ns2.sedoparking.com' },
-  { provider: 'Sedo', nameserver: 'sl1.sedo.com' },
-  { provider: 'Sedo', nameserver: 'sl2.sedo.com' },
-  { provider: 'Atom', nameserver: 'ns1.atom.com' },
-  { provider: 'Atom', nameserver: 'ns2.atom.com' },
-  { provider: 'Atom', nameserver: 'ns3.atom.com' },
-  { provider: 'Atom', nameserver: 'ns4.atom.com' },
-  { provider: 'Atom / Squadhelp', nameserver: 'ns1.squadhelp.com' },
-  { provider: 'Atom / Squadhelp', nameserver: 'ns2.squadhelp.com' },
-  { provider: 'Atom / Squadhelp', nameserver: 'ns3.squadhelp.com' },
-  { provider: 'Atom / Squadhelp', nameserver: 'ns4.squadhelp.com' },
-  { provider: 'BrandBucket', nameserver: 'ns1.brandbucket.com' },
-  { provider: 'BrandBucket', nameserver: 'ns2.brandbucket.com' },
-  { provider: 'Nameshift', nameserver: 'ns1.nameshift.com' },
-  { provider: 'Nameshift', nameserver: 'ns2.nameshift.com' },
-  { provider: 'Bodis', nameserver: 'ns1.bodis.com' },
-  { provider: 'Bodis', nameserver: 'ns2.bodis.com' },
-  { provider: 'ParkingCrew', nameserver: 'ns1.parkingcrew.net' },
-  { provider: 'ParkingCrew', nameserver: 'ns2.parkingcrew.net' },
-  { provider: 'Efty', nameserver: 'ns1.eftydns.com' },
-  { provider: 'Efty', nameserver: 'ns2.eftydns.com' },
-  { provider: 'HugeDomains / NameBright', nameserver: 'nsg1.namebrightdns.com' },
-  { provider: 'HugeDomains / NameBright', nameserver: 'nsg2.namebrightdns.com' },
-  { provider: 'HugeDomains / NameBright', nameserver: 'nsg3.namebrightdns.com' },
-  { provider: 'HugeDomains / NameBright', nameserver: 'nsg4.namebrightdns.com' },
-  { provider: 'HugeDomains', nameserver: 'hugedomainsdns.com' },
-  { provider: 'HugeDomains / NameBright internal', nameserver: 'ns1.namebrightdns.com' },
-  { provider: 'HugeDomains / NameBright internal', nameserver: 'ns2.namebrightdns.com' },
-  { provider: 'HugeDomains / NameBright internal', nameserver: 'ns3.namebrightdns.com' },
-  { provider: 'HugeDomains / NameBright internal', nameserver: 'ns4.namebrightdns.com' },
-  { provider: 'BuyDomains', nameserver: 'ns.buydomains.com' },
-  { provider: 'BuyDomains', nameserver: 'this-domain-for-sale.com' },
-]);
+// Seller/lander delegations come from the shared catalog. A departure remains
+// a lead rather than sale proof on its own, but discovery must enumerate every
+// cataloged seller instead of maintaining a smaller duplicate list here.
+const { SELLER_NAMESERVERS } = require('./nameserver-classes');
 
 const { SELLER_NS_PATTERNS, PARKING_NS_PATTERNS, hasParkingClassNameserver } = require('./sale-watch-dns');
 
-const PARKING_TEXT = /\b(?:domain is for sale|buy this domain|make an offer|afternic|sedo domain parking|dan\.com|squadhelp|atom premium domain|brandbucket|hugedomains|bodis|parkingcrew|efty)\b/i;
+const PARKING_TEXT = /\b(?:domain is for sale|buy this domain|make an offer|afternic|sedo domain parking|dan\.com|squadhelp|atom premium domain|brandbucket|brandpa|namerific|hugedomains|buydomains|domainmarket|saw\.com|uniregistry market|sav\.com|perfectdomain|domainagents|alter\.com|bodis|parkingcrew|efty)\b/i;
 const NON_BUYER_TEXT = /(?:\bparking page\b|\bdomain is parked\b|\bparked domain\b|\bfor sale\b|\bte koop\b|\bresources and information\b|\bdomain details page\b|\bexpired domain\b|\bdomain is expired\b|\byour domain is expired\b|\bhas expired\b|\bparked free\b|\bchecking your browser\b|\bthis domain\b.{0,20}\b(?:sale|available)\b|域名到期|域名续费提醒|forsale\.dynadot\.com)/i;
 const PLACEHOLDER_TEXT = /(?:\b(?:coming soon|opening soon|under construction|site is being built|redirecting)\b|^redirecting[.…]*$)/i;
 

@@ -4,7 +4,7 @@ const { SEARCH_VERSION } = require('./sale-watch-search');
 
 const SCHEMA = 'domainscout.sale-watch-trends/v1';
 const VALID_DAYS = new Set([7, 14, 30]);
-const VALID_SCOPES = new Set(['all', 'built']);
+const VALID_SCOPES = new Set(['sellers', 'built', 'all']);
 const VALID_SORTS = new Set(['score', 'count', 'built', 'lift']);
 const LOW_QUALITY_TLDS = new Set(['xyz', 'shop', 'info']);
 const TLD_WORDS = new Set([
@@ -33,8 +33,9 @@ function dayOffset(day, offset) {
 function normalizeQuery(raw = {}, ErrorCtor = QueryError) {
   const days = raw.days == null || raw.days === '' ? 30 : Number(raw.days);
   if (!VALID_DAYS.has(days)) throw new ErrorCtor('days must be 7, 14, or 30');
-  const scope = String(raw.scope || 'all').trim().toLowerCase();
-  if (!VALID_SCOPES.has(scope)) throw new ErrorCtor('scope must be all or built');
+  const requestedScope = String(raw.origin || raw.scope || 'sellers').trim().toLowerCase();
+  const scope = requestedScope === 'end-user' || requestedScope === 'seller' ? 'sellers' : requestedScope;
+  if (!VALID_SCOPES.has(scope)) throw new ErrorCtor('scope must be sellers, built, or all');
   const sort = String(raw.sort || 'score').trim().toLowerCase();
   if (!VALID_SORTS.has(sort)) throw new ErrorCtor('sort must be score, count, built, or lift');
   const tld = String(raw.tld || '').trim().toLowerCase().replace(/^\./, '');
@@ -58,8 +59,14 @@ function isBuilt(row) {
   return row.site_class === 'built' && Number(row.buyer_use) === 1;
 }
 
+function isEndUserSeller(row) {
+  return Number(row.seller_origin) === 1 || isBuilt(row);
+}
+
 function selectedCount(bucket, scope, period) {
-  return scope === 'built' ? bucket[`${period}Built`] : bucket[`${period}Sales`];
+  return scope === 'built' ? bucket[`${period}Built`]
+    : scope === 'all' ? bucket[`${period}Departures`]
+      : bucket[`${period}Sales`];
 }
 
 function liftFor(current, prior) {
@@ -71,6 +78,8 @@ function summaryMeta(db) {
   try {
     const exists = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(SUMMARY_TABLE);
     if (!exists) return null;
+    const columns = new Set(db.prepare(`PRAGMA table_info(${SUMMARY_TABLE})`).all().map(column => column.name));
+    if (!columns.has('current30_seller') || !columns.has('seller_examples')) return null;
     const row = db.prepare('SELECT value FROM sale_watch_meta WHERE key = ?').get(SUMMARY_META_KEY);
     return row ? JSON.parse(row.value) : { building: true };
   } catch (_) {
@@ -85,14 +94,16 @@ function readSummary(db, query, meta, now) {
   const priorSales = `prior${suffix}`;
   const currentBuilt = `current${suffix}_built`;
   const priorBuilt = `prior${suffix}_built`;
-  const countExpr = query.scope === 'built' ? `SUM(${currentBuilt})` : `SUM(${currentSales})`;
-  const priorExpr = query.scope === 'built' ? `SUM(${priorBuilt})` : `SUM(${priorSales})`;
+  const currentSeller = `current${suffix}_seller`;
+  const priorSeller = `prior${suffix}_seller`;
+  const countExpr = query.scope === 'built' ? `SUM(${currentBuilt})` : query.scope === 'all' ? `SUM(${currentSales})` : `SUM(${currentSeller})`;
+  const priorExpr = query.scope === 'built' ? `SUM(${priorBuilt})` : query.scope === 'all' ? `SUM(${priorSales})` : `SUM(${priorSeller})`;
   const orderExpr = query.sort === 'count' ? 'currentCount DESC'
     : query.sort === 'built' ? 'builtCount DESC'
       : query.sort === 'lift' ? '(priorCount = 0) DESC, (1.0 * currentCount / NULLIF(priorCount, 0)) DESC'
         : `(currentCount + builtCount * 1.5 + CASE WHEN priorCount = 0 THEN MIN(currentCount, 4) * 1.25 ELSE MAX(0, MIN(4, 1.0 * currentCount / priorCount - 1)) * 1.25 END) DESC`;
   const rows = db.prepare(`SELECT keyword,
-      SUM(${currentSales}) salesCount, SUM(${currentBuilt}) builtCount,
+      SUM(${currentSeller}) salesCount, SUM(${currentSales}) departureCount, SUM(${currentBuilt}) builtCount,
       ${countExpr} currentCount, ${priorExpr} priorCount
     FROM ${SUMMARY_TABLE}
     WHERE generation = @generation AND (@tld = '' OR tld = @tld)
@@ -108,6 +119,7 @@ function readSummary(db, query, meta, now) {
       keyword: row.keyword,
       score: Math.round((row.currentCount + row.builtCount * 1.5 + liftBoost * 1.25) * 100) / 100,
       salesCount: row.salesCount,
+      departureCount: row.departureCount,
       builtCount: row.builtCount,
       currentCount: row.currentCount,
       priorCount: row.priorCount,
@@ -126,7 +138,9 @@ function readSummary(db, query, meta, now) {
   const selected = keywords;
   if (selected.length) {
     const placeholders = selected.map(() => '?').join(',');
-    const detail = db.prepare(`SELECT keyword, tld, ${query.scope === 'built' ? currentBuilt : currentSales} n, examples, built_examples
+    const detailCount = query.scope === 'built' ? currentBuilt : query.scope === 'all' ? currentSales : currentSeller;
+    const detailExamples = query.scope === 'built' ? 'built_examples' : query.scope === 'all' ? 'examples' : 'seller_examples';
+    const detail = db.prepare(`SELECT keyword, tld, ${detailCount} n, examples, built_examples, seller_examples
       FROM ${SUMMARY_TABLE} WHERE generation = ? AND keyword IN (${placeholders}) AND (? = '' OR tld = ?)`)
       .all(meta.generation, ...selected.map(row => row.keyword), query.tld, query.tld);
     const byKeyword = new Map(selected.map(row => [row.keyword, row]));
@@ -135,7 +149,7 @@ function readSummary(db, query, meta, now) {
       const tldKey = Object.hasOwn(row.tldBreakdown, part.tld) ? part.tld : 'other';
       row.tldBreakdown[tldKey] += Number(part.n || 0);
       let examples = [];
-      try { examples = JSON.parse(query.scope === 'built' ? part.built_examples : part.examples) || []; } catch (_) { /* empty */ }
+      try { examples = JSON.parse(part[detailExamples]) || []; } catch (_) { /* empty */ }
       row.examples.push(...examples.filter(example => example.day >= meta.windows[suffix].current.from));
     }
     for (const row of selected) row.examples = row.examples.sort((a, b) => b.day.localeCompare(a.day) || a.domain.localeCompare(b.domain)).slice(0, 5);
@@ -180,7 +194,7 @@ function readSaleWatchTrends(db, rawQuery = {}, { now = Date.now } = {}) {
   if (cached && now() - cached.at < CACHE_TTL_MS) return cached.value;
 
   const rows = db.prepare(`SELECT domain, label_words, report_day, tld, site_class, buyer_use,
-      destination_url, destination_title, junk, kit, expiry_origin
+      destination_url, destination_title, junk, kit, expiry_origin, seller_origin, seller_provider
     FROM sale_watch_search_docs
     WHERE search_version = @version AND report_day BETWEEN @from AND @to
       AND (@tld = '' OR tld = @tld)
@@ -202,21 +216,24 @@ function readSaleWatchTrends(db, rawQuery = {}, { now = Date.now } = {}) {
     if (current) indexedRowsInWindow += 1;
     if (LOW_QUALITY_TLDS.has(row.tld) || Number(row.junk) !== 0 || Number(row.kit) !== 0 || Number(row.expiry_origin) !== 0) continue;
     const built = isBuilt(row);
+    const sellerSale = isEndUserSeller(row);
     const words = [...new Set(String(row.label_words || '').split(/\s+/).filter(word => keepWord(word, row.tld)))];
     for (const keyword of words) {
       let bucket = buckets.get(keyword);
       if (!bucket) {
-        bucket = { keyword, currentSales: 0, priorSales: 0, currentBuilt: 0, priorBuilt: 0, salesTlds: new Map(), builtTlds: new Map(), examples: [] };
+        bucket = { keyword, currentSales: 0, priorSales: 0, currentDepartures: 0, priorDepartures: 0, currentBuilt: 0, priorBuilt: 0, salesTlds: new Map(), departureTlds: new Map(), builtTlds: new Map(), examples: [] };
         buckets.set(keyword, bucket);
       }
       const period = current ? 'current' : 'prior';
-      bucket[`${period}Sales`] += 1;
+      bucket[`${period}Departures`] += 1;
+      if (sellerSale) bucket[`${period}Sales`] += 1;
       if (built) bucket[`${period}Built`] += 1;
       if (current) {
         const tldKey = row.tld || 'other';
-        bucket.salesTlds.set(tldKey, (bucket.salesTlds.get(tldKey) || 0) + 1);
+        bucket.departureTlds.set(tldKey, (bucket.departureTlds.get(tldKey) || 0) + 1);
+        if (sellerSale) bucket.salesTlds.set(tldKey, (bucket.salesTlds.get(tldKey) || 0) + 1);
         if (built) bucket.builtTlds.set(tldKey, (bucket.builtTlds.get(tldKey) || 0) + 1);
-        if ((query.scope === 'all' || built) && bucket.examples.length < 5) bucket.examples.push({
+        if ((query.scope === 'all' || (query.scope === 'built' ? built : sellerSale)) && bucket.examples.length < 5) bucket.examples.push({
           domain: row.domain,
           day: row.report_day,
           tld: row.tld,
@@ -224,6 +241,7 @@ function readSaleWatchTrends(db, rawQuery = {}, { now = Date.now } = {}) {
           built,
           destinationUrl: /^https?:\/\//i.test(String(row.destination_url || '')) ? row.destination_url : `https://${row.domain}/`,
           destinationTitle: row.destination_title || null,
+          seller: row.seller_provider || (built ? 'Buyer-Built' : null),
         });
       }
     }
@@ -239,11 +257,13 @@ function readSaleWatchTrends(db, rawQuery = {}, { now = Date.now } = {}) {
     const liftBoost = priorCount === 0 ? Math.min(currentCount, 4) : Math.max(0, Math.min(4, liftRatio - 1));
     const score = Math.round((currentCount + bucket.currentBuilt * 1.5 + liftBoost * 1.25) * 100) / 100;
     const tldBreakdown = { com: 0, ai: 0, io: 0, other: 0 };
-    for (const [tld, count] of (query.scope === 'built' ? bucket.builtTlds : bucket.salesTlds)) tldBreakdown[Object.hasOwn(tldBreakdown, tld) ? tld : 'other'] += count;
+    const selectedTlds = query.scope === 'built' ? bucket.builtTlds : query.scope === 'all' ? bucket.departureTlds : bucket.salesTlds;
+    for (const [tld, count] of selectedTlds) tldBreakdown[Object.hasOwn(tldBreakdown, tld) ? tld : 'other'] += count;
     keywords.push({
       keyword: bucket.keyword,
       score,
       salesCount: bucket.currentSales,
+      departureCount: bucket.currentDepartures,
       builtCount: bucket.currentBuilt,
       currentCount,
       priorCount,
@@ -307,9 +327,19 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
     current7 INTEGER, prior7 INTEGER, current7_built INTEGER, prior7_built INTEGER,
     current14 INTEGER, prior14 INTEGER, current14_built INTEGER, prior14_built INTEGER,
     current30 INTEGER, prior30 INTEGER, current30_built INTEGER, prior30_built INTEGER,
-    examples TEXT, built_examples TEXT,
+    current7_seller INTEGER, prior7_seller INTEGER,
+    current14_seller INTEGER, prior14_seller INTEGER,
+    current30_seller INTEGER, prior30_seller INTEGER,
+    examples TEXT, built_examples TEXT, seller_examples TEXT,
     PRIMARY KEY (generation, keyword, tld)
   ) WITHOUT ROWID`);
+  const summaryColumns = new Set(db.prepare(`PRAGMA table_info(${SUMMARY_TABLE})`).all().map(column => column.name));
+  for (const [name, type] of [
+    ['current7_seller', 'INTEGER'], ['prior7_seller', 'INTEGER'],
+    ['current14_seller', 'INTEGER'], ['prior14_seller', 'INTEGER'],
+    ['current30_seller', 'INTEGER'], ['prior30_seller', 'INTEGER'],
+    ['seller_examples', 'TEXT'],
+  ]) if (!summaryColumns.has(name)) db.exec(`ALTER TABLE ${SUMMARY_TABLE} ADD COLUMN ${name} ${type}`);
   const revision = db.prepare('SELECT MAX(report_day) latestDay FROM sale_watch_search_docs').get();
   if (!revision.latestDay) return { indexed: 0, examined: 0, exhausted: false, summary: false };
   const latestDay = revision.latestDay;
@@ -318,7 +348,8 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
     FROM sale_watch_search_docs WHERE report_day BETWEEN @from AND @to`)
     .get({ from: priorFrom, to: latestDay });
   const select = db.prepare(`SELECT domain, name, label_words, site, theme, report_day, tld,
-      site_class, buyer_use, destination_url, destination_title, junk, kit, expiry_origin
+      site_class, buyer_use, destination_url, destination_title, junk, kit, expiry_origin,
+      seller_origin, seller_provider
     FROM sale_watch_search_docs INDEXED BY idx_sale_watch_search_docs_census
     WHERE report_day BETWEEN @from AND @to
       AND (report_day, domain) < (@day, @domain)
@@ -336,13 +367,18 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
       current7 INTEGER NOT NULL, prior7 INTEGER NOT NULL, current7_built INTEGER NOT NULL, prior7_built INTEGER NOT NULL,
       current14 INTEGER NOT NULL, prior14 INTEGER NOT NULL, current14_built INTEGER NOT NULL, prior14_built INTEGER NOT NULL,
       current30 INTEGER NOT NULL, prior30 INTEGER NOT NULL, current30_built INTEGER NOT NULL, prior30_built INTEGER NOT NULL,
-      example TEXT, built_example TEXT,
+      current7_seller INTEGER NOT NULL, prior7_seller INTEGER NOT NULL,
+      current14_seller INTEGER NOT NULL, prior14_seller INTEGER NOT NULL,
+      current30_seller INTEGER NOT NULL, prior30_seller INTEGER NOT NULL,
+      example TEXT, built_example TEXT, seller_example TEXT,
       PRIMARY KEY (keyword, tld)
     ) WITHOUT ROWID`);
   const upsert = db.prepare(`INSERT INTO ${workSchema}.counts VALUES
     (@keyword,@tld,@current7,@prior7,@current7_built,@prior7_built,
      @current14,@prior14,@current14_built,@prior14_built,
-     @current30,@prior30,@current30_built,@prior30_built,@example,@builtExample)
+     @current30,@prior30,@current30_built,@prior30_built,
+     @current7_seller,@prior7_seller,@current14_seller,@prior14_seller,@current30_seller,@prior30_seller,
+     @example,@builtExample,@sellerExample)
     ON CONFLICT(keyword,tld) DO UPDATE SET
       current7=current7+excluded.current7, prior7=prior7+excluded.prior7,
       current7_built=current7_built+excluded.current7_built, prior7_built=prior7_built+excluded.prior7_built,
@@ -350,27 +386,33 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
       current14_built=current14_built+excluded.current14_built, prior14_built=prior14_built+excluded.prior14_built,
       current30=current30+excluded.current30, prior30=prior30+excluded.prior30,
       current30_built=current30_built+excluded.current30_built, prior30_built=prior30_built+excluded.prior30_built,
-      example=COALESCE(example,excluded.example), built_example=COALESCE(built_example,excluded.built_example)`);
+      current7_seller=current7_seller+excluded.current7_seller, prior7_seller=prior7_seller+excluded.prior7_seller,
+      current14_seller=current14_seller+excluded.current14_seller, prior14_seller=prior14_seller+excluded.prior14_seller,
+      current30_seller=current30_seller+excluded.current30_seller, prior30_seller=prior30_seller+excluded.prior30_seller,
+      example=COALESCE(example,excluded.example), built_example=COALESCE(built_example,excluded.built_example),
+      seller_example=COALESCE(seller_example,excluded.seller_example)`);
   const aggregateBatch = db.transaction(rows => {
     for (const row of rows) {
       const rowTld = row.tld || String(row.domain || '').split('.').slice(1).join('.');
       if (LOW_QUALITY_TLDS.has(rowTld) || Number(row.kit) !== 0 || Number(row.expiry_origin) !== 0) continue;
       const age = Math.floor((latestMs - Date.parse(`${row.report_day}T00:00:00Z`)) / 86400000);
       const built = isBuilt(row);
+      const sellerSale = isEndUserSeller(row);
       const rawWords = String(row.label_words || row.name || '').split(/\s+/).filter(Boolean);
       const junk = row.junk == null
         ? (row.site_class === 'built' && !row.site && !row.theme)
         : Number(row.junk) !== 0;
       if (junk) continue;
-      const example = age < 30 ? JSON.stringify({ domain: row.domain, day: row.report_day, tld: rowTld, siteClass: row.site_class || null, built, destinationUrl: /^https?:\/\//i.test(String(row.destination_url || '')) ? row.destination_url : `https://${row.domain}/`, destinationTitle: row.destination_title || null }) : null;
+      const example = age < 30 ? JSON.stringify({ domain: row.domain, day: row.report_day, tld: rowTld, siteClass: row.site_class || null, built, destinationUrl: /^https?:\/\//i.test(String(row.destination_url || '')) ? row.destination_url : `https://${row.domain}/`, destinationTitle: row.destination_title || null, seller: row.seller_provider || (built ? 'Buyer-Built' : null) }) : null;
       for (const keyword of new Set(rawWords.filter(word => keepWord(word, rowTld)))) {
-        const values = { keyword, tld: rowTld || 'other', current7: 0, prior7: 0, current7_built: 0, prior7_built: 0, current14: 0, prior14: 0, current14_built: 0, prior14_built: 0, current30: 0, prior30: 0, current30_built: 0, prior30_built: 0, example, builtExample: built ? example : null };
+        const values = { keyword, tld: rowTld || 'other', current7: 0, prior7: 0, current7_built: 0, prior7_built: 0, current14: 0, prior14: 0, current14_built: 0, prior14_built: 0, current30: 0, prior30: 0, current30_built: 0, prior30_built: 0, current7_seller: 0, prior7_seller: 0, current14_seller: 0, prior14_seller: 0, current30_seller: 0, prior30_seller: 0, example, builtExample: built ? example : null, sellerExample: sellerSale ? example : null };
         for (const days of [7, 14, 30]) {
           const current = age < days;
           const prior = !current && age < days * 2;
           if (!current && !prior) continue;
           values[`${current ? 'current' : 'prior'}${days}`] = 1;
           if (built) values[`${current ? 'current' : 'prior'}${days}_built`] = 1;
+          if (sellerSale) values[`${current ? 'current' : 'prior'}${days}_seller`] = 1;
         }
         upsert.run(values);
       }
@@ -394,23 +436,31 @@ async function rebuildTrendSummary(db, { onProgress = null, onBatch = null, batc
     await new Promise(resolve => setImmediate(resolve));
   }
   const generation = `${SEARCH_VERSION}:${latestDay}:${Date.now()}`;
-  const insert = db.prepare(`INSERT INTO ${SUMMARY_TABLE} VALUES
+  const insert = db.prepare(`INSERT INTO ${SUMMARY_TABLE} (
+    generation,keyword,tld,current7,prior7,current7_built,prior7_built,
+    current14,prior14,current14_built,prior14_built,
+    current30,prior30,current30_built,prior30_built,
+    current7_seller,prior7_seller,current14_seller,prior14_seller,current30_seller,prior30_seller,
+    examples,built_examples,seller_examples) VALUES
     (@generation,@keyword,@tld,@current7,@prior7,@current7_built,@prior7_built,
      @current14,@prior14,@current14_built,@prior14_built,
-     @current30,@prior30,@current30_built,@prior30_built,@examples,@builtExamples)`);
+     @current30,@prior30,@current30_built,@prior30_built,
+     @current7_seller,@prior7_seller,@current14_seller,@prior14_seller,@current30_seller,@prior30_seller,
+     @examples,@builtExamples,@sellerExamples)`);
   const write = db.transaction(rows => {
-    for (const row of rows) insert.run({ ...row, generation, examples: JSON.stringify(row.examples), builtExamples: JSON.stringify(row.builtExamples) });
+    for (const row of rows) insert.run({ ...row, generation, examples: JSON.stringify(row.examples), builtExamples: JSON.stringify(row.builtExamples), sellerExamples: JSON.stringify(row.sellerExamples) });
     if (onBatch) onBatch(db);
   });
-  const admitted = db.prepare(`SELECT c.*, '[' || COALESCE(c.example,c.built_example) || ']' examples,
-      CASE WHEN c.built_example IS NULL THEN '[]' ELSE '[' || c.built_example || ']' END builtExamples
+  const admitted = db.prepare(`SELECT c.*, '[' || COALESCE(c.example,c.built_example,c.seller_example) || ']' examples,
+      CASE WHEN c.built_example IS NULL THEN '[]' ELSE '[' || c.built_example || ']' END builtExamples,
+      CASE WHEN c.seller_example IS NULL THEN '[]' ELSE '[' || c.seller_example || ']' END sellerExamples
     FROM ${workSchema}.counts c
     JOIN (SELECT keyword FROM ${workSchema}.counts GROUP BY keyword HAVING SUM(current30) >= 2) a USING(keyword)
     ORDER BY c.keyword, c.tld`);
   let values = [];
   let indexed = 0;
   for (const row of admitted.iterate()) {
-    values.push({ ...row, examples: JSON.parse(row.examples), builtExamples: JSON.parse(row.builtExamples) });
+    values.push({ ...row, examples: JSON.parse(row.examples), builtExamples: JSON.parse(row.builtExamples), sellerExamples: JSON.parse(row.sellerExamples) });
     if (values.length < 1000) continue;
     write(values);
     indexed += values.length;
