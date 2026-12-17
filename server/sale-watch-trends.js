@@ -24,6 +24,7 @@ const cache = new Map();
 const SUMMARY_TABLE = 'sale_watch_trend_summary';
 const SUMMARY_META_KEY = 'sale_watch_trend_summary';
 const snapshotCache = new WeakMap();
+const snapshotQualityCache = new WeakMap();
 const EXPIRED_PAGE_RE = /domain registration has expired/i;
 
 class QueryError extends Error {}
@@ -111,6 +112,33 @@ function expiredPage(row) {
     .some(value => EXPIRED_PAGE_RE.test(String(value || '')));
 }
 
+function snapshotExactLabel(row) {
+  const domain = String(row && row.domain || '').trim().toLowerCase();
+  const extension = String(row && row.derived && row.derived.extension || '').trim().toLowerCase();
+  const suffix = extension ? `.${extension}` : '';
+  return suffix && domain.endsWith(suffix) ? domain.slice(0, -suffix.length) : domain.split('.')[0];
+}
+
+// Expiry templates are commonly deployed across a registrant's whole
+// same-label TLD batch, but individual probes can miss text. Suppress the
+// unprobed tail only when at least two rows prove expiry and expiry is the
+// majority of the exact-label cohort. This stays provider/root neutral.
+function expiredSnapshotCohorts(snapshot) {
+  if (snapshotQualityCache.has(snapshot)) return snapshotQualityCache.get(snapshot);
+  const stats = new Map();
+  for (const row of snapshot.rows || []) {
+    const label = snapshotExactLabel(row);
+    if (!label) continue;
+    const value = stats.get(label) || { rows: 0, expired: 0 };
+    value.rows += 1;
+    if (expiredPage(row)) value.expired += 1;
+    stats.set(label, value);
+  }
+  const labels = new Set([...stats].filter(([, value]) => value.expired >= 2 && value.expired * 2 >= value.rows).map(([label]) => label));
+  snapshotQualityCache.set(snapshot, labels);
+  return labels;
+}
+
 function snapshotWords(row, tld) {
   const words = row && row.derived && Array.isArray(row.derived.words) ? row.derived.words : [];
   return [...new Set(words.map(word => String(word || '').trim().toLowerCase()).filter(word => keepWord(word, tld)))];
@@ -164,6 +192,7 @@ function readSnapshotTrends(snapshot, rawQuery = {}, { now = Date.now } = {}) {
   const priorTo = dayOffset(currentFrom, -1);
   const priorFrom = dayOffset(priorTo, -(query.days - 1));
   const fullBaseline = String(snapshot.from || '') <= priorFrom;
+  const expiredCohorts = expiredSnapshotCohorts(snapshot);
   const buckets = new Map();
   const venueTotals = new Map();
   let currentRows = 0;
@@ -180,7 +209,7 @@ function readSnapshotTrends(snapshot, rawQuery = {}, { now = Date.now } = {}) {
     if (day >= currentFrom) currentRows += 1;
     if (LOW_QUALITY_TLDS.has(tld)) { excludedLowQualityTldRows += 1; continue; }
     if (query.tld && tld !== query.tld) continue;
-    if (expiredPage(row)) { excludedExpiredRows += 1; continue; }
+    if (expiredPage(row) || expiredCohorts.has(snapshotExactLabel(row))) { excludedExpiredRows += 1; continue; }
     const search = row.search || {};
     if (search.junk || Number(search.kit || 0) > 0) continue;
     const current = day >= currentFrom;
