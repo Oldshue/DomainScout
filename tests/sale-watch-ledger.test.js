@@ -524,14 +524,14 @@ test('routes: scope=ledger reads the ledger loader, the default scope still answ
   insights.registerSaleWatchInsightRoutes(app, {
     dailySnapshot: { serve: () => ({ schema: insights.DAILY_SCHEMA, days: [], pagination: { nextCursor: null }, source: 'snapshot' }) },
     ledgerLoader: async q => { seen.push(q); return ledger.readLedgerDaily(db, q); },
-    ledgerTrendLoader: async q => ledger.readLedgerTrend(db, q),
-    ledgerRisingLoader: async q => ledger.readLedgerRising(db, q),
+    ledgerTrendLoader: async q => ledger.readLedgerTrend(db, { ...q, now: NOW }),
+    ledgerRisingLoader: async q => ledger.readLedgerRising(db, { ...q, now: NOW }),
   });
   const daily = app.routes.get('/api/sale-watch/daily');
   const leads = await call(daily, {});
   assert.equal(leads.body.source, 'snapshot', 'existing scope unchanged');
   assert.equal((await call(daily, { scope: 'leads' })).body.source, 'snapshot');
-  const led = await call(daily, { scope: 'ledger', verdict: 'all', window: '30', q: 'inference' });
+  const led = await call(daily, { scope: 'ledger', verdict: 'all', window: '30', to: day(0), q: 'inference' });
   assert.equal(led.status, 200);
   assert.equal(led.body.schema, ledger.LEDGER_SCHEMA);
   assert.deepEqual(led.body.days.flatMap(d => d.rows.map(r => r.domain)), ['matrixinference.com']);
