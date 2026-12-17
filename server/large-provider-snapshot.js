@@ -28,6 +28,8 @@ const descriptors = new Map();
 const indexCache = new Map();
 const payloadCache = new Map();
 const domainMapCache = new Map();
+const metaCache = new Map();
+const META_CACHE_TTL_MS = 5_000;
 
 function sha256(value) {
   return crypto.createHash('sha256').update(value).digest('hex');
@@ -423,13 +425,32 @@ function legacyMeta(stream) {
 function readLargeProviderSnapshotMeta(stream) {
   const descriptor = getLargeProviderDescriptor(stream);
   if (!descriptor) return null;
+  const paths = streamPaths(stream);
+  const metaCacheKey = `${stream}:${paths?.pointer || ''}`;
+  const cached = metaCache.get(metaCacheKey);
+  if (cached && (Date.now() - cached.at) < META_CACHE_TTL_MS) {
+    const base = cached.value;
+    if (!base.generatedAt && !base.verifiedAt) return { ...base };
+    const verifiedAtMs = Date.parse(base.verifiedAt || '');
+    const generatedAtMs = Date.parse(base.generatedAt || '');
+    return {
+      ...base,
+      ageMs: Number.isFinite(verifiedAtMs)
+        ? Math.max(0, Date.now() - verifiedAtMs)
+        : (Number.isFinite(generatedAtMs) ? Math.max(0, Date.now() - generatedAtMs) : Infinity),
+    };
+  }
   const lastAttempt = readRefreshJournal(REFRESH_JOURNAL_PATH)[stream] || null;
   let manifest = null;
   try { manifest = currentGeneration(stream)?.manifest || null; } catch (error) {
     return { stream, generatedAt: null, count: 0, ageMs: Infinity, lastAttempt, error: error.message };
   }
   const source = manifest || legacyMeta(stream);
-  if (!source) return { stream, generatedAt: null, count: 0, ageMs: Infinity, lastAttempt };
+  if (!source) {
+    const missing = { stream, generatedAt: null, count: 0, ageMs: Infinity, lastAttempt };
+    metaCache.set(metaCacheKey, { at: Date.now(), value: missing });
+    return missing;
+  }
   const generatedAtMs = Date.parse(source.generatedAt || '');
   const revalidationMatches = lastAttempt?.status === 'unchanged' &&
     lastAttempt.generationId === source.generationId &&
@@ -437,7 +458,7 @@ function readLargeProviderSnapshotMeta(stream) {
     lastAttempt.normalizationVersion === source.evidence?.normalizationVersion;
   const verifiedAt = revalidationMatches ? lastAttempt.verifiedAt || lastAttempt.completedAt : source.generatedAt || null;
   const verifiedAtMs = Date.parse(verifiedAt || '');
-  return {
+  const meta = {
     stream,
     generationId: source.generationId || null,
     generatedAt: source.generatedAt || null,
@@ -454,6 +475,8 @@ function readLargeProviderSnapshotMeta(stream) {
     lastAttempt,
     legacy: Boolean(source.legacy),
   };
+  metaCache.set(metaCacheKey, { at: Date.now(), value: meta });
+  return { ...meta };
 }
 
 function largeProviderSnapshotHealth(stream, nowMs = Date.now()) {
@@ -518,7 +541,27 @@ function publishLargeProviderSnapshot(stream, rows, options = {}) {
   }
   if (!validation.ok) throw new Error(`provider snapshot validation failed: ${validation.errors.join('; ')}`);
   const generatedAt = options.generatedAt || new Date().toISOString();
-  const sorted = rows.slice().sort(compareAuctionEnd);
+  // Precompute numeric auction_end timestamps once so sorting ~800k rows does not
+  // allocate tens of millions of temporary Date objects inside the comparator.
+  const n = rows.length;
+  const endTimes = new Float64Array(n);
+  const order = new Array(n);
+  for (let i = 0; i < n; i += 1) {
+    const raw = rows[i]?.auction_end;
+    const ms = raw ? Date.parse(raw) : NaN;
+    endTimes[i] = Number.isFinite(ms) ? ms : Infinity;
+    order[i] = i;
+  }
+  order.sort((ia, ib) => {
+    const ta = endTimes[ia];
+    const tb = endTimes[ib];
+    if (ta !== tb) return ta < tb ? -1 : 1;
+    const da = String(rows[ia]?.domain || '');
+    const db = String(rows[ib]?.domain || '');
+    return da < db ? -1 : (da > db ? 1 : 0);
+  });
+  const sorted = new Array(n);
+  for (let i = 0; i < n; i += 1) sorted[i] = rows[order[i]];
   const nonce = crypto.randomBytes(12).toString('hex');
   // The retention walk is lexical and must be chronological. Prefix the random
   // collision guard with a fixed-width millisecond clock so newest generations sort
@@ -578,6 +621,7 @@ function publishLargeProviderSnapshot(stream, rows, options = {}) {
     indexCache.delete(stream);
     payloadCache.delete(stream);
     domainMapCache.delete(stream);
+    metaCache.delete(`${stream}:${paths.pointer}`);
     cleanupGenerations(paths, paths.descriptor.retainGenerations);
     return manifest;
   } catch (error) {
@@ -686,11 +730,13 @@ function releaseLargeProviderSnapshotIndex(stream) {
 // large provider snapshots cannot become an always-on memory charge.
 function releaseLargeProviderSnapshotCaches(stream) {
   const key = String(stream || '');
+  const paths = streamPaths(key);
   const released = {
     index: indexCache.delete(key),
     payload: payloadCache.delete(key),
     domainMap: domainMapCache.delete(key),
   };
+  if (paths) metaCache.delete(`${key}:${paths.pointer}`);
   return released.index || released.payload || released.domainMap;
 }
 
@@ -744,7 +790,10 @@ function readLargeProviderDomainMapIfCached(stream) {
 function recordLargeProviderRefreshEvent(stream, event) {
   if (!isLargeProviderStream(stream)) throw new Error(`unknown provider stream ${stream}`);
   assertPhysicalDirectory(DATA_BASE_PATH);
-  return writeRefreshEvent(REFRESH_JOURNAL_PATH, stream, event);
+  const res = writeRefreshEvent(REFRESH_JOURNAL_PATH, stream, event);
+  const paths = streamPaths(stream);
+  if (paths) metaCache.delete(`${stream}:${paths.pointer}`);
+  return res;
 }
 
 module.exports = {

@@ -409,10 +409,6 @@ execBootSchema(`
   CREATE INDEX IF NOT EXISTS idx_disc_base ON domains(discovered_at DESC, base_name);
   CREATE INDEX IF NOT EXISTS idx_stream_bid_count ON domains(stream, bid_count DESC, domain);
 
-  UPDATE domains
-  SET base_name = LOWER(SUBSTR(domain, 1, INSTR(domain, '.') - 1))
-  WHERE base_name IS NULL OR base_name = '';
-
   CREATE INDEX IF NOT EXISTS idx_base_name ON domains(base_name);
   CREATE INDEX IF NOT EXISTS idx_base_tld_discovered ON domains(base_name, tld, discovered_at);
   CREATE INDEX IF NOT EXISTS idx_stream_tld_base ON domains(stream, tld, base_name);
@@ -438,12 +434,6 @@ execBootSchema(`
   CREATE INDEX IF NOT EXISTS idx_drop_events_source_status
     ON drop_events(tld, source_event_at, source, registration_available);
 
-  UPDATE domains
-  SET first_available_at = availability_checked_at
-  WHERE registration_available = 1
-    AND first_available_at IS NULL
-    AND availability_checked_at IS NOT NULL;
-
   CREATE TRIGGER IF NOT EXISTS domains_set_base_name_after_insert
   AFTER INSERT ON domains
   WHEN NEW.base_name IS NULL OR NEW.base_name = ''
@@ -455,20 +445,83 @@ execBootSchema(`
 `);
 
 runHeavy(() => {
-// Fix mistagged Namecheap records that were previously stored as godaddy-auction.
-// Delete rows where a namecheap-auction row already exists (avoids UNIQUE conflict),
-// then migrate the rest.
-db.exec(`
-  DELETE FROM domains
-  WHERE source = 'Namecheap' AND stream = 'godaddy-auction'
-    AND saved = 0 AND skipped = 0
-    AND EXISTS (SELECT 1 FROM domains d2 WHERE d2.domain = domains.domain AND d2.stream = 'namecheap-auction')
-`);
-db.exec(`UPDATE OR IGNORE domains SET stream = 'namecheap-auction' WHERE source = 'Namecheap' AND stream = 'godaddy-auction'`);
+  // Check whether any legacy backfill rows actually exist via indexed read-only
+  // probes before issuing an UPDATE/DELETE. In SQLite an UPDATE acquires a write
+  // lock before scanning row 1; running unindexed full-table UPDATEs over a 33 GB
+  // domains table on every boot held domains.db write-locked for 5-15 minutes and
+  // starved every writer and HTTP request.
+  const hasMissingBase =
+    Boolean(db.prepare("SELECT 1 FROM domains WHERE base_name IS NULL LIMIT 1").get()) ||
+    Boolean(db.prepare("SELECT 1 FROM domains WHERE base_name = '' LIMIT 1").get());
+  if (hasMissingBase) {
+    db.exec(`
+      UPDATE domains
+      SET base_name = LOWER(SUBSTR(domain, 1, INSTR(domain, '.') - 1))
+      WHERE base_name IS NULL OR base_name = '';
+    `);
+  }
 
-// Fix wrong Namecheap auction URLs (old format: /market/auctions/domain/x → correct: /market/x)
-db.exec(`UPDATE domains SET auction_url = 'https://www.namecheap.com/market/' || domain
-  WHERE source = 'Namecheap' AND auction_url LIKE '%/market/auctions/domain/%'`);
+  const hasMissingFirstAvail = Boolean(db.prepare(`
+    SELECT 1 FROM domains
+    WHERE first_available_at IS NULL
+      AND registration_available = 1
+      AND availability_checked_at IS NOT NULL
+    LIMIT 1
+  `).get());
+  if (hasMissingFirstAvail) {
+    db.exec(`
+      UPDATE domains
+      SET first_available_at = availability_checked_at
+      WHERE registration_available = 1
+        AND first_available_at IS NULL
+        AND availability_checked_at IS NOT NULL;
+    `);
+  }
+
+  // Fix mistagged Namecheap records that were previously stored as godaddy-auction.
+  const hasMistaggedNamecheap = Boolean(db.prepare(`
+    SELECT 1 FROM domains
+    WHERE stream = 'godaddy-auction' AND source = 'Namecheap'
+    LIMIT 1
+  `).get());
+  if (hasMistaggedNamecheap) {
+    db.exec(`
+      DELETE FROM domains
+      WHERE source = 'Namecheap' AND stream = 'godaddy-auction'
+        AND saved = 0 AND skipped = 0
+        AND EXISTS (SELECT 1 FROM domains d2 WHERE d2.domain = domains.domain AND d2.stream = 'namecheap-auction')
+    `);
+    db.exec(`UPDATE OR IGNORE domains SET stream = 'namecheap-auction' WHERE source = 'Namecheap' AND stream = 'godaddy-auction'`);
+  }
+
+  // Fix wrong Namecheap auction URLs (old format: /market/auctions/domain/x → correct: /market/x).
+  // Scoped to Namecheap-bearing streams so SQLite uses idx_stream instead of a full
+  // 33 GB table scan, and persisted once clean on a populated DB.
+  const urlFixDone = Boolean(db.prepare("SELECT 1 FROM app_cache WHERE key = 'db_maintenance_namecheap_url_fix_v1'").get());
+  if (!urlFixDone) {
+    const hasLegacyNcUrl = Boolean(db.prepare(`
+      SELECT 1 FROM domains
+      WHERE stream IN ('namecheap-auction', 'godaddy-auction', 'marketplace')
+        AND source = 'Namecheap'
+        AND auction_url LIKE '%/market/auctions/domain/%'
+      LIMIT 1
+    `).get());
+    if (hasLegacyNcUrl) {
+      db.exec(`
+        UPDATE domains SET auction_url = 'https://www.namecheap.com/market/' || domain
+        WHERE stream IN ('namecheap-auction', 'godaddy-auction', 'marketplace')
+          AND source = 'Namecheap'
+          AND auction_url LIKE '%/market/auctions/domain/%'
+      `);
+    }
+    if (db.prepare('SELECT 1 FROM domains LIMIT 1').get()) {
+      db.prepare(`
+        INSERT INTO app_cache (key, value_json, updated_at)
+        VALUES ('db_maintenance_namecheap_url_fix_v1', '{"ok":true}', datetime('now'))
+        ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+      `).run();
+    }
+  }
 });
 }
 
@@ -724,14 +777,26 @@ try {
 // id > max-indexed — no per-write trigger overhead on bulk scrape inserts. (domain
 // strings are immutable after insert and deletes are rare/harmless to leave indexed,
 // so we don't need UPDATE/DELETE tracking for a discovery tool.)
-function syncDomainFts() {
+function syncDomainFts(batchSize = 5000) {
   if (!_domainFtsReady) return 0;
   try {
-    const maxIndexed = db.prepare('SELECT COALESCE(MAX(rowid),0) AS m FROM domain_fts_docsize').get().m;
-    const info = db.prepare(
-      'INSERT INTO domain_fts(rowid, domain) SELECT id, domain FROM domains WHERE id > ?'
-    ).run(maxIndexed);
-    return info.changes;
+    const chunk = Math.max(100, Math.min(50_000, Number(batchSize) || 5000));
+    const maxStmt = db.prepare('SELECT COALESCE(MAX(rowid),0) AS m FROM domain_fts_docsize');
+    const insertStmt = db.prepare(
+      'INSERT INTO domain_fts(rowid, domain) SELECT id, domain FROM domains WHERE id > ? ORDER BY id ASC LIMIT ?'
+    );
+    let total = 0;
+    let maxIndexed = maxStmt.get().m;
+    while (true) {
+      const info = insertStmt.run(maxIndexed, chunk);
+      const changed = Number(info.changes) || 0;
+      total += changed;
+      if (changed < chunk) break;
+      const nextMax = maxStmt.get().m;
+      if (nextMax <= maxIndexed) break;
+      maxIndexed = nextMax;
+    }
+    return total;
   } catch (err) {
     console.warn('[FTS] sync failed:', err.message);
     return 0;

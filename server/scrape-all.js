@@ -404,8 +404,15 @@ async function refreshGoDaddyInventory(summary = {}, options = {}) {
     // provider inventories live only in their bounded atomic snapshot; duplicating
     // them in the general SQLite corpus multiplies every row across dozens of indexes.
     hydrateTldCountsFromVerifiedCache(godaddyDomains);
-    const godaddyAuctions = godaddyDomains.filter(d => d.stream === 'godaddy-auction');
-    const godaddyCloseouts = godaddyDomains.filter(d => d.stream === 'godaddy-closeout');
+    const godaddyAuctions = [];
+    const godaddyCloseouts = [];
+    for (let i = 0; i < godaddyDomains.length; i += 1) {
+      const d = godaddyDomains[i];
+      if (d.stream === 'godaddy-auction') godaddyAuctions.push(d);
+      else if (d.stream === 'godaddy-closeout') godaddyCloseouts.push(d);
+    }
+    // Release the combined 1M-row array before sorting and publishing snapshots.
+    godaddyDomains.length = 0;
     const auctionValidation = validateGoDaddyInventorySnapshot('godaddy-auction', godaddyAuctions);
     const closeoutValidation = validateGoDaddyInventorySnapshot('godaddy-closeout', godaddyCloseouts);
     if (!auctionValidation.ok || !closeoutValidation.ok) {
@@ -441,7 +448,10 @@ async function refreshGoDaddyInventory(summary = {}, options = {}) {
     }
     logRun.run({ stream: 'godaddy-auction', domains_found: godaddyAuctions.length, domains_new: 0, error: null });
     logRun.run({ stream: 'godaddy-closeout', domains_found: godaddyCloseouts.length, domains_new: 0, error: null });
-    refreshSavedListings('godaddy', [...godaddyCloseouts, ...godaddyAuctions]);
+    refreshSavedListings('godaddy', (function* iterateGoDaddyRows() {
+      yield* godaddyCloseouts;
+      yield* godaddyAuctions;
+    })());
     summary['godaddy-auction'] = { found: godaddyAuctions.length, new: 0, snapshotOnly: true };
     summary['godaddy-closeout'] = { found: godaddyCloseouts.length, new: 0, snapshotOnly: true };
     console.log(`  GoDaddy snapshot-only refresh: ${godaddyAuctions.length} auctions, ${godaddyCloseouts.length} closeouts`);

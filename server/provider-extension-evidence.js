@@ -62,8 +62,11 @@ function materializeExtensionEvidence(row, options = {}) {
 function hydrateProviderExtensionEvidence(database, rows, universe, options = {}) {
   if (!Array.isArray(rows) || rows.length === 0) return rows;
   const batchSize = Math.max(1, Math.min(900, Number(options.batchSize) || 900));
-  const bases = [...new Set(rows.map(row => row.base_name || baseNameFromDomain(row.domain)).filter(Boolean))];
-  const baseSet = new Set(bases);
+  const baseSet = new Set();
+  for (let i = 0; i < rows.length; i += 1) {
+    const base = rows[i].base_name || baseNameFromDomain(rows[i].domain);
+    if (base) baseSet.add(base);
+  }
   const materializedCounts = new Map();
   const exactCounts = new Map();
   const scanThreshold = Math.max(1, Number(options.scanThreshold) || 20_000);
@@ -71,7 +74,7 @@ function hydrateProviderExtensionEvidence(database, rows, universe, options = {}
   // Large immutable inventories are faster as one covering-index pass. Hundreds of
   // thousands of random PK probes caused minutes of disk seeking on laptops. This
   // stores the cardinality projection; page hydration attaches its concrete members.
-  if (bases.length >= scanThreshold) {
+  if (baseSet.size >= scanThreshold) {
     for (const row of database.prepare(`
       SELECT base_name, tld_count
       FROM base_tld_counts INDEXED BY idx_base_tld_counts_count
@@ -79,41 +82,42 @@ function hydrateProviderExtensionEvidence(database, rows, universe, options = {}
     `).iterate()) {
       if (baseSet.has(row.base_name)) materializedCounts.set(row.base_name, Math.max(0, Number(row.tld_count) || 0));
     }
-  }
-
-  for (let offset = 0; bases.length < scanThreshold && offset < bases.length; offset += batchSize) {
-    const batch = bases.slice(offset, offset + batchSize);
-    const placeholders = batch.map(() => '?').join(',');
-    for (const row of database.prepare(`
-      SELECT base_name, tld_count
-      FROM base_tld_counts
-      WHERE base_name IN (${placeholders})
-    `).all(...batch)) {
-      materializedCounts.set(row.base_name, Math.max(0, Number(row.tld_count) || 0));
-    }
-
-    if (!universe?.authoritative || !universe.id || !universe.version || !universe.count) continue;
-    for (const row of database.prepare(`
-      SELECT *
-      FROM tld_check_cache
-      WHERE universe_id = ?
-        AND universe_version = ?
-        AND checked_count = total_count
-        AND total_count = ?
-        AND coverage_status = 'complete'
-        AND failures_json = '[]'
-        AND base_name IN (${placeholders})
-    `).all(universe.id, universe.version, universe.count, ...batch)) {
-      const projection = projectCoverageReceipt(row, universe, options);
-      const receiptCount = Math.max(0, Number(projection.extensions ?? projection.extensionsLowerBound) || 0);
-      if (receiptCount > 0) {
-        materializedCounts.set(row.base_name, Math.max(materializedCounts.get(row.base_name) || 0, receiptCount));
+  } else {
+    const bases = [...baseSet];
+    for (let offset = 0; offset < bases.length; offset += batchSize) {
+      const batch = bases.slice(offset, offset + batchSize);
+      const placeholders = batch.map(() => '?').join(',');
+      for (const row of database.prepare(`
+        SELECT base_name, tld_count
+        FROM base_tld_counts
+        WHERE base_name IN (${placeholders})
+      `).all(...batch)) {
+        materializedCounts.set(row.base_name, Math.max(0, Number(row.tld_count) || 0));
       }
-      if (projection.verified) {
-        exactCounts.set(row.base_name, {
-          count: Math.max(0, Number(projection.extensions) || 0),
-          checkedAt: projection.receipt?.completedAt || null,
-        });
+
+      if (!universe?.authoritative || !universe.id || !universe.version || !universe.count) continue;
+      for (const row of database.prepare(`
+        SELECT *
+        FROM tld_check_cache
+        WHERE universe_id = ?
+          AND universe_version = ?
+          AND checked_count = total_count
+          AND total_count = ?
+          AND coverage_status = 'complete'
+          AND failures_json = '[]'
+          AND base_name IN (${placeholders})
+      `).all(universe.id, universe.version, universe.count, ...batch)) {
+        const projection = projectCoverageReceipt(row, universe, options);
+        const receiptCount = Math.max(0, Number(projection.extensions ?? projection.extensionsLowerBound) || 0);
+        if (receiptCount > 0) {
+          materializedCounts.set(row.base_name, Math.max(materializedCounts.get(row.base_name) || 0, receiptCount));
+        }
+        if (projection.verified) {
+          exactCounts.set(row.base_name, {
+            count: Math.max(0, Number(projection.extensions) || 0),
+            checkedAt: projection.receipt?.completedAt || null,
+          });
+        }
       }
     }
   }
