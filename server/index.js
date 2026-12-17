@@ -9624,7 +9624,7 @@ setTimeout(() => {
       { name: path.join(DATA_BASE_PATH, 'sale_watch.db'), memory: false },
       { pass: 'destination-day-census', options: {
         search: false, assessments: false, probeBacklog: false,
-        candidateKeys: false, destinationDays: true,
+        candidateKeys: false, destinationDays: true, ledger: false,
       } });
     return request.promise;
   })).then(result => {
