@@ -75,6 +75,7 @@ function snapshotFixture() {
   add('grovepath.net', '2026-12-07', ['grove'], 'Registrar Default', { tape: 'noise', sold: false });
   add('kestrellantern.com', '2026-12-06', [], 'Sedo');
   add('orchardfoundry.com', '2026-12-04', undefined, 'Afternic', { built: true });
+  rows.at(-1).search.name = 'orchardfoundry orchard foundry';
   return { schema: 'domainscout.sale-watch-daily-snapshot/v1', status: 'ready', from: '2026-10-18', to: '2026-12-16', generatedAt: '2026-12-16T12:00:00Z', windowDays: 90, ledgerVersion: 'fixture-ledger', rows };
 }
 
@@ -113,6 +114,7 @@ test('snapshot trends recover exact compound words when derived words are empty'
   const foundry = trends.readSnapshotTrends(snapshot, { days: 30, scope: 'built', q: 'foundry' });
   assert.equal(foundry.keywords[0].currentCount, 1);
   assert.equal(foundry.keywords[0].examples[0].domain, 'orchardfoundry.com');
+  assert.deepEqual(trends.readSnapshotTrends(snapshot, { days: 30, q: 'orchardfoundry' }).keywords, []);
   assert.deepEqual(trends.readSnapshotTrends(snapshot, { days: 30, q: 'ant' }).keywords, []);
 });
 

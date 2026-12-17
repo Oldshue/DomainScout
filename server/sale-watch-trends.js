@@ -146,15 +146,23 @@ function snapshotWords(snapshot, row, tld) {
   const domain = String(row && row.domain || '').trim().toLowerCase();
   if (byDomain.has(domain)) return byDomain.get(domain);
   const derived = row && row.derived && Array.isArray(row.derived.words) ? row.derived.words : [];
+  const label = domain.split('.')[0] || '';
+  const searchTerms = String(row && row.search && row.search.name || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+  // buildSearchDocument stores nameTerms().terms as search.name. For a
+  // compound that is the full label followed by its exact segments; for an
+  // unsplit word it is just the label. Reuse that snapshot-resident result so
+  // the request path does not repeat dictionary segmentation for tens of
+  // thousands of rows.
+  const precomputed = searchTerms.length > 1 ? searchTerms.filter(word => word !== label) : searchTerms;
   let segments = [];
   // The derive pass is stricter than the search segmenter and deliberately
   // emits nothing unless it can parse the whole label. Preserve that exact
   // parse when present; recover an all-or-nothing miss through the same
   // segment-bounded nameTerms path used by the Sale Watch ledger.
-  if (!derived.length) {
+  if (!derived.length && !precomputed.length) {
     try { segments = nameTerms(domain).segments || []; } catch (_) { segments = []; }
   }
-  const words = [...new Set((derived.length ? derived : segments)
+  const words = [...new Set((derived.length ? derived : precomputed.length ? precomputed : segments)
     .map(word => String(word || '').trim().toLowerCase())
     .filter(word => keepWord(word, tld)))];
   byDomain.set(domain, words);
