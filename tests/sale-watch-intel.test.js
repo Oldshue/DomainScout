@@ -100,23 +100,31 @@ test('readThesisScoreboard computes 7d/30d/90d velocity, 12-week sparkline, lift
   }
 });
 
-test('readEmergentKeywords surfaces breakout keywords and strips evergreen/SMB stop words', () => {
+test('readEmergentKeywords surfaces multi-day breakouts and rejects single-day bulk spikes & SMB noise', () => {
   const rows = [];
-  // Breakout term: photonics (5 sales in last 7d, 1 in prior 28d)
-  for (let i = 1; i <= 5; i += 1) {
-    rows.push({ domain: `nova${i}photonics.com`, day: '2026-12-18', words: `nova${i} photonics`, dest: 'Vercel' });
-  }
+  // True multi-day breakout term: photonics (5 sales spread across 3 distinct days, 1 in prior 28d)
+  rows.push({ domain: 'novaphotonics.com', day: '2026-12-18', words: 'nova photonics', dest: 'Vercel' });
+  rows.push({ domain: 'apexphotonics.com', day: '2026-12-18', words: 'apex photonics', dest: 'Vercel' });
+  rows.push({ domain: 'corephotonics.ai', day: '2026-12-16', words: 'core photonics', dest: 'Route 53' });
+  rows.push({ domain: 'fluxphotonics.com', day: '2026-12-15', words: 'flux photonics', dest: 'Cloudflare' });
+  rows.push({ domain: 'beamphotonics.com', day: '2026-12-15', words: 'beam photonics', dest: 'Vercel' });
   rows.push({ domain: 'oldphotonics.com', day: '2026-12-01', words: 'old photonics', dest: 'Cloudflare' });
-  // Evergreen/SMB noise: roofing (10 sales in last 7d -> must be suppressed)
-  for (let i = 1; i <= 10; i += 1) {
-    rows.push({ domain: `city${i}roofing.com`, day: '2026-12-18', words: `city${i} roofing`, dest: 'Wix' });
+  // Single-day bulk portfolio drop: quasar (8 sales all on ONE day -> must be filtered out!)
+  for (let i = 1; i <= 8; i += 1) {
+    rows.push({ domain: `bulk${i}quasar.com`, day: '2026-12-13', words: `bulk quasar`, dest: null });
+  }
+  // Evergreen/SMB noise: roofing (spread across multiple days -> must still be suppressed)
+  for (let i = 1; i <= 6; i += 1) {
+    rows.push({ domain: `city${i}roofing.com`, day: i % 2 === 0 ? '2026-12-18' : '2026-12-16', words: 'city roofing', dest: 'Wix' });
   }
   const db = seedLedgerDb(rows);
   const res = intel.readEmergentKeywords(db, { days: 7, trackedTerms: ['robotics'] });
   assert.ok(res.keywords.some(k => k.word === 'photonics'), 'photonics should rank as emergent');
+  assert.ok(!res.keywords.some(k => k.word === 'quasar'), 'single-day bulk drop must be filtered out');
   assert.ok(!res.keywords.some(k => k.word === 'roofing'), 'roofing must be filtered out');
   const ph = res.keywords.find(k => k.word === 'photonics');
   assert.equal(ph.recent, 5);
+  assert.equal(ph.activeDays, 3);
   assert.equal(ph.tracked, false);
   db.close();
 });

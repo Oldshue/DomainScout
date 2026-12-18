@@ -65,6 +65,10 @@ const EVERGREEN_STOP_WORDS = new Set([
   'point', 'base', 'path', 'edge', 'grid', 'flow', 'wave', 'spark', 'pulse', 'shift', 'scale', 'stack', 'craft',
   'north', 'south', 'east', 'west', 'texas', 'florida', 'california', 'miami', 'dallas', 'austin', 'nyc',
   'london', 'paris', 'tokyo', 'dubai', 'india', 'canada', 'uk', 'us', 'eu', 'de', 'fr',
+  'ohio', 'boston', 'chicago', 'seattle', 'denver', 'atlanta', 'phoenix', 'vegas', 'houston', 'virginia',
+  'michigan', 'georgia', 'arizona', 'colorado', 'oregon', 'utah', 'nevada', 'jersey', 'york', 'carolina',
+  'special', 'master', 'super', 'ultra', 'mega', 'loaded', 'extra', 'bonus', 'promo', 'exclusive', 'vip',
+  'ish', 'tea', 'scrap', 'dewi', 'slot', 'casino', 'bet', 'poker', 'toto', 'gacor', 'judi',
 ]);
 
 // Local-SMB / geo-service noise terms penalized in Top Sales ranking.
@@ -394,27 +398,36 @@ function readEmergentKeywords(db, params = {}) {
       word,
       SUM(CASE WHEN dayn >= ? THEN n0 ELSE 0 END) AS recent,
       SUM(CASE WHEN dayn < ? AND dayn >= ? THEN n0 ELSE 0 END) AS prior,
-      SUM(CASE WHEN dayn >= ? THEN n1 ELSE 0 END) AS recentLeads
+      SUM(CASE WHEN dayn >= ? THEN n1 ELSE 0 END) AS recentLeads,
+      COUNT(DISTINCT CASE WHEN dayn >= ? AND n0 > 0 THEN dayn END) AS activeDays,
+      MAX(CASE WHEN dayn >= ? THEN n0 ELSE 0 END) AS maxSingleDay
     FROM sale_watch_ledger_words
     WHERE dayn >= ?
     GROUP BY word
     HAVING recent >= ?
-  `).all(recentStart, recentStart, priorStart, recentStart, priorStart, minRecent);
+  `).all(recentStart, recentStart, priorStart, recentStart, recentStart, recentStart, priorStart, minRecent);
 
+  const minActiveDays = recentDays >= 14 ? 3 : 2;
   const candidates = [];
   for (const r of rawRows) {
     const w = String(r.word || '').toLowerCase();
     if (!w || w.length < 3 || /^\d+$/.test(w)) continue;
     if (EVERGREEN_STOP_WORDS.has(w) || SMB_NOISE_WORDS.has(w)) continue;
     const recent = Number(r.recent || 0);
+    const activeDays = Number(r.activeDays || 0);
+    const maxSingleDay = Number(r.maxSingleDay || 0);
+    // Reject single-day bulk portfolio moves / batch drops.
+    if (activeDays < minActiveDays) continue;
+    if (recent >= 5 && maxSingleDay / recent > 0.72) continue;
     const prior = Number(r.prior || 0);
     const priorPerWindow = prior / 4;
     const rise = recent - priorPerWindow;
     if (rise <= 0.5) continue;
     const ratio = (recent + 0.5) / (priorPerWindow + 0.5);
     if (ratio < 1.35) continue;
-    // Favor breakout lift while keeping meaningful real-sale count.
-    const score = Number((ratio * Math.log2(recent + 1) * (1 + Math.min(rise, 12) / 10)).toFixed(2));
+    // Reward breadth across multiple days alongside breakout lift.
+    const breadthBoost = 1 + Math.min(activeDays - 1, 5) * 0.12;
+    const score = Number((ratio * Math.log2(recent + 1) * (1 + Math.min(rise, 12) / 10) * breadthBoost).toFixed(2));
     candidates.push({
       word: w,
       recent,
@@ -422,17 +435,23 @@ function readEmergentKeywords(db, params = {}) {
       priorPerWindow: Number(priorPerWindow.toFixed(1)),
       rise: Number(rise.toFixed(1)),
       ratio: Number(ratio.toFixed(2)),
+      activeDays,
       recentLeads: Number(r.recentLeads || 0),
       score,
       tracked: trackedSet.has(w),
     });
   }
 
-  candidates.sort((a, b) => b.score - a.score || b.recent - a.recent || a.word.localeCompare(b.word));
-  const top = candidates.slice(0, limit).map(item => ({
-    ...item,
-    examples: ftsExamplesForWord(db, item.word, { tld, maxDayn, limit: 4 }),
-  }));
+  candidates.sort((a, b) => b.score - a.score || b.activeDays - a.activeDays || b.recent - a.recent || a.word.localeCompare(b.word));
+  const top = [];
+  for (const item of candidates) {
+    if (top.length >= limit) break;
+    const examples = ftsExamplesForWord(db, item.word, { tld, maxDayn, limit: 4 });
+    // Require at least one clean non-digit .com/.ai example so gambling/spam clusters never leak in.
+    const cleanExamples = examples.filter(ex => !/\d/.test(ex.domain.split('.')[0]));
+    if (!cleanExamples.length) continue;
+    top.push({ ...item, examples: cleanExamples });
+  }
 
   return {
     schema: 'domainscout.sale-watch-emergent/v1',
@@ -469,11 +488,14 @@ function scoreEndUserSale(row, { dictionary, trackedTerms, allowTld = '' }) {
   const isShortClean = !hasHyphen && !hasDigit && label.length <= 6;
   const isCleanTwoWord = !hasHyphen && !hasDigit && words.length === 2 && label.length <= 16 && words.every(w => w.length >= 2 && dictionary.has(w));
 
-  if (isExactDictWord) { score += 42; badges.push({ tag: '1-WORD', tone: 'gold' }); }
+  if (isExactDictWord) {
+    score += label.length <= 9 ? 42 : 24;
+    badges.push({ tag: '1-WORD', tone: 'gold' });
+  }
   else if (isShortClean) { score += 28; badges.push({ tag: `${label.length}L SHORT`, tone: 'gold' }); }
   else if (isCleanTwoWord) { score += 14; badges.push({ tag: '2-WORD', tone: 'neutral' }); }
 
-  if (tld === 'ai') { score += 14; badges.push({ tag: '.AI', tone: 'ai' }); }
+  if (tld === 'ai') { score += 18; badges.push({ tag: '.AI', tone: 'ai' }); }
 
   if (ENTERPRISE_DEST_RE.test(dest)) { score += 45; badges.push({ tag: 'ENTERPRISE', tone: 'whale' }); }
   else if (TECH_STACK_DEST_RE.test(dest)) { score += 22; badges.push({ tag: dest, tone: 'tech' }); }
@@ -485,7 +507,7 @@ function scoreEndUserSale(row, { dictionary, trackedTerms, allowTld = '' }) {
   else if (lane === 'afternic-listing' && listedCode === 'TDFS_BINNS') { score += 8; badges.push({ tag: 'BUY NOW', tone: 'neutral' }); }
 
   const matchedThesis = words.find(w => trackedTerms.has(w)) || (trackedTerms.has(label) ? label : null);
-  if (matchedThesis) { score += 24; badges.push({ tag: matchedThesis.toUpperCase(), tone: 'thesis' }); }
+  if (matchedThesis) { score += 26; badges.push({ tag: matchedThesis.toUpperCase(), tone: 'thesis' }); }
 
   // Demote local-SMB / geo-service clutter and ugly strings.
   const smbHit = words.some(w => SMB_NOISE_WORDS.has(w));
@@ -581,6 +603,12 @@ function readTopSales(db, params = {}) {
   };
 }
 
+function sendIntelError(res, err) {
+  const status = (err && (err.statusCode === 503 || err.code === 'SALE_WATCH_MIGRATION_PENDING')) ? 503 : 500;
+  if (status === 503 && typeof res.set === 'function') res.set('Retry-After', '3');
+  return res.status(status).json({ error: String(err && err.message || err) });
+}
+
 function registerSaleWatchIntelRoutes(app, { dataDir, runRead, listingDbPath } = {}) {
   app.get('/api/sale-watch/thesis', async (req, res) => {
     try {
@@ -589,7 +617,7 @@ function registerSaleWatchIntelRoutes(app, { dataDir, runRead, listingDbPath } =
       const data = await runRead('sale-watch.intel-thesis', { terms, tld, dataDir, listingDbPath });
       return res.json(data);
     } catch (err) {
-      return res.status(500).json({ error: String(err && err.message || err) });
+      return sendIntelError(res, err);
     }
   });
 
@@ -619,7 +647,7 @@ function registerSaleWatchIntelRoutes(app, { dataDir, runRead, listingDbPath } =
       const data = await runRead('sale-watch.intel-emergent', { days, limit, tld, trackedTerms, dataDir });
       return res.json(data);
     } catch (err) {
-      return res.status(500).json({ error: String(err && err.message || err) });
+      return sendIntelError(res, err);
     }
   });
 
@@ -632,7 +660,7 @@ function registerSaleWatchIntelRoutes(app, { dataDir, runRead, listingDbPath } =
       const data = await runRead('sale-watch.intel-top-sales', { days, limit, tld, trackedTerms, dataDir, listingDbPath });
       return res.json(data);
     } catch (err) {
-      return res.status(500).json({ error: String(err && err.message || err) });
+      return sendIntelError(res, err);
     }
   });
 }
