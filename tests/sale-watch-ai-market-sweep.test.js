@@ -100,6 +100,7 @@ test('end-to-end Spaceship SellerHub + Atom .ai listing-flip sweep seeds from ob
   const runPass = () => aiSweep.runAiMarketSweep(listingDb, {
     ledgerDb,
     clock: () => now,
+    atomPaceMs: 0,
     resolve4: async d => spaceIps[d],
     httpGet: async (_ip, d) => spaceHtml[d] || { status: 200, html: '' },
     atomHead: async d => atomHeads[d],

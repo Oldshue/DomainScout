@@ -99,8 +99,10 @@ const DEFAULT_ATOM_FRONT_IP = '52.20.84.62';
 const DEFAULTS = Object.freeze({
   budgetMs: 6 * 60000,
   spaceshipConcurrency: 40,
-  atomConcurrency: 6,
+  atomConcurrency: 2,
+  atomPaceMs: 160,
   batch: 200,
+  atomBatch: 40,
   httpTimeoutMs: 5000,
   confirmGapMs: 1 * HOUR,
   registryBeforeDays: 10,
@@ -635,9 +637,19 @@ async function runAiMarketSweep(db, options = {}) {
   const resolveNs = options.resolveNs || (domain => dnsPromises.resolveNs(domain).catch(() => null));
   const inspectRdap = options.inspectRdap || (domain => require('./sale-watch-discovery').inspectRdap(domain, fetch));
   const httpGet = options.httpGet || httpGetSmall;
-  const atomAgent = new http.Agent({ keepAlive: true, maxSockets: o.atomConcurrency });
   const atomFrontIp = options.atomFrontIp || DEFAULT_ATOM_FRONT_IP;
-  const atomHead = options.atomHead || (domain => httpHead(atomFrontIp, domain, o.httpTimeoutMs, atomAgent));
+  let atomNextSlot = 0;
+  const paceAtom = async () => {
+    if (!(o.atomPaceMs > 0)) return;
+    const now = Date.now();
+    const slot = Math.max(now, atomNextSlot);
+    atomNextSlot = slot + o.atomPaceMs;
+    if (slot > now) await new Promise(resolve => setTimeout(resolve, slot - now));
+  };
+  const atomHead = options.atomHead || (async domain => {
+    await paceAtom();
+    return httpHead(atomFrontIp, domain, o.httpTimeoutMs, false);
+  });
 
   const checkSpaceshipFast = async domain => {
     try {
@@ -705,16 +717,16 @@ async function runAiMarketSweep(db, options = {}) {
   const providerList = Array.isArray(options.providers) ? options.providers : ['spaceship', 'atom'];
   const perProviderBudgetMs = Math.max(15000, Math.floor(o.budgetMs / Math.max(1, providerList.length)));
 
-  try {
-    for (const providerId of providerList) {
+  for (const providerId of providerList) {
       const pStart = clock();
       const total = db.prepare(`SELECT COUNT(*) AS n FROM ${TABLE} WHERE provider = ?`).get(providerId).n;
       const stats = { total, examined: 0, checked: 0, listed: 0, unlisted: 0, unknown: 0, opened: 0, cancelled: 0, blocked: false, passCompleted: false, cursor: metaGet(`cursor_${providerId}`) || '' };
       if (!total) { summary.providers[providerId] = stats; continue; }
 
       const conc = providerId === 'spaceship' ? o.spaceshipConcurrency : o.atomConcurrency;
+      const batchSize = providerId === 'atom' ? o.atomBatch : o.batch;
       while (clock() - pStart < perProviderBudgetMs) {
-        const rows = selectBatch.all(providerId, stats.cursor, o.batch);
+        const rows = selectBatch.all(providerId, stats.cursor, batchSize);
         if (!rows.length) {
           stats.cursor = '';
           stats.passCompleted = true;
@@ -770,10 +782,7 @@ async function runAiMarketSweep(db, options = {}) {
     summary.flips = await processMarketFlips(db, { confirmDomain, resolveNs, inspectRdap }, o);
     summary.ms = clock() - startedAt;
     metaSet('last_run', JSON.stringify({ ...summary, at: new Date(clock()).toISOString() }));
-    return summary;
-  } finally {
-    atomAgent.destroy();
-  }
+  return summary;
 }
 
 /** Read-only status summary for /api/sale-watch/freshness (never writes). */
