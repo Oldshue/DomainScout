@@ -114,7 +114,23 @@ function readRefreshJournal(filePath) {
 
 function writeRefreshEvent(filePath, resourceKey, event) {
   const journal = readRefreshJournal(filePath);
+  const prior = journal[resourceKey] || null;
+  const carried = {};
+  if ((event?.status === 'running' || event?.status === 'failed') && !event.lastVerifiedAt && prior) {
+    if (prior.status === 'unchanged' && (prior.verifiedAt || prior.completedAt)) {
+      carried.lastVerifiedAt = prior.verifiedAt || prior.completedAt;
+      carried.lastVerifiedGenerationId = prior.generationId || null;
+      carried.lastVerifiedSnapshotSha256 = prior.snapshotSha256 || null;
+      carried.lastVerifiedNormalizationVersion = prior.normalizationVersion;
+    } else if (prior.lastVerifiedAt) {
+      carried.lastVerifiedAt = prior.lastVerifiedAt;
+      carried.lastVerifiedGenerationId = prior.lastVerifiedGenerationId || null;
+      carried.lastVerifiedSnapshotSha256 = prior.lastVerifiedSnapshotSha256 || null;
+      carried.lastVerifiedNormalizationVersion = prior.lastVerifiedNormalizationVersion;
+    }
+  }
   journal[resourceKey] = {
+    ...carried,
     ...event,
     recordedAt: event.recordedAt || new Date().toISOString(),
   };

@@ -23,7 +23,6 @@ const { scrapeGoDaddy, revalidateGoDaddyInventory } = require('../scrapers/godad
 const { runMarketplaces }= require('../scrapers/marketplaces');
 const { runWhoisExpiry } = require('../scrapers/whois-expiry');
 const { enrichDomains, checkTldsTaken } = require('../enrichment');
-const { indexAllPendingZoneFiles }      = require('./zone-indexer');
 const { purgeEndedAuctions }            = require('./auction-cleanup');
 const {
   getGoDaddyInventoryCacheMeta,
@@ -155,7 +154,12 @@ function baseNameFromDomain(domain) {
 }
 
 function hydrateTldCountsFromVerifiedCache(domains) {
-  return hydrateProviderExtensionEvidence(db, domains, getSupportedTldUniverse());
+  // Large provider inventories (>= 100k rows) always use the base_tld_counts
+  // covering-index scan and never read tld_check_cache / zone_index.db.
+  const universe = Array.isArray(domains) && domains.length >= 100_000
+    ? null
+    : getSupportedTldUniverse();
+  return hydrateProviderExtensionEvidence(db, domains, universe);
 }
 
 function insertDomains(domains, { updateExisting = false, gdUpsert = false, batchSize = 10000 } = {}) {
@@ -400,10 +404,6 @@ async function refreshGoDaddyInventory(summary = {}, options = {}) {
     console.log('[GoDaddy] Refreshing bulk inventory...');
     const godaddyDomains = await scrapeGoDaddy();
     const snapshotEvidence = godaddyDomains.snapshotEvidence || {};
-    // Snapshot evidence is read-only and must be present for every refresh. Large
-    // provider inventories live only in their bounded atomic snapshot; duplicating
-    // them in the general SQLite corpus multiplies every row across dozens of indexes.
-    hydrateTldCountsFromVerifiedCache(godaddyDomains);
     const godaddyAuctions = [];
     const godaddyCloseouts = [];
     for (let i = 0; i < godaddyDomains.length; i += 1) {
@@ -411,7 +411,8 @@ async function refreshGoDaddyInventory(summary = {}, options = {}) {
       if (d.stream === 'godaddy-auction') godaddyAuctions.push(d);
       else if (d.stream === 'godaddy-closeout') godaddyCloseouts.push(d);
     }
-    // Release the combined 1M-row array before sorting and publishing snapshots.
+    // Release the combined 1M-row array immediately before validation, hydration,
+    // sorting, and snapshot publication so peak heap stays well below container OOM.
     godaddyDomains.length = 0;
     const auctionValidation = validateGoDaddyInventorySnapshot('godaddy-auction', godaddyAuctions);
     const closeoutValidation = validateGoDaddyInventorySnapshot('godaddy-closeout', godaddyCloseouts);
@@ -421,44 +422,71 @@ async function refreshGoDaddyInventory(summary = {}, options = {}) {
         ...closeoutValidation.errors.map(error => `closeout ${error}`),
       ].join('; ')}`);
     }
+    const reason = process.env.DOMAINSCOUT_SCRAPE_REASON || 'unspecified';
     const generatedAt = new Date().toISOString();
-    const auctionManifest = writeGoDaddyInventoryCache('godaddy-auction', godaddyAuctions, {
-      generatedAt,
-      evidence: snapshotEvidence.auction || null,
-      validation: auctionValidation,
-    });
-    const closeoutManifest = writeGoDaddyInventoryCache('godaddy-closeout', godaddyCloseouts, {
-      generatedAt,
-      evidence: snapshotEvidence.closeout || null,
-      validation: closeoutValidation,
-    });
-    for (const [stream, validation, manifest] of [
-      ['godaddy-auction', auctionValidation, auctionManifest],
-      ['godaddy-closeout', closeoutValidation, closeoutManifest],
-    ]) {
-      recordGoDaddyRefreshEvent(stream, {
+    let closeoutPublished = false;
+    let auctionPublished = false;
+    try {
+      // Process and free the smaller closeout feed first so all 260k closeout rows
+      // are released before hydrating, sorting, and writing 750k+ auction rows.
+      hydrateTldCountsFromVerifiedCache(godaddyCloseouts);
+      const closeoutManifest = writeGoDaddyInventoryCache('godaddy-closeout', godaddyCloseouts, {
+        generatedAt,
+        evidence: snapshotEvidence.closeout || null,
+        validation: closeoutValidation,
+      });
+      recordGoDaddyRefreshEvent('godaddy-closeout', {
         status: 'succeeded',
-        reason: process.env.DOMAINSCOUT_SCRAPE_REASON || 'unspecified',
+        reason,
         startedAt,
         completedAt: generatedAt,
-        count: validation.count,
-        generationId: manifest.generationId,
-        snapshotSha256: manifest.snapshotSha256,
+        count: closeoutValidation.count,
+        generationId: closeoutManifest.generationId,
+        snapshotSha256: closeoutManifest.snapshotSha256,
       });
+      closeoutPublished = true;
+      const closeoutCount = godaddyCloseouts.length;
+      logRun.run({ stream: 'godaddy-closeout', domains_found: closeoutCount, domains_new: 0, error: null });
+      refreshSavedListings('godaddy-closeout', godaddyCloseouts);
+      godaddyCloseouts.length = 0;
+
+      hydrateTldCountsFromVerifiedCache(godaddyAuctions);
+      const auctionManifest = writeGoDaddyInventoryCache('godaddy-auction', godaddyAuctions, {
+        generatedAt,
+        evidence: snapshotEvidence.auction || null,
+        validation: auctionValidation,
+      });
+      recordGoDaddyRefreshEvent('godaddy-auction', {
+        status: 'succeeded',
+        reason,
+        startedAt,
+        completedAt: generatedAt,
+        count: auctionValidation.count,
+        generationId: auctionManifest.generationId,
+        snapshotSha256: auctionManifest.snapshotSha256,
+      });
+      auctionPublished = true;
+      const auctionCount = godaddyAuctions.length;
+      logRun.run({ stream: 'godaddy-auction', domains_found: auctionCount, domains_new: 0, error: null });
+      refreshSavedListings('godaddy-auction', godaddyAuctions);
+      godaddyAuctions.length = 0;
+
+      summary['godaddy-auction'] = { found: auctionCount, new: 0, snapshotOnly: true };
+      summary['godaddy-closeout'] = { found: closeoutCount, new: 0, snapshotOnly: true };
+      console.log(`  GoDaddy snapshot-only refresh: ${auctionCount} auctions, ${closeoutCount} closeouts`);
+    } catch (publishErr) {
+      publishErr._godaddyPublished = { closeoutPublished, auctionPublished };
+      throw publishErr;
     }
-    logRun.run({ stream: 'godaddy-auction', domains_found: godaddyAuctions.length, domains_new: 0, error: null });
-    logRun.run({ stream: 'godaddy-closeout', domains_found: godaddyCloseouts.length, domains_new: 0, error: null });
-    refreshSavedListings('godaddy', (function* iterateGoDaddyRows() {
-      yield* godaddyCloseouts;
-      yield* godaddyAuctions;
-    })());
-    summary['godaddy-auction'] = { found: godaddyAuctions.length, new: 0, snapshotOnly: true };
-    summary['godaddy-closeout'] = { found: godaddyCloseouts.length, new: 0, snapshotOnly: true };
-    console.log(`  GoDaddy snapshot-only refresh: ${godaddyAuctions.length} auctions, ${godaddyCloseouts.length} closeouts`);
   } catch (err) {
     console.error('[GoDaddy] Error:', err.message);
     const completedAt = new Date().toISOString();
-    for (const stream of ['godaddy-auction', 'godaddy-closeout']) {
+    const published = err?._godaddyPublished || {};
+    for (const [stream, alreadyPublished] of [
+      ['godaddy-auction', Boolean(published.auctionPublished)],
+      ['godaddy-closeout', Boolean(published.closeoutPublished)],
+    ]) {
+      if (alreadyPublished) continue;
       recordGoDaddyRefreshEvent(stream, {
         status: 'failed',
         reason: process.env.DOMAINSCOUT_SCRAPE_REASON || 'unspecified',
@@ -663,6 +691,7 @@ async function scrapeAll(options = {}) {
 
   if (includeCZDS) {
     console.log('[ZoneIndex] Triggering zone file indexing...');
+    const { indexAllPendingZoneFiles } = require('./zone-indexer');
     indexAllPendingZoneFiles().catch(err => console.error('[ZoneIndex post-scrape]', err.message));
   }
 

@@ -456,7 +456,14 @@ function readLargeProviderSnapshotMeta(stream) {
     lastAttempt.generationId === source.generationId &&
     lastAttempt.snapshotSha256 === source.snapshotSha256 &&
     lastAttempt.normalizationVersion === source.evidence?.normalizationVersion;
-  const verifiedAt = revalidationMatches ? lastAttempt.verifiedAt || lastAttempt.completedAt : source.generatedAt || null;
+  const carriedRevalidationMatches = (lastAttempt?.status === 'running' || lastAttempt?.status === 'failed') &&
+    Boolean(lastAttempt.lastVerifiedAt) &&
+    lastAttempt.lastVerifiedGenerationId === source.generationId &&
+    lastAttempt.lastVerifiedSnapshotSha256 === source.snapshotSha256 &&
+    lastAttempt.lastVerifiedNormalizationVersion === source.evidence?.normalizationVersion;
+  const verifiedAt = revalidationMatches
+    ? lastAttempt.verifiedAt || lastAttempt.completedAt
+    : (carriedRevalidationMatches ? lastAttempt.lastVerifiedAt : source.generatedAt || null);
   const verifiedAtMs = Date.parse(verifiedAt || '');
   const meta = {
     stream,

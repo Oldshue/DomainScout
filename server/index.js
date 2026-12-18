@@ -166,7 +166,7 @@ const { lookupDynadotListing, boardConfigured: dynadotBoardConfigured } = requir
 const { isStaticStream, knownStreams, knownStreamsAsync, streamCounts, streamCountsAsync, shouldUseCachedTotal } = require('./known-streams');
 const { getGoDaddyInventoryCacheMeta, isGoDaddyInventoryStream,
         readGoDaddyInventoryCache, readGoDaddyInventoryDomainMap, readGoDaddyInventoryDomainMapIfCached,
-        readGoDaddyInventoryIndex, writeGoDaddyInventoryCache } = require('./godaddy-cache');
+        readGoDaddyInventoryIndex, recordGoDaddyRefreshEvent, writeGoDaddyInventoryCache } = require('./godaddy-cache');
 const {
   normalizeMarketSiblingDateWindow,
   marketSiblingTargetIdentity,
@@ -180,7 +180,7 @@ const {
   releaseLargeProviderSnapshotCaches,
   readLargeProviderSnapshotMeta,
 } = require('./large-provider-snapshot');
-const { evaluateSnapshotHealth } = require('./snapshot-health');
+const { evaluateSnapshotHealth, readRefreshJournal } = require('./snapshot-health');
 const { scheduleStartupRefresh } = require('./startup-refresh-scheduler');
 const { createRefreshLeaseManager } = require('./refresh-lease');
 const { hydrateProviderSnapshotPage } = require('./provider-page-hydration');
@@ -1286,7 +1286,8 @@ const fileCacheBudget = process.env.RAILWAY_VOLUME_MOUNT_PATH ? startFileCacheBu
 const GODADDY_REFRESH_MAX_OLD_SPACE_MB = childHeapCeilingMb({
   explicit: process.env.DOMAINSCOUT_GODADDY_REFRESH_MAX_OLD_SPACE_MB,
   limitBytes: containerMemoryLimitBytes(),
-  share: 0.38,
+  share: 0.28,
+  minMb: 2048,
 });
 let lastGoDaddyRefreshAttempt = 0;
 let goDaddyRefreshFailures = 0;
@@ -1408,6 +1409,25 @@ function startGoDaddyRefreshWorker(reason, { force = false, maxAgeMs = GODADDY_R
     else {
       goDaddyRefreshFailures += 1;
       goDaddyRefreshNotBeforeMs = Date.now() + failureBackoffMs(goDaddyRefreshFailures);
+      // If the child was killed abruptly (e.g. SIGKILL/OOM) before its catch block
+      // could run, clear any dangling 'running' journal entry so health never stays
+      // wedged in refreshing: true.
+      const failedAt = new Date().toISOString();
+      const failureError = signal ? `refresh process killed by ${signal}` : `refresh process exited with code ${code}`;
+      const journal = readRefreshJournal(path.join(DATA_BASE_PATH, 'external-snapshot-refresh.json'));
+      for (const stream of ['godaddy-auction', 'godaddy-closeout']) {
+        try {
+          if (journal[stream]?.status === 'running') {
+            recordGoDaddyRefreshEvent(stream, {
+              status: 'failed',
+              reason,
+              startedAt: journal[stream].startedAt || lock.startedAt,
+              completedAt: failedAt,
+              error: failureError,
+            });
+          }
+        } catch (_) {}
+      }
     }
     console.log(`[GoDaddy] Live inventory refresh pid ${child.pid} finished (${signal || code})${code === 0 ? '' : `; failure ${goDaddyRefreshFailures}, next automatic attempt after ${new Date(goDaddyRefreshNotBeforeMs).toISOString()}`}`);
     releaseGoDaddyRefreshLock(child.pid);
@@ -6941,9 +6961,15 @@ app.get('/api/streams', async (_req, res) => {
   }
 });
 
-app.get('/api/agentforge/streams', (_req, res) => {
+let _agentforgeStreamsCache = null;
+const AGENTFORGE_STREAMS_CACHE_TTL_MS = 60_000;
+
+app.get('/api/agentforge/streams', async (_req, res) => {
   try {
-    const rows = db.prepare(`
+    if (_agentforgeStreamsCache && (Date.now() - _agentforgeStreamsCache.at) < AGENTFORGE_STREAMS_CACHE_TTL_MS) {
+      return res.json(_agentforgeStreamsCache.payload);
+    }
+    const streamSql = `
       SELECT
         stream,
         COUNT(*) AS total,
@@ -6955,12 +6981,29 @@ app.get('/api/agentforge/streams', (_req, res) => {
       WHERE ${activeAuctionWhere()}
       GROUP BY stream
       ORDER BY total DESC
-    `).all();
-    res.json({
+    `;
+    const rows = DB_READ_WORKER_ENABLED
+      ? await dbReadQuery(streamSql, {}, 30_000, 'analytics')
+      : db.prepare(streamSql).all();
+    const scrapeByStream = new Map();
+    if (DB_READ_WORKER_ENABLED) {
+      const scrapeRows = await dbReadQuery(
+        `SELECT stream, ran_at, domains_found, domains_new, error FROM scrape_log ORDER BY ran_at DESC LIMIT 200`,
+        {},
+        10_000,
+        'analytics',
+      ).catch(() => []);
+      for (const s of scrapeRows) {
+        if (s?.stream && !scrapeByStream.has(s.stream)) scrapeByStream.set(s.stream, s);
+      }
+    }
+    const payload = {
       source: 'DomainScout stream inventory',
       generatedAt: new Date().toISOString(),
       streams: rows.map(row => {
-        const scrapeInfo = latestScrapeForStream(row.stream);
+        const scrapeInfo = DB_READ_WORKER_ENABLED
+          ? (scrapeByStream.get(row.stream) || null)
+          : latestScrapeForStream(row.stream);
         const closeout = isGoDaddyCloseoutStream(row.stream);
         return {
           stream: row.stream,
@@ -6984,7 +7027,9 @@ app.get('/api/agentforge/streams', (_req, res) => {
         };
       }),
       aliases: Object.fromEntries(AGENTFORGE_STREAM_ALIASES),
-    });
+    };
+    _agentforgeStreamsCache = { at: Date.now(), payload };
+    res.json(payload);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
