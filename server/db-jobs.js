@@ -141,6 +141,37 @@ const JOBS = {
       try { listingDb.close(); } catch { /* advisory */ }
     }
   },
+  // .ai Marketplace listing-flip sweep (Spaceship SellerHub + Atom Premium):
+  // tracks .ai listings that close while staying on Spaceship/Atom nameservers.
+  'sale-watch-ai-market-sweep': async (_domainsDb, args) => {
+    const Database = require('better-sqlite3');
+    const listingSweep = require('./sale-watch-listing-sweep');
+    const aiSweep = require('./sale-watch-ai-market-sweep');
+    const listingDb = listingSweep.openListingDb(args.saleWatchDbPath, { move: true });
+    let db = null;
+    try {
+      db = new Database(args.saleWatchDbPath);
+      db.pragma('busy_timeout = 30000');
+      require('./sale-watch-reconstruction').configureSaleWatchDb(db);
+      let store = null;
+      try { store = require('./recent-registration-corpus').createS3ObjectStore(process.env); } catch { store = null; }
+      const universe = args.refreshUniverse
+        ? await aiSweep.refreshAiMarketUniverse(listingDb, {
+            dataDir: args.dataDir || process.env.DOMAINSCOUT_DATA_DIR || '/data',
+            store,
+            prefix: process.env.DOMAINSCOUT_UNIVERSE_S3_PREFIX || undefined,
+          })
+        : null;
+      const result = await aiSweep.runAiMarketSweep(listingDb, {
+        ledgerDb: db,
+        budgetMs: args.budgetMs,
+      });
+      return { universe, ...result };
+    } finally {
+      try { db && db.close(); } catch { /* advisory */ }
+      try { listingDb.close(); } catch { /* advisory */ }
+    }
+  },
   // Registration clusters: the day's cluster pass, then the join of cluster
   // members against listings and sales. Both walk sale_watch.db and
   // zone_index.db with synchronous statements.

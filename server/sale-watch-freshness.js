@@ -287,6 +287,8 @@ function readFreshnessParts(db, params = {}, deps = {}) {
     disk: diskFree(params.dataDir, deps.statfs),
     // Sales that close at Afternic with the name still on its nameservers (null: the lane has not run here).
     listingSweep: safe(() => require('./sale-watch-listing-sweep').listingSweepStatus(db), null),
+    // .ai Spaceship SellerHub + Atom Premium listing-flip lane (null: not yet run here).
+    aiMarketSweep: safe(() => require('./sale-watch-ai-market-sweep').aiMarketSweepStatus(db), null),
   };
 }
 

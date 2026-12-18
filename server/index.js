@@ -9954,6 +9954,33 @@ async function runListingSweepLoop() {
   }
 }
 if (LISTING_SWEEP_ENABLED) { const timer = setTimeout(() => { runListingSweepLoop(); }, 6 * 60_000); timer.unref?.(); }
+// .ai Spaceship SellerHub + Atom Premium listing-flip sweep (server/sale-watch-ai-market-sweep.js).
+const AI_MARKET_SWEEP_ENABLED = LISTING_SWEEP_ENABLED && process.env.DOMAINSCOUT_SALE_WATCH_AI_MARKET_SWEEP !== '0';
+async function runAiMarketSweepLoop() {
+  let universeCheckedAt = 0;
+  for (;;) {
+    let pauseMs = 15 * 60_000;
+    try {
+      saleWatchMigration.assertMigrationReady();
+      const saleWatchDbPath = path.join(DATA_BASE_PATH, 'sale_watch.db');
+      const refreshUniverse = Date.now() - universeCheckedAt > 60 * 60_000;
+      if (refreshUniverse) universeCheckedAt = Date.now();
+      const result = await require('./db-jobs').runDbJob('sale-watch-ai-market-sweep', {
+        args: { saleWatchDbPath, dataDir: DATA_BASE_PATH, refreshUniverse, budgetMs: 6 * 60_000 },
+        timeoutMs: 12 * 60_000,
+      });
+      const counts = result && result.result ? result.result : result;
+      console.log(`[SaleWatchAiMarketSweep] ${JSON.stringify(counts)}`);
+      const allDone = counts && counts.providers && Object.values(counts.providers).every(p => !p.total || p.passCompleted);
+      pauseMs = allDone ? 30 * 60_000 : 2 * 60_000;
+    } catch (err) {
+      console.warn('[SaleWatchAiMarketSweep] run failed:', err.message);
+      pauseMs = 5 * 60_000;
+    }
+    await new Promise(resolve => { const timer = setTimeout(resolve, pauseMs); timer.unref?.(); });
+  }
+}
+if (AI_MARKET_SWEEP_ENABLED) { const timer = setTimeout(() => { runAiMarketSweepLoop(); }, 8 * 60_000); timer.unref?.(); }
 // Remote workers add source addresses to the same pass (server/sale-watch-listing-remote.js). Each
 // exchange is a child process with its own connection; the cloud's own sweep never waits on one.
 require('./sale-watch-listing-remote').registerListingSweepRemoteRoutes(app, {
