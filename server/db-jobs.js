@@ -100,6 +100,7 @@ const JOBS = {
       if (repaired) console.log(`[SaleWatchListingSweep] repair ${JSON.stringify(repaired)}`);
       const result = await sweep.runListingSweep(listingDb, {
         ledgerDb: db,
+        domainsDbPath: require('node:path').join(require('node:path').dirname(args.saleWatchDbPath), 'domains.db'),
         budgetMs: args.budgetMs, concurrency: args.concurrency,
         resolveNs: domain => dns.resolveNs(domain).catch(() => null),
         // The one registry reader (paced per registry, with its own cooldowns).
@@ -164,6 +165,7 @@ const JOBS = {
         : null;
       const result = await aiSweep.runAiMarketSweep(listingDb, {
         ledgerDb: db,
+        domainsDbPath: require('node:path').join(require('node:path').dirname(args.saleWatchDbPath), 'domains.db'),
         budgetMs: args.budgetMs,
       });
       return { universe, ...result };

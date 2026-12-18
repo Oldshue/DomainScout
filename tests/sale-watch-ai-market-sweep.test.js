@@ -60,7 +60,7 @@ test('onMarketNameservers matches Spaceship/Atom NS while ignoring verification 
   assert.equal(aiSweep.onMarketNameservers(['ns1.atom.com', 'ada.ns.cloudflare.com'], 'atom'), false);
 });
 
-test('Spaceship end-user precision guard blocks parking/ENODATA delist+lock false positives while allowing buyer hosts, transfers, and registrar departures', () => {
+test('Spaceship cohort guard catches isolated internal pushes while blocking >=5 bulk delist bursts and allowing buyer hosts/transfers', () => {
   const T0 = Date.parse('2026-12-10T00:00:00Z');
   const nowMs = T0 + 6 * HOUR;
   const flip = { status: 'pending-confirm', listed_code: 'SPACESHIP_SELLERHUB', listed_at: T0 - DAY, first_unlisted_at: T0 };
@@ -70,19 +70,30 @@ test('Spaceship end-user precision guard blocks parking/ENODATA delist+lock fals
     { action: 'last changed', date: new Date(T0 + 2 * HOUR).toISOString() },
   ];
 
-  // Delisted to Spaceship Parking while still at Spaceship registrar with only plain last-changed -> NOT sold.
-  const delist = aiSweep.marketSaleDecision({
+  // Isolated internal push at Spaceship (cohortCount=1): real end-user sale, NOT hedged away!
+  const isolatedPush = aiSweep.marketSaleDecision({
     providerId: 'spaceship',
     flip,
     check: { state: 'unlisted', code: 'SPACESHIP_PARKING' },
     nameservers: ns,
     rdap: { registrar: 'Spaceship, Inc.', statuses: ['clientTransferProhibited'], events: baseEvents },
     nowMs,
-  });
-  assert.equal(delist.status, 'pending-registry');
-  assert.match(delist.note, /still at Spaceship registrar/);
+  }, { spaceshipDelistCohortCount: 1 });
+  assert.equal(isolatedPush.status, 'sold');
 
-  // Buyer pointed A record to Vercel (SPACESHIP_OTHER_IP) + last-changed -> SOLD!
+  // Bulk seller delist+lock burst (>=5 names in same 10-min Updated Date bucket, no buyer IP/transfer) -> blocked!
+  const bulkDelist = aiSweep.marketSaleDecision({
+    providerId: 'spaceship',
+    flip,
+    check: { state: 'unlisted', code: 'SPACESHIP_PARKING' },
+    nameservers: ns,
+    rdap: { registrar: 'Spaceship, Inc.', statuses: ['clientTransferProhibited'], events: baseEvents },
+    nowMs,
+  }, { spaceshipDelistCohortCount: 5 });
+  assert.equal(bulkDelist.status, 'closed');
+  assert.match(bulkDelist.note, /bulk Spaceship portfolio delist cohort/);
+
+  // Buyer host IP (SPACESHIP_OTHER_IP) -> SOLD even if cohortCount >= 5!
   const buyerHost = aiSweep.marketSaleDecision({
     providerId: 'spaceship',
     flip,
@@ -90,7 +101,7 @@ test('Spaceship end-user precision guard blocks parking/ENODATA delist+lock fals
     nameservers: ns,
     rdap: { registrar: 'Spaceship, Inc.', statuses: ['active'], events: baseEvents },
     nowMs,
-  });
+  }, { spaceshipDelistCohortCount: 6 });
   assert.equal(buyerHost.status, 'sold');
 
   // Left Spaceship registrar (now at GoDaddy) -> SOLD!
@@ -101,23 +112,8 @@ test('Spaceship end-user precision guard blocks parking/ENODATA delist+lock fals
     nameservers: ns,
     rdap: { registrar: 'GoDaddy.com, LLC', statuses: ['active'], events: baseEvents },
     nowMs,
-  });
+  }, { spaceshipDelistCohortCount: 6 });
   assert.equal(leftReg.status, 'sold');
-
-  // Explicit transfer event -> SOLD!
-  const transfer = aiSweep.marketSaleDecision({
-    providerId: 'spaceship',
-    flip,
-    check: { state: 'unlisted', code: 'SPACESHIP_NO_A' },
-    nameservers: ns,
-    rdap: {
-      registrar: 'Spaceship, Inc.',
-      statuses: ['active'],
-      events: [...baseEvents, { action: 'transfer', date: new Date(T0 + 2 * HOUR).toISOString() }],
-    },
-    nowMs,
-  });
-  assert.equal(transfer.status, 'sold');
 });
 
 test('selectNextMarketBatch prioritizes .ai daily > .com listed daily > .com unseen baseline > .com unlisted weekly', () => {

@@ -398,13 +398,60 @@ function onProviderNameservers(hosts, provider = PROVIDER) {
   return primary.length > 0 && primary.every(h => own.has(h));
 }
 
+const AFTERNIC_FAMILY_PROVIDERS = new Set(['Afternic', 'Dan']);
 const providerHostCache = new Map();
 function providerHosts(provider = PROVIDER) {
   if (!providerHostCache.has(provider)) {
     const { SELLER_NAMESERVERS } = require('./nameserver-classes');
-    providerHostCache.set(provider, new Set(SELLER_NAMESERVERS.filter(e => e.provider === provider).map(e => String(e.nameserver).toLowerCase().replace(/\.$/, ''))));
+    const wanted = provider === PROVIDER ? AFTERNIC_FAMILY_PROVIDERS : new Set([provider]);
+    providerHostCache.set(provider, new Set(SELLER_NAMESERVERS.filter(e => wanted.has(e.provider)).map(e => String(e.nameserver).toLowerCase().replace(/\.$/, ''))));
   }
   return providerHostCache.get(provider);
+}
+
+const RESELLER_AUCTION_STREAMS = Object.freeze(['godaddy-auction', 'godaddy-closeout', 'dropcatch-auction', 'namecheap-auction', 'pending-delete', 'dropped']);
+/**
+ * Checks whether a domain appeared in an expired-auction / drop stream in
+ * domains.db within [-14d, +3d] of the observed flip date (meaning the change
+ * is a reseller auction/drop transfer, NOT an end-user retail sale). Never
+ * excludes domains bought at auction months earlier and resold retail later.
+ */
+function createRecentAuctionChecker(domainsDbOrPath) {
+  let db = null;
+  let owned = false;
+  try {
+    if (domainsDbOrPath && typeof domainsDbOrPath.prepare === 'function') {
+      db = domainsDbOrPath;
+    } else if (typeof domainsDbOrPath === 'string' && fs.existsSync(domainsDbOrPath)) {
+      const Database = require('better-sqlite3');
+      db = new Database(domainsDbOrPath, { readonly: true, fileMustExist: true });
+      db.pragma('busy_timeout = 5000');
+      owned = true;
+    }
+  } catch { db = null; }
+  if (!db) return { check: () => null, close: () => {} };
+  let stmt = null;
+  try {
+    stmt = db.prepare(`SELECT stream, auction_end FROM domains WHERE domain = ? AND stream IN (${RESELLER_AUCTION_STREAMS.map(() => '?').join(',')})`);
+  } catch { stmt = null; }
+  return {
+    check(domain, refMs) {
+      if (!stmt || !domain || !Number.isFinite(refMs)) return null;
+      try {
+        const rows = stmt.all(String(domain).toLowerCase(), ...RESELLER_AUCTION_STREAMS);
+        const lo = refMs - 14 * DAY;
+        const hi = refMs + 3 * DAY;
+        for (const row of rows) {
+          const t = Date.parse(row.auction_end || '');
+          if (Number.isFinite(t) && t >= lo && t <= hi) {
+            return { stream: row.stream, auctionEnd: row.auction_end };
+          }
+        }
+      } catch { /* advisory */ }
+      return null;
+    },
+    close() { if (owned && db) { try { db.close(); } catch { /* ignore */ } } },
+  };
 }
 
 /**
@@ -729,7 +776,7 @@ async function refreshListingUniverse(db, options = {}) {
   for (;;) {
     const rows = page.all(newest, after);
     if (!rows.length) break;
-    for (const row of rows) if (row.provider === PROVIDER) await put(row.domain, uday);
+    for (const row of rows) if (AFTERNIC_FAMILY_PROVIDERS.has(row.provider)) await put(row.domain, uday);
     after = rows[rows.length - 1].domain;
   }
   return finish(newest, 'zone-ns-universe-seed', ['com'], []);
@@ -808,7 +855,9 @@ async function processFlips(db, deps, options = {}) {
   const relist = db.prepare(`UPDATE ${TABLE} SET state = ?, checked_at = ?, listed_at = ?, listed_state = ? WHERE domain = ?`);
   if (ledgerDb !== db) ensureListingSchema(ledgerDb);
   const saveSale = ledgerDb.prepare(`INSERT INTO ${SALES_TABLE}(domain, day, ledger_id, found_at, evidence_json) VALUES (?, ?, ?, ?, ?) ON CONFLICT(domain) DO UPDATE SET day = excluded.day, ledger_id = excluded.ledger_id, found_at = excluded.found_at, evidence_json = excluded.evidence_json`);
+  const auctionChecker = createRecentAuctionChecker(o.domainsDb || o.domainsDbPath || null);
   let ledgerReady = false;
+  try {
   await mapLimit(due.slice(0, o.maxFlipsPerRun), o.flipConcurrency, async flip => {
     const lander = await deps.checkLander(flip.domain);
     let nameservers = null;
@@ -821,7 +870,13 @@ async function processFlips(db, deps, options = {}) {
       }
     }
     const nowMs = clock();
-    const decision = saleDecision({ flip, lander, nameservers, rdap, nowMs }, o);
+    let decision = saleDecision({ flip, lander, nameservers, rdap, nowMs }, o);
+    if (decision.status === 'sold') {
+      const recentAuction = auctionChecker.check(flip.domain, flip.first_unlisted_at);
+      if (recentAuction) {
+        decision = { status: 'closed', confirmed: true, registry: decision.registry, note: `recent expired auction (${recentAuction.stream})` };
+      }
+    }
     counts.checked += 1;
     if (decision.registryFailed) counts.registryFailed += 1;
     const fields = {
@@ -852,6 +907,9 @@ async function processFlips(db, deps, options = {}) {
       update.run(fields);
     }).immediate());
   });
+  } finally {
+    auctionChecker.close();
+  }
   return counts;
 }
 
@@ -1473,5 +1531,5 @@ module.exports = {
   sweptZones, LISTING_DB_FILE, listingDbPath, openListingDb, TABLE, FLIPS_TABLE, SALES_TABLE, META_TABLE, LEASES_TABLE, CLOUD_WORKER, PROVIDER, CLASSIFICATION, REASON, DEFAULTS, LANDER_CODES, ACTIVE_FLIPS,
   S_UNSEEN, S_BUY_NOW, S_MAKE_OFFER, S_UNLISTED,
   ensureListingSchema, parseLanderLocation, nextListingState, registryChange, onProviderNameservers, saleDecision,
-  createLanderClient, checkBatch, createCheckPool, refreshListingUniverse, processFlips, claimListingBatch, applyListingResults, releaseListingLease, repairDegradedReads, runListingSweep, recordRun, listingSweepStatus, listingSale, listingSaleDays,
+  createLanderClient, checkBatch, createCheckPool, createRecentAuctionChecker, refreshListingUniverse, processFlips, claimListingBatch, applyListingResults, releaseListingLease, repairDegradedReads, runListingSweep, recordRun, listingSweepStatus, listingSale, listingSaleDays,
 };

@@ -95,7 +95,7 @@ test('inspectRdap falls back to paced whois.nic.ai when Identity Digital RDAP re
   discovery.resetRdapRegistryState();
 });
 
-test('onProviderNameservers ignores Afternic ownership verification NS hosts', () => {
+test('onProviderNameservers ignores Afternic ownership verification NS hosts and includes Dan/Undeveloped', () => {
   assert.equal(
     sweep.onProviderNameservers(['ns1.afternic.com', 'ns2.afternic.com', 'verification-impfs3ipdduvzmphm4whcx.ns101.verify.hn']),
     true
@@ -104,6 +104,8 @@ test('onProviderNameservers ignores Afternic ownership verification NS hosts', (
     sweep.onProviderNameservers(['ns1.afternic.com', 'ns2.afternic.com', 'abc123.verify-domain.com']),
     true
   );
+  assert.equal(sweep.onProviderNameservers(['ns1.dan.com', 'ns2.dan.com']), true);
+  assert.equal(sweep.onProviderNameservers(['ns1.undeveloped.com', 'ns2.undeveloped.com']), true);
   assert.equal(
     sweep.onProviderNameservers(['ada.ns.cloudflare.com', 'verification-impfs3ipdduvzmphm4whcx.ns101.verify.hn']),
     false
@@ -112,6 +114,18 @@ test('onProviderNameservers ignores Afternic ownership verification NS hosts', (
     sweep.onProviderNameservers(['verification-impfs3ipdduvzmphm4whcx.ns101.verify.hn']),
     false
   );
+});
+
+test('createRecentAuctionChecker excludes expired auctions within 14d while allowing older auction flips resold retail', () => {
+  const domDb = new Database(':memory:');
+  domDb.exec('CREATE TABLE domains (domain TEXT, stream TEXT, auction_end TEXT)');
+  domDb.prepare('INSERT INTO domains VALUES (?, ?, ?)').run('recentauction.com', 'godaddy-auction', '2026-12-15T18:00:00Z');
+  domDb.prepare('INSERT INTO domains VALUES (?, ?, ?)').run('oldretailresale.com', 'godaddy-auction', '2026-05-05T18:00:00Z');
+  const checker = sweep.createRecentAuctionChecker(domDb);
+  const now = Date.parse('2026-12-18T12:00:00Z');
+  assert.equal(checker.check('recentauction.com', now)?.stream, 'godaddy-auction');
+  assert.equal(checker.check('oldretailresale.com', now), null, 'May auction resold in Dec is a real retail sale');
+  checker.close();
 });
 
 test('processFlips filters due pending-registry rows in SQL so recently-checked older rows never starve newer flips', async () => {

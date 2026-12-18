@@ -59,6 +59,8 @@ const DAY = 86400000;
 
 const VERIFICATION_NS_PATTERN = /(?:^|\.)(?:verify\.hn|verify-domain\.com)$/i;
 const SPACESHIP_REGISTRAR_PATTERN = /\bspaceship\b/i;
+const SPACESHIP_BULK_DELIST_MIN = 5;
+const SPACESHIP_BULK_WINDOW_MS = 10 * 60000;
 
 const PROVIDERS = Object.freeze({
   spaceship: Object.freeze({
@@ -663,20 +665,24 @@ function marketSaleDecision({ providerId, flip, check, nameservers = null, rdap 
       note: watchOver ? 'no registry change in 14 days' : registry.reason,
     };
   }
-  // End-user precision guard for Spaceship SellerHub: require either a buyer
-  // host IP (SPACESHIP_OTHER_IP), an explicit registry transfer event, or a
-  // registrar outside Spaceship. Avoids false positives if a Spaceship seller
-  // delists to Spaceship Parking / ENODATA and toggles transfer lock.
+  // Bulk-delist cohort guard for Spaceship SellerHub (no hedging on isolated
+  // end-user internal pushes!): real end-user Spaceship checkouts default to an
+  // internal push at Spaceship (keeping Registrar: Spaceship, Inc., updating
+  // Updated Date, and clearing the SellerHub A record before site launch).
+  // Isolated flips are genuine end-user sales. Only suppress a bulk burst
+  // (>= 5 Spaceship names sharing the same 10-min Updated Date bucket while
+  // staying at Spaceship registrar without a transfer or buyer host IP).
   if (providerId === 'spaceship') {
     const isTransfer = registry.event === 'transfer';
     const leftSpaceshipRegistrar = Boolean(rdap.registrar && !SPACESHIP_REGISTRAR_PATTERN.test(rdap.registrar));
     const buyerHostIp = check.code === 'SPACESHIP_OTHER_IP';
-    if (!isTransfer && !leftSpaceshipRegistrar && !buyerHostIp) {
+    const cohortCount = Number(options.spaceshipDelistCohortCount || 0);
+    if (!isTransfer && !leftSpaceshipRegistrar && !buyerHostIp && cohortCount >= SPACESHIP_BULK_DELIST_MIN) {
       return {
-        status: watchOver ? 'closed' : 'pending-registry',
+        status: 'closed',
         confirmed: true,
         registry: summary,
-        note: watchOver ? 'no buyer transfer or host in 14 days' : 'still at Spaceship registrar without transfer or buyer host',
+        note: `bulk Spaceship portfolio delist cohort (${cohortCount} names)`,
       };
     }
   }
@@ -741,9 +747,31 @@ async function processMarketFlips(db, deps, options = {}) {
     VALUES (?, ?, ?, ?, ?)
     ON CONFLICT(domain) DO UPDATE SET day = excluded.day, ledger_id = excluded.ledger_id, found_at = excluded.found_at, evidence_json = excluded.evidence_json
   `);
+  const auctionChecker = listingSweep.createRecentAuctionChecker(o.domainsDb || o.domainsDbPath || null);
+  // Pre-collect existing Spaceship 10-minute registry.date buckets from recent
+  // flips so bulk seller delist+lock bursts (>= 5 names in 10 min) are caught
+  // without hedging on isolated end-user Spaceship internal pushes.
+  const spaceshipDateBuckets = new Map();
+  const bucketOf = iso => {
+    const ms = Date.parse(iso || '');
+    return Number.isFinite(ms) ? Math.floor(ms / SPACESHIP_BULK_WINDOW_MS) : null;
+  };
+  const recentSpaceFlips = db.prepare(
+    `SELECT domain, registry_json FROM ${FLIPS_TABLE} WHERE provider = 'spaceship' AND updated_at >= ?`
+  ).all(now0 - 14 * DAY);
+  for (const r of recentSpaceFlips) {
+    const reg = parseJson(r.registry_json, null);
+    const b = reg && reg.event === 'last changed' ? bucketOf(reg.date) : null;
+    if (b != null) {
+      if (!spaceshipDateBuckets.has(b)) spaceshipDateBuckets.set(b, new Set());
+      spaceshipDateBuckets.get(b).add(r.domain);
+    }
+  }
   let ledgerReady = false;
 
-  await mapLimit(due, o.flipConcurrency, async flip => {
+  try {
+  // Phase 1: check landers, NS, and registry records for due flips.
+  const evaluated = await mapLimit(due, o.flipConcurrency, async flip => {
     const check = await deps.confirmDomain(flip.provider, flip.domain);
     let nameservers = null;
     let rdap = null;
@@ -755,8 +783,36 @@ async function processMarketFlips(db, deps, options = {}) {
         catch (err) { rdap = { error: String(err && err.message || err) }; }
       }
     }
+    if (flip.provider === 'spaceship' && rdap && !rdap.error) {
+      const reg = listingSweep.registryChange(rdap, flip.first_unlisted_at, { ...o, listedAtMs: flip.listed_at });
+      const b = reg && reg.changed && reg.event === 'last changed' ? bucketOf(reg.date) : null;
+      if (b != null) {
+        if (!spaceshipDateBuckets.has(b)) spaceshipDateBuckets.set(b, new Set());
+        spaceshipDateBuckets.get(b).add(flip.domain);
+      }
+    }
+    return { flip, check, nameservers, rdap };
+  });
+
+  // Phase 2: decide with full batch cohort visibility & recent-auction guard.
+  for (const { flip, check, nameservers, rdap } of evaluated) {
     const nowMs = clock();
-    const decision = marketSaleDecision({ providerId: flip.provider, flip, check, nameservers, rdap, nowMs }, o);
+    let cohortCount = 0;
+    if (flip.provider === 'spaceship' && rdap && !rdap.error) {
+      const reg = listingSweep.registryChange(rdap, flip.first_unlisted_at, { ...o, listedAtMs: flip.listed_at });
+      const b = reg && reg.changed && reg.event === 'last changed' ? bucketOf(reg.date) : null;
+      if (b != null && spaceshipDateBuckets.has(b)) cohortCount = spaceshipDateBuckets.get(b).size;
+    }
+    let decision = marketSaleDecision(
+      { providerId: flip.provider, flip, check, nameservers, rdap, nowMs },
+      { ...o, spaceshipDelistCohortCount: cohortCount }
+    );
+    if (decision.status === 'sold') {
+      const recentAuction = auctionChecker.check(flip.domain, flip.first_unlisted_at);
+      if (recentAuction) {
+        decision = { status: 'closed', confirmed: true, registry: decision.registry, note: `recent expired auction (${recentAuction.stream})` };
+      }
+    }
     counts.checked += 1;
     if (decision.registryFailed) counts.registryFailed += 1;
     const fields = {
@@ -797,7 +853,10 @@ async function processMarketFlips(db, deps, options = {}) {
       else if (decision.status === 'closed') counts.closed += 1;
       update.run(fields);
     }).immediate());
-  });
+  }
+  } finally {
+    auctionChecker.close();
+  }
 
   return counts;
 }
