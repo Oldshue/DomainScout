@@ -11535,6 +11535,7 @@ app.listen(PORT, () => {
   // warms; it receives a retryable 503 and the desktop remains responsive.
   scheduleWhenHeavyGateFree('cctld-index-startup', 60_000, () => startCctldIndexWorker('startup'));
   setInterval(() => startCctldIndexWorker('scheduled'), 5 * 60_000);
+  marketSiblingScanSupervisor.watch({ stream: 'godaddy-auction', sourceTlds: '.com', targetTlds: '.ai' });
   for (const spec of [
     { stream: 'godaddy-auction', sourceTlds: '*', targetTlds: '.ai' },
     { stream: 'godaddy-auction', sourceTlds: '*', targetTlds: '.io' },
