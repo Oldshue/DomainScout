@@ -99,10 +99,10 @@ const DEFAULT_ATOM_FRONT_IP = '52.20.84.62';
 const DEFAULTS = Object.freeze({
   budgetMs: 6 * 60000,
   spaceshipConcurrency: 40,
-  atomConcurrency: 2,
-  atomPaceMs: 160,
+  atomConcurrency: 1,
+  atomPaceMs: 350,
   batch: 200,
-  atomBatch: 40,
+  atomBatch: 25,
   httpTimeoutMs: 5000,
   confirmGapMs: 1 * HOUR,
   registryBeforeDays: 10,
