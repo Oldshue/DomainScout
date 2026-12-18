@@ -1468,13 +1468,9 @@ function startGoDaddyRefreshWorker(reason, { force = false, maxAgeMs = GODADDY_R
         console.log('[GoDaddy] Source identities revalidated unchanged; preserving query worker and sibling-scan generation');
       } else {
         recycleGoDaddyQueryWorker(['godaddy-auction']);
-        setTimeout(() => startMarketSiblingScan({
-          stream: 'godaddy-auction',
-          sourceTlds: '.com',
-          targetTlds: '.ai',
-          meta: getGoDaddyInventoryCacheMeta('godaddy-auction'),
-          reason: 'post-refresh-com-ai',
-        }), 1_000);
+        setTimeout(() => {
+          try { marketSiblingScanSupervisor.tick(); } catch (error) { console.warn(`[MarketSibling] post-refresh tick failed: ${error.message}`); }
+        }, 1_000);
       }
     }
   });
@@ -1669,6 +1665,9 @@ function startMarketSiblingScan({ stream, sourceTlds, targetTlds, meta, reason =
         console.warn(`[MarketSibling:${reason}] worker exited ${terminal.detail}`);
       }
       bustCache();
+      _takenTldPositiveCache.clear();
+      _takenProjectionCache.clear();
+      _cctldIdxState.clear();
       if (_marketSiblingScanChildren.get(key) === job) _marketSiblingScanChildren.delete(key);
       // The supervisor judges completion from the stored receipt and retries
       // with backoff until this snapshot's scan is complete.
@@ -1705,16 +1704,40 @@ function marketSiblingScanHealth() {
   }
 }
 
+function isCompleteMarketSiblingState(state, meta, cutoffMs = 0) {
+  const completedAt = Date.parse(state?.completed_at || '');
+  return Boolean(
+    state && state.status === 'complete' && state.snapshot_sha256 === meta?.snapshotSha256 &&
+    Number(state.checked_count) === Number(state.pair_count) && Number(state.unknown_count) === 0 &&
+    (!cutoffMs || (Number.isFinite(completedAt) && completedAt >= cutoffMs))
+  );
+}
+
+function findCompleteMarketSiblingState(stream, sourceTlds, targetKey, meta, cutoffMs = 0) {
+  const exact = marketSiblingScanState(stream, sourceTlds, targetKey);
+  if (isCompleteMarketSiblingState(exact, meta, cutoffMs)) return exact;
+  if (sourceTlds !== '*') {
+    const wildcard = marketSiblingScanState(stream, '*', targetKey);
+    if (isCompleteMarketSiblingState(wildcard, meta, cutoffMs)) return wildcard;
+  }
+  return null;
+}
+
 function requireCompleteMarketSiblingCoverage(query, stream, meta) {
   const sourceTlds = marketSiblingSourceKey(query);
   const targetTlds = marketSiblingTargetKey(query);
+  const direct = findCompleteMarketSiblingState(stream, sourceTlds, targetTlds, meta, 0);
+  if (direct) return { complete: true, sourceTlds, targetTlds, state: direct };
+  const targets = normalizeTakenInTlds(query?.takenIn);
+  if (targets.length > 1) {
+    const perTarget = targets.map(tld => findCompleteMarketSiblingState(stream, sourceTlds, tld, meta, 0));
+    if (perTarget.every(Boolean)) {
+      return { complete: true, sourceTlds, targetTlds, state: perTarget[0] };
+    }
+  }
   const state = marketSiblingScanState(stream, sourceTlds, targetTlds);
-  const complete = Boolean(
-    state && state.status === 'complete' && state.snapshot_sha256 === meta?.snapshotSha256 &&
-    Number(state.checked_count) === Number(state.pair_count) && Number(state.unknown_count) === 0
-  );
-  if (!complete) startMarketSiblingScan({ stream, sourceTlds, targetTlds, meta });
-  return { complete, sourceTlds, targetTlds, state };
+  startMarketSiblingScan({ stream, sourceTlds, targetTlds, meta });
+  return { complete: false, sourceTlds, targetTlds, state };
 }
 
 function cctldTakenIdxReady(tlds = []) {
@@ -4802,14 +4825,36 @@ function setTakenProjectionCache(key, value) {
 function completeMarketSiblingCoverage(query, stream, meta, cutoffMs) {
   const sourceTlds = marketSiblingSourceKey(query);
   const targetTlds = marketSiblingTargetKey(query);
-  const state = marketSiblingScanState(stream, sourceTlds, targetTlds);
-  const completedAt = Date.parse(state?.completed_at || '');
-  const complete = Boolean(
-    state && state.status === 'complete' && state.snapshot_sha256 === meta?.snapshotSha256 &&
-    Number(state.checked_count) === Number(state.pair_count) && Number(state.unknown_count) === 0 &&
-    Number.isFinite(completedAt) && completedAt >= cutoffMs
-  );
-  return { complete, sourceTlds, targetTlds, state };
+  const exactMatch = findCompleteMarketSiblingState(stream, sourceTlds, targetTlds, meta, cutoffMs);
+  if (exactMatch) {
+    return { complete: true, sourceTlds, targetTlds, state: exactMatch };
+  }
+  // A multi-TLD query (e.g. takenIn=.ai,.io on .com, .net, .org, etc.) is
+  // snapshot-complete whenever every requested target TLD has a complete scan
+  // covering this source TLD (or '*' for all source TLDs) on the exact snapshot.
+  const targets = normalizeTakenInTlds(query?.takenIn);
+  if (targets.length > 1) {
+    const perTarget = targets.map(tld => findCompleteMarketSiblingState(stream, sourceTlds, tld, meta, cutoffMs));
+    if (perTarget.every(Boolean)) {
+      const aggregateState = {
+        stream,
+        source_tlds: sourceTlds,
+        target_tlds: targetTlds,
+        snapshot_sha256: meta?.snapshotSha256 || null,
+        candidate_count: Math.min(...perTarget.map(s => Number(s.candidate_count) || 0)),
+        pair_count: perTarget.reduce((sum, s) => sum + (Number(s.pair_count) || 0), 0),
+        checked_count: perTarget.reduce((sum, s) => sum + (Number(s.checked_count) || 0), 0),
+        taken_count: perTarget.reduce((sum, s) => sum + (Number(s.taken_count) || 0), 0),
+        unknown_count: 0,
+        status: 'complete',
+        completed_at: perTarget.map(s => s.completed_at).filter(Boolean).sort()[0] || null,
+      };
+      return { complete: true, sourceTlds, targetTlds, state: aggregateState };
+    }
+  }
+  const fallbackState = marketSiblingScanState(stream, sourceTlds, targetTlds)
+    || (sourceTlds !== '*' ? marketSiblingScanState(stream, '*', targetTlds) : null);
+  return { complete: false, sourceTlds, targetTlds, state: fallbackState };
 }
 
 // Bounded per-name extension evidence for the selected-TLD market view. Reads exact
@@ -11490,14 +11535,19 @@ app.listen(PORT, () => {
   // warms; it receives a retryable 503 and the desktop remains responsive.
   scheduleWhenHeavyGateFree('cctld-index-startup', 60_000, () => startCctldIndexWorker('startup'));
   setInterval(() => startCctldIndexWorker('scheduled'), 5 * 60_000);
-  marketSiblingScanSupervisor.watch({ stream: 'godaddy-auction', sourceTlds: '.com', targetTlds: '.ai' });
-  scheduleWhenHeavyGateFree('market-sibling-startup', 60_000, () => startMarketSiblingScan({
-    stream: 'godaddy-auction',
-    sourceTlds: '.com',
-    targetTlds: '.ai',
-    meta: getGoDaddyInventoryCacheMeta('godaddy-auction'),
-    reason: 'startup-com-ai',
-  }));
+  for (const spec of [
+    { stream: 'godaddy-auction', sourceTlds: '*', targetTlds: '.ai' },
+    { stream: 'godaddy-auction', sourceTlds: '*', targetTlds: '.io' },
+    { stream: 'godaddy-auction', sourceTlds: '*', targetTlds: '.com' },
+    { stream: 'dropcatch-auction', sourceTlds: '*', targetTlds: '.ai' },
+    { stream: 'dropcatch-auction', sourceTlds: '*', targetTlds: '.io' },
+    { stream: 'dropcatch-auction', sourceTlds: '*', targetTlds: '.com' },
+  ]) {
+    marketSiblingScanSupervisor.watch(spec);
+  }
+  scheduleWhenHeavyGateFree('market-sibling-startup', 30_000, () => {
+    try { marketSiblingScanSupervisor.tick(); } catch (error) { console.warn(`[MarketSibling] startup tick failed: ${error.message}`); }
+  });
   // Every minute: start any tracked scan that is incomplete for the current
   // snapshot, idle and past its failure backoff. One primary-key read per scan.
   setInterval(() => {
