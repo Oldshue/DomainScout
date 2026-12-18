@@ -241,11 +241,13 @@ test('search documents persist exact label words and indexed spam/destination fa
   assert.equal(sellerFacts.sellerProvider, 'BrandPa');
 });
 
-test('frontend exposes a direct one-click Sale Trends stream and drill-down', () => {
+test('frontend exposes unified Sale Watch sub-tabs and keyword drill-down', () => {
   const html = fs.readFileSync(path.join(__dirname, '../public/index.html'), 'utf8');
   const appJs = fs.readFileSync(path.join(__dirname, '../public/js/app.js'), 'utf8');
   const ui = fs.readFileSync(path.join(__dirname, '../public/js/sale-watch-trends.js'), 'utf8');
-  assert.match(html, /data-stream="_sale_trends"[^>]*>[\s\S]*?Sale Trends/);
+  assert.match(html, /data-stream="_salewatch"[^>]*>[\s\S]*?Sale Watch/);
+  assert.doesNotMatch(html, /data-stream="_sale_trends"/);
+  assert.match(html, /data-sale-watch-mode="feed"[\s\S]*data-sale-watch-mode="thesis"[\s\S]*data-sale-watch-mode="emergent"/);
   assert.match(html, /7d[\s\S]*14d[\s\S]*30d[\s\S]*End-User Sellers[\s\S]*Buyer-Built Only[\s\S]*All Departures/);
   assert.match(appJs, /stream === '_sale_trends'[\s\S]*showSaleTrendsPanel/);
   assert.match(ui, /stream=_salewatch&q=/);

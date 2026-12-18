@@ -1295,15 +1295,21 @@ const app = {
         el.classList.toggle('active', el.dataset.stream === '_salewatch'));
       this._hideAllToolPanels();
       this.showSaleWatchPanel();
+      const viewParam = new URLSearchParams(location.search).get('view');
+      if (typeof this.setSaleWatchMode === 'function') {
+        this.setSaleWatchMode(['thesis', 'emergent', 'all'].includes(viewParam) ? viewParam : 'feed', { silentUrl: true });
+      }
       return;
     }
     if (stream === '_sale_trends') {
+      // Legacy bookmark compatibility: route straight into unified Sale Watch.
       this.cancelDomainLoad();
-      state.stream = '_sale_trends';
+      state.stream = '_salewatch';
       document.querySelectorAll('.stream-tab').forEach(el =>
-        el.classList.toggle('active', el.dataset.stream === '_sale_trends'));
+        el.classList.toggle('active', el.dataset.stream === '_salewatch'));
       this._hideAllToolPanels();
-      this.showSaleTrendsPanel();
+      this.showSaleWatchPanel();
+      if (typeof this.showSaleTrendsPanel === 'function') this.showSaleTrendsPanel();
       return;
     }
     if (stream === '_mynames') {

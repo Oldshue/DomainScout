@@ -66,9 +66,6 @@
       <div class="stream-tab sale-watch-tab" data-stream="_salewatch" onclick="app.setStream('_salewatch')">
         <span class="tab-icon" aria-hidden="true">◉</span> Sale Watch
       </div>
-      <div class="stream-tab sale-trends-tab" data-stream="_sale_trends" onclick="app.setStream('_sale_trends')">
-        <span class="tab-icon" aria-hidden="true">↗</span> Sale Trends
-      </div>
       <div class="stream-tab" data-stream="_mynames" onclick="app.setStream('_mynames')">
         <span class="tab-icon" aria-hidden="true">◎</span> My names
       </div>
@@ -482,15 +479,20 @@
         </div>
       </div>
 
-      <!-- ── Sale Watch Panel ── -->
+      <!-- ── Unified Sale Watch Panel (Sales Feed) ── -->
       <section id="sale-watch-panel" class="sale-watch-panel" style="display:none" aria-labelledby="sale-watch-title">
         <header class="sale-watch-hero">
           <div>
             <h2 id="sale-watch-title" tabindex="-1">Sale Watch</h2>
             <p id="sale-watch-subtitle" class="sale-watch-subtitle">Past 90 days: loading…</p>
-            <button class="sale-trends-inline-link" type="button" onclick="app.setStream('_sale_trends')">View keyword trends →</button>
           </div>
         </header>
+        <div class="sale-trends-view-tabs" role="tablist" aria-label="Sale Watch views">
+          <button type="button" role="tab" data-sale-watch-mode="feed" aria-selected="true" class="is-active" onclick="app.setSaleWatchMode('feed')">Sales Feed</button>
+          <button type="button" role="tab" data-sale-watch-mode="thesis" aria-selected="false" onclick="app.setSaleWatchMode('thesis')">My Thesis</button>
+          <button type="button" role="tab" data-sale-watch-mode="emergent" aria-selected="false" onclick="app.setSaleWatchMode('emergent')">Rising</button>
+          <button type="button" role="tab" data-sale-watch-mode="all" aria-selected="false" onclick="app.setSaleWatchMode('all')">All Trends</button>
+        </div>
         <div class="sale-watch-toolbar">
           <input id="sale-watch-search" class="filter-input" type="search" placeholder="Words in the name, e.g. inference compute" aria-label="Words in the name" oninput="app.searchSaleWatch()">
           <div class="sale-watch-windows" role="group" aria-label="Period">
@@ -506,22 +508,23 @@
         </aside>
       </section>
 
+      <!-- ── Unified Sale Watch Trends Views (My Thesis / Rising / All Trends) ── -->
       <section id="sale-trends-panel" class="sale-trends-panel" style="display:none" aria-labelledby="sale-trends-title">
         <header class="sale-trends-hero">
           <div>
-            <p class="sale-watch-eyebrow">Aftermarket sales intelligence · .com &amp; .ai</p>
-            <h2 id="sale-trends-title" tabindex="-1">Sale Watch Trends</h2>
+            <h2 id="sale-trends-title" tabindex="-1">Sale Watch</h2>
           </div>
-          <p id="sale-trends-coverage" class="sale-trends-coverage" role="status">Loading sale watch intelligence…</p>
+          <p id="sale-trends-coverage" class="sale-trends-coverage" role="status">Loading…</p>
         </header>
-        <div class="sale-trends-view-tabs" role="tablist" aria-label="Sale Watch intelligence views">
-          <button type="button" role="tab" data-sale-trends-view="thesis" aria-selected="true" onclick="app.setSaleTrendsView('thesis')">My Thesis</button>
-          <button type="button" role="tab" data-sale-trends-view="emergent" aria-selected="false" onclick="app.setSaleTrendsView('emergent')">Emergent</button>
-          <button type="button" role="tab" data-sale-trends-view="all" aria-selected="false" onclick="app.setSaleTrendsView('all')">All Trends</button>
+        <div class="sale-trends-view-tabs" role="tablist" aria-label="Sale Watch views">
+          <button type="button" role="tab" data-sale-watch-mode="feed" aria-selected="false" onclick="app.setSaleWatchMode('feed')">Sales Feed</button>
+          <button type="button" role="tab" data-sale-watch-mode="thesis" aria-selected="true" onclick="app.setSaleWatchMode('thesis')">My Thesis</button>
+          <button type="button" role="tab" data-sale-watch-mode="emergent" aria-selected="false" onclick="app.setSaleWatchMode('emergent')">Rising</button>
+          <button type="button" role="tab" data-sale-watch-mode="all" aria-selected="false" onclick="app.setSaleWatchMode('all')">All Trends</button>
         </div>
         <div class="sale-trends-toolbar" aria-label="Sale trends controls">
           <form id="sale-trends-thesis-form" class="sale-trends-thesis-form" onsubmit="return app.addThesisTerm(event)">
-            <input id="sale-trends-thesis-input" type="text" placeholder="Pin thesis keyword (e.g. robotics, compute, agent)…" aria-label="Pin thesis keyword" autocapitalize="off" autocomplete="off" spellcheck="false">
+            <input id="sale-trends-thesis-input" type="text" placeholder="Pin thesis keyword (e.g. vault, research, data)…" aria-label="Pin thesis keyword" autocapitalize="off" autocomplete="off" spellcheck="false">
             <button type="submit" class="sale-trends-track-submit">+ Track</button>
           </form>
           <div id="sale-trends-days-group" class="sale-trends-pills" role="group" aria-label="Window"><button type="button" data-sale-trends-days="7" onclick="app.setSaleTrendsDays(7)">7d</button><button type="button" data-sale-trends-days="14" onclick="app.setSaleTrendsDays(14)">14d</button><button type="button" data-sale-trends-days="30" onclick="app.setSaleTrendsDays(30)">30d</button></div>

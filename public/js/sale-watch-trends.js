@@ -1,9 +1,9 @@
 'use strict';
 
 (() => {
-  const VALID_VIEWS = ['thesis', 'emergent', 'all'];
+  const VALID_MODES = ['feed', 'thesis', 'emergent', 'all'];
   const trends = {
-    view: 'thesis',
+    mode: 'feed',
     days: 7,
     allDays: 30,
     scope: 'sellers',
@@ -18,22 +18,22 @@
   const fmt = value => Number(value || 0).toLocaleString();
 
   function activeDays() {
-    return trends.view === 'all' ? trends.allDays : trends.days;
+    return trends.mode === 'all' ? trends.allDays : trends.days;
   }
 
-  function readUrl() {
+  function readUrl(defaultMode = 'feed') {
     const p = new URLSearchParams(location.search);
     const v = p.get('view');
-    if (VALID_VIEWS.includes(v)) {
-      trends.view = v;
+    if (VALID_MODES.includes(v)) {
+      trends.mode = v;
     } else if (p.get('scope') || p.get('sort')) {
-      trends.view = 'all';
+      trends.mode = 'all';
     } else {
-      trends.view = 'thesis';
+      trends.mode = defaultMode;
     }
     if ([7, 14, 30].includes(Number(p.get('days')))) {
       const d = Number(p.get('days'));
-      if (trends.view === 'all') trends.allDays = d;
+      if (trends.mode === 'all') trends.allDays = d;
       else trends.days = d;
     }
     if (['sellers', 'built', 'all'].includes(p.get('scope'))) trends.scope = p.get('scope');
@@ -45,26 +45,37 @@
 
   function syncUrl(replace = false) {
     const p = new URLSearchParams();
-    p.set('stream', '_sale_trends');
-    if (trends.view !== 'thesis') p.set('view', trends.view);
-    if (trends.view === 'all') {
-      if (trends.allDays !== 30) p.set('days', trends.allDays);
-      if (trends.scope !== 'sellers') p.set('scope', trends.scope);
-      if (trends.sort !== 'score') p.set('sort', trends.sort);
-    } else if (trends.view === 'emergent') {
-      if (trends.days !== 7) p.set('days', trends.days);
+    p.set('stream', '_salewatch');
+    if (trends.mode !== 'feed') {
+      p.set('view', trends.mode);
+      if (trends.mode === 'all') {
+        if (trends.allDays !== 30) p.set('days', trends.allDays);
+        if (trends.scope !== 'sellers') p.set('scope', trends.scope);
+        if (trends.sort !== 'score') p.set('sort', trends.sort);
+      } else if (trends.mode === 'emergent') {
+        if (trends.days !== 7) p.set('days', trends.days);
+      }
+      if (trends.tld) p.set('tld', trends.tld);
+      if (trends.q) p.set('q', trends.q);
+    } else {
+      const qVal = document.getElementById('sale-watch-search')?.value?.trim();
+      if (qVal) p.set('q', qVal);
     }
-    if (trends.tld) p.set('tld', trends.tld);
-    if (trends.q) p.set('q', trends.q);
     history[replace ? 'replaceState' : 'pushState'](null, '', `/?${p}`);
   }
 
   function syncControls() {
-    document.querySelectorAll('[data-sale-trends-view]').forEach(btn => {
-      const active = btn.dataset.saleTrendsView === trends.view;
+    document.querySelectorAll('[data-sale-watch-mode]').forEach(btn => {
+      const active = btn.dataset.saleWatchMode === trends.mode;
       btn.setAttribute('aria-selected', String(active));
       btn.classList.toggle('is-active', active);
     });
+    const isFeed = trends.mode === 'feed';
+    const feedPanel = document.getElementById('sale-watch-panel');
+    if (feedPanel) feedPanel.style.display = isFeed ? 'block' : 'none';
+    const trendsPanel = document.getElementById('sale-trends-panel');
+    if (trendsPanel) trendsPanel.style.display = isFeed ? 'none' : 'block';
+
     const d = activeDays();
     document.querySelectorAll('[data-sale-trends-days]').forEach(button => {
       button.setAttribute('aria-pressed', String(Number(button.dataset.saleTrendsDays) === d));
@@ -73,25 +84,25 @@
       button.setAttribute('aria-pressed', String(button.dataset.saleTrendsScope === trends.scope));
     });
     const thesisForm = document.getElementById('sale-trends-thesis-form');
-    if (thesisForm) thesisForm.style.display = trends.view === 'thesis' ? 'flex' : 'none';
+    if (thesisForm) thesisForm.style.display = trends.mode === 'thesis' ? 'flex' : 'none';
     const daysGroup = document.getElementById('sale-trends-days-group');
-    if (daysGroup) daysGroup.style.display = trends.view === 'thesis' ? 'none' : 'flex';
+    if (daysGroup) daysGroup.style.display = trends.mode === 'thesis' ? 'none' : 'flex';
     const scopeGroup = document.getElementById('sale-trends-scope-group');
-    if (scopeGroup) scopeGroup.style.display = trends.view === 'all' ? 'flex' : 'none';
+    if (scopeGroup) scopeGroup.style.display = trends.mode === 'all' ? 'flex' : 'none';
     const sort = document.getElementById('sale-trends-sort');
     if (sort) {
-      sort.style.display = trends.view === 'all' ? '' : 'none';
+      sort.style.display = trends.mode === 'all' ? '' : 'none';
       sort.value = trends.sort;
     }
     const tld = document.getElementById('sale-trends-tld');
     if (tld) {
       tld.value = trends.tld;
       const firstOpt = tld.options && tld.options[0];
-      if (firstOpt) firstOpt.textContent = trends.view === 'all' ? 'All TLDs' : '.com + .ai';
+      if (firstOpt) firstOpt.textContent = trends.mode === 'all' ? 'All TLDs' : '.com + .ai';
     }
     const q = document.getElementById('sale-trends-filter');
     if (q) {
-      q.style.display = trends.view === 'thesis' ? 'none' : '';
+      q.style.display = trends.mode === 'thesis' ? 'none' : '';
       q.placeholder = 'Filter keywords…';
       if (q.value !== trends.q) q.value = trends.q;
     }
@@ -132,12 +143,17 @@
     }).join('')}</div>`;
   }
 
+  function auctionLink(word) {
+    const href = `/?stream=godaddy-auction&tld=.com&q=${encodeURIComponent(word)}&noNumbers=1&noHyphens=1`;
+    return `<a class="sale-trends-auction-link" href="${href}" title="Search GoDaddy Auctions for ${esc(word)}">Auctions ↗</a>`;
+  }
+
   function renderThesis(host, status, data) {
     const terms = Array.isArray(data.terms) ? data.terms : [];
     const scopeLabel = data.tld && data.tld !== 'com,ai' ? `.${data.tld}` : 'all TLDs (examples .com/.ai)';
     if (status) status.textContent = `${terms.length} tracked thesis terms · ledger through ${data.latestDay || '—'} · ${scopeLabel}`;
     if (!terms.length) {
-      host.innerHTML = '<div class="sale-trends-empty">Pin keywords above (like robotics, compute, agent) to track weekly velocity, supply, and STR.</div>';
+      host.innerHTML = '<div class="sale-trends-empty">Pin keywords above to track weekly velocity, supply, and recent sales.</div>';
       return;
     }
     host.innerHTML = terms.map(row => {
@@ -149,6 +165,7 @@
         <div class="sale-trends-keyword">
           <div class="sale-trends-kw-head">
             <a href="${href}" onclick="return app.openSaleTrendKeyword(event,'${esc(row.word)}')">${esc(row.word)}</a>
+            ${auctionLink(row.word)}
             <button type="button" class="sale-trends-untrack" title="Remove ${esc(row.word)} from My Thesis" onclick="app.removeThesisTerm('${esc(row.word)}')">×</button>
           </div>
           ${renderSparkline(row.weeks)}
@@ -170,10 +187,10 @@
     let rows = Array.isArray(data.keywords) ? data.keywords : [];
     if (trends.q) rows = rows.filter(r => r.word.includes(trends.q));
     if (status) {
-      status.textContent = `${rows.length} accelerating non-evergreen keywords · last ${data.recentDays || trends.days}d vs prior ${data.priorDays || trends.days * 4}d · through ${data.latestDay || '—'}`;
+      status.textContent = `${rows.length} rising non-evergreen keywords · last ${data.recentDays || trends.days}d vs prior ${data.priorDays || trends.days * 4}d · through ${data.latestDay || '—'}`;
     }
     if (!rows.length) {
-      host.innerHTML = '<div class="sale-trends-empty">No accelerating emergent keywords match this filter yet.</div>';
+      host.innerHTML = '<div class="sale-trends-empty">No rising keywords match this filter yet.</div>';
       return;
     }
     host.innerHTML = rows.map(row => {
@@ -186,8 +203,9 @@
           <div class="sale-trends-kw-head">
             <a href="${href}" onclick="return app.openSaleTrendKeyword(event,'${esc(row.word)}')">${esc(row.word)}</a>
             ${btn}
+            ${auctionLink(row.word)}
           </div>
-          <small>Breakout score ${Number(row.score || 0).toFixed(1)}${row.recentLeads ? ` · ${fmt(row.recentLeads)} leads` : ''}</small>
+          <small>${row.activeDays ? `${row.activeDays} active days` : ''}${row.recentLeads ? ` · ${fmt(row.recentLeads)} leads` : ''}</small>
         </div>
         <div class="sale-trends-sales">
           <strong>${fmt(row.recent)}</strong><span>sold (${data.recentDays || trends.days}d)</span>
@@ -221,23 +239,24 @@
   }
 
   function render() {
+    if (trends.mode === 'feed') return;
     const host = document.getElementById('sale-trends-list');
     const status = document.getElementById('sale-trends-coverage');
     if (!host) return;
     const data = trends.data;
     if (!data) { host.innerHTML = '<div class="sale-trends-empty">Loading…</div>'; return; }
-    if (trends.view === 'thesis') return renderThesis(host, status, data);
-    if (trends.view === 'emergent') return renderEmergent(host, status, data);
+    if (trends.mode === 'thesis') return renderThesis(host, status, data);
+    if (trends.mode === 'emergent') return renderEmergent(host, status, data);
     return renderAllTrends(host, status, data);
   }
 
   function buildEndpointUrl() {
     const p = new URLSearchParams();
-    if (trends.view === 'thesis') {
+    if (trends.mode === 'thesis') {
       if (trends.tld) p.set('tld', trends.tld);
       return `/api/sale-watch/thesis?${p}`;
     }
-    if (trends.view === 'emergent') {
+    if (trends.mode === 'emergent') {
       p.set('days', String(trends.days));
       p.set('limit', '40');
       if (trends.tld) p.set('tld', trends.tld);
@@ -253,6 +272,7 @@
   }
 
   async function load() {
+    if (trends.mode === 'feed') return;
     const generation = ++trends.request;
     const status = document.getElementById('sale-trends-coverage');
     if (status) status.textContent = 'Loading…';
@@ -260,37 +280,37 @@
       const response = await fetch(buildEndpointUrl(), { cache: 'no-store' });
       const body = await response.json();
       if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
-      if (generation !== trends.request || state.stream !== '_sale_trends') return;
+      if (generation !== trends.request || state.stream !== '_salewatch') return;
       trends.data = body;
       render();
     } catch (error) {
       if (generation !== trends.request) return;
-      if (status) status.textContent = 'Sale Watch intelligence could not load';
-      document.getElementById('sale-trends-list').innerHTML = `<div class="sale-trends-empty">${esc(error.message)}. Retry by changing a control.</div>`;
+      if (status) status.textContent = 'Sale Watch trends could not load';
+      const host = document.getElementById('sale-trends-list');
+      if (host) host.innerHTML = `<div class="sale-trends-empty">${esc(error.message)}. Retry by changing a control.</div>`;
     }
   }
 
   Object.assign(app, {
+    setSaleWatchMode(mode, { silentUrl = false } = {}) {
+      if (!VALID_MODES.includes(mode)) return;
+      trends.mode = mode;
+      trends.data = null;
+      syncControls();
+      if (!silentUrl) syncUrl();
+      if (mode !== 'feed') { render(); load(); }
+    },
     showSaleTrendsPanel() {
-      document.querySelector('.toolbar').style.display = 'none';
-      document.getElementById('table-wrap').style.display = 'none';
-      document.getElementById('loading-bar').style.display = 'none';
-      document.querySelector('.pagination').style.display = 'none';
-      document.getElementById('filter-bar').style.display = 'none';
-      document.getElementById('sale-trends-panel').style.display = 'block';
-      readUrl(); syncControls(); syncUrl(true);
-      document.getElementById('sale-trends-title').focus?.();
+      readUrl('thesis');
+      if (trends.mode === 'feed') trends.mode = 'thesis';
+      syncControls();
+      syncUrl(true);
       load();
     },
-    setSaleTrendsView(view) {
-      if (!VALID_VIEWS.includes(view)) return;
-      trends.view = view;
-      trends.data = null;
-      syncControls(); syncUrl(); render(); load();
-    },
+    setSaleTrendsView(view) { this.setSaleWatchMode(view); },
     setSaleTrendsDays(days) {
       const d = Number(days);
-      if (trends.view === 'all') trends.allDays = d;
+      if (trends.mode === 'all') trends.allDays = d;
       else trends.days = d;
       syncControls(); syncUrl(); load();
     },
@@ -300,7 +320,7 @@
     filterSaleTrends(value) {
       trends.q = String(value || '').trim().toLowerCase();
       clearTimeout(trends.timer);
-      if (trends.view === 'emergent') {
+      if (trends.mode === 'emergent') {
         trends.timer = setTimeout(() => { syncUrl(true); render(); }, 100);
         return;
       }
@@ -357,8 +377,10 @@
     openSaleTrendKeyword(event, keyword) {
       event?.preventDefault?.();
       const input = document.getElementById('sale-watch-search'); if (input) input.value = keyword;
+      this.setSaleWatchMode('feed', { silentUrl: true });
       history.pushState(null, '', `/?stream=_salewatch&q=${encodeURIComponent(keyword)}`);
-      this.setStream('_salewatch');
+      if (typeof this.searchSaleWatch === 'function') this.searchSaleWatch();
+      else this.setStream('_salewatch');
       return false;
     },
   });
