@@ -508,17 +508,30 @@
 
       <section id="sale-trends-panel" class="sale-trends-panel" style="display:none" aria-labelledby="sale-trends-title">
         <header class="sale-trends-hero">
-          <div><p class="sale-watch-eyebrow">Aftermarket sales · equal-window comparison</p><h2 id="sale-trends-title" tabindex="-1">Sale Watch Trends</h2></div>
-          <p id="sale-trends-coverage" class="sale-trends-coverage" role="status">Loading snapshot trends…</p>
+          <div>
+            <p class="sale-watch-eyebrow">Aftermarket sales intelligence · .com &amp; .ai</p>
+            <h2 id="sale-trends-title" tabindex="-1">Sale Watch Trends</h2>
+          </div>
+          <p id="sale-trends-coverage" class="sale-trends-coverage" role="status">Loading sale watch intelligence…</p>
         </header>
+        <div class="sale-trends-view-tabs" role="tablist" aria-label="Sale Watch intelligence views">
+          <button type="button" role="tab" data-sale-trends-view="thesis" aria-selected="true" onclick="app.setSaleTrendsView('thesis')">My Thesis</button>
+          <button type="button" role="tab" data-sale-trends-view="emergent" aria-selected="false" onclick="app.setSaleTrendsView('emergent')">Emergent</button>
+          <button type="button" role="tab" data-sale-trends-view="top" aria-selected="false" onclick="app.setSaleTrendsView('top')">Top Sales</button>
+          <button type="button" role="tab" data-sale-trends-view="all" aria-selected="false" onclick="app.setSaleTrendsView('all')">All Trends</button>
+        </div>
         <div class="sale-trends-toolbar" aria-label="Sale trends controls">
-          <div class="sale-trends-pills" role="group" aria-label="Window"><button type="button" data-sale-trends-days="7" onclick="app.setSaleTrendsDays(7)">7d</button><button type="button" data-sale-trends-days="14" onclick="app.setSaleTrendsDays(14)">14d</button><button type="button" data-sale-trends-days="30" onclick="app.setSaleTrendsDays(30)">30d</button></div>
-          <div class="sale-trends-pills" role="group" aria-label="Scope"><button type="button" data-sale-trends-scope="sellers" onclick="app.setSaleTrendsScope('sellers')">End-User Sellers</button><button type="button" data-sale-trends-scope="built" onclick="app.setSaleTrendsScope('built')">Buyer-Built Only</button><button type="button" data-sale-trends-scope="all" onclick="app.setSaleTrendsScope('all')">All Departures</button></div>
-          <select id="sale-trends-tld" aria-label="Extension" onchange="app.setSaleTrendsTld(this.value)"><option value="">All</option><option value="com">.com</option><option value="ai">.ai</option><option value="io">.io</option></select>
+          <form id="sale-trends-thesis-form" class="sale-trends-thesis-form" onsubmit="return app.addThesisTerm(event)">
+            <input id="sale-trends-thesis-input" type="text" placeholder="Pin thesis keyword (e.g. robotics, compute, agent)…" aria-label="Pin thesis keyword" autocapitalize="off" autocomplete="off" spellcheck="false">
+            <button type="submit" class="sale-trends-track-submit">+ Track</button>
+          </form>
+          <div id="sale-trends-days-group" class="sale-trends-pills" role="group" aria-label="Window"><button type="button" data-sale-trends-days="7" onclick="app.setSaleTrendsDays(7)">7d</button><button type="button" data-sale-trends-days="14" onclick="app.setSaleTrendsDays(14)">14d</button><button type="button" data-sale-trends-days="30" onclick="app.setSaleTrendsDays(30)">30d</button></div>
+          <div id="sale-trends-scope-group" class="sale-trends-pills" role="group" aria-label="Scope"><button type="button" data-sale-trends-scope="sellers" onclick="app.setSaleTrendsScope('sellers')">End-User Sellers</button><button type="button" data-sale-trends-scope="built" onclick="app.setSaleTrendsScope('built')">Buyer-Built Only</button><button type="button" data-sale-trends-scope="all" onclick="app.setSaleTrendsScope('all')">All Departures</button></div>
+          <select id="sale-trends-tld" aria-label="Extension" onchange="app.setSaleTrendsTld(this.value)"><option value="">.com + .ai</option><option value="com">.com</option><option value="ai">.ai</option><option value="io">.io</option></select>
           <select id="sale-trends-sort" aria-label="Sort trends" onchange="app.setSaleTrendsSort(this.value)"><option value="score">Trend Score</option><option value="count">Most Sales</option><option value="built">Buyer-Built</option><option value="lift">Fastest Lift</option></select>
           <input id="sale-trends-filter" type="search" placeholder="Filter keywords" aria-label="Filter keywords" oninput="app.filterSaleTrends(this.value)">
         </div>
-        <div id="sale-trends-list" class="sale-trends-list" aria-live="polite"><div class="sale-trends-empty">Loading trends…</div></div>
+        <div id="sale-trends-list" class="sale-trends-list" aria-live="polite"><div class="sale-trends-empty">Loading…</div></div>
       </section>
 
       <!-- ── My names Panel: new extensions of the owner's own labels ── -->

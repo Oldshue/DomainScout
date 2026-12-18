@@ -3695,6 +3695,13 @@ require('./sale-watch-trends').registerSaleWatchTrendRoutes(app, {
       query)
     : null),
 });
+require('./sale-watch-intel').registerSaleWatchIntelRoutes(app, {
+  dataDir: DATA_BASE_PATH,
+  listingDbPath: path.join(DATA_BASE_PATH, 'sale_watch_listing.db'),
+  runRead: (operation, params) => (RECON_ENABLED
+    ? (saleWatchMigration.assertMigrationReady(), dbReadQuery(null, params, 20000, 'sale-watch', operation))
+    : Promise.resolve({ schema: 'domainscout.sale-watch-intel/v1', latestDay: null, terms: [], keywords: [], sales: [] })),
+});
 
 // ── GET /api/domains ────────────────────────────────────────────────────────
 // Filters: stream, tld, minLength, maxLength, noNumbers, noHyphens,
