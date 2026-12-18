@@ -1,37 +1,35 @@
 'use strict';
 
 /**
- * Sale Watch .ai Marketplace Listing-Flip Sweep (Spaceship SellerHub + Atom).
+ * Sale Watch .com + .ai Marketplace Listing-Flip Sweep (Spaceship SellerHub + Atom).
  *
  * Complements the Afternic listing sweep (server/sale-watch-listing-sweep.js)
- * by tracking .ai domains that stay on Spaceship SellerHub or Atom nameservers
- * after selling (where day-over-day zone-NS diffing cannot see a departure):
+ * by tracking .ai and .com domains that stay on Spaceship SellerHub or Atom
+ * nameservers after selling to end users (where day-over-day zone-NS diffing
+ * cannot see a departure):
  *
- *   1. Spaceship SellerHub (launch1/launch2.spaceship.net, ~29k .ai domains):
+ *   1. Spaceship SellerHub (launch1/launch2.spaceship.net/.com):
  *      Active SellerHub listings resolve to Spaceship's SellerHub front IPs
  *      (44.232.173.249 / 52.40.42.113) and serve "<domain> for sale | Spaceship.com".
- *      When sold or delisted while staying on launch1/launch2.spaceship.net
- *      (including buyers who stay at Spaceship and point A records to Vercel,
- *      GitHub Pages, Lovable, etc.), the A record moves off SellerHub onto
- *      Spaceship Parking (34.216.117.25 / 54.149.79.189), ENODATA, or the
- *      buyer's host IP. Flip confirmation double-checks HTTP so an IP rotation
- *      by Spaceship can never cause false flips.
+ *      Pure DNS A-record sweeps run at ~8k-12k names/min with zero HTTP load.
+ *      When a previously listed domain moves off SellerHub IPs, flip
+ *      confirmation double-checks plain HTTP (self-healing if Spaceship
+ *      rotates IPs), confirms NS are still Spaceship SellerHub, and confirms
+ *      a real end-user sale via registry evidence:
+ *        - registry transfer event, OR
+ *        - registrar left Spaceship, OR
+ *        - registry last-changed after listed_at AND buyer pointed A record to
+ *          a non-parking host (SPACESHIP_OTHER_IP: Vercel, Shopify, etc.).
+ *      This blocks seller delist + lock-toggle false positives on Parking/ENODATA.
  *
- *   2. Atom Premium / White-Label (ns1-4.atom.com, ns1-4.squadhelp.com, ~22k .ai):
- *      Plain unchallenged HTTP HEAD / on Atom's openresty redirect front
- *      (52.20.84.62, resolved dynamically) returns 302 Location:
+ *   2. Atom Premium / White-Label (ns1-4.atom.com, ns1-4.squadhelp.com):
+ *      Paced plain HTTP HEAD / on Atom's openresty redirect front (52.20.84.62,
+ *      ~2.8 req/s = ~240k/day, zero Cloudflare-challenged pages fetched):
  *        - https://www.atom.com/name/<Brand> (or white-label /name/<Brand>) -> listed
  *        - https://domains.atom.com/lpd/name/<domain> (generic unrouted fallback) -> unlisted
- *      Only domains previously verified as Atom Premium / White-Label can flip
- *      to unlisted, and zero Cloudflare-challenged pages are ever requested.
- *
- * Every flip requires the same proof bar as Afternic:
- *   - previously seen listed,
- *   - seen unlisted twice at least confirmGapMs (1 h) apart,
- *   - still delegated to the provider's nameservers (leaving hands off to the
- *     departure lane), and
- *   - registry change via inspectRdap() (with paced whois.nic.ai fallback)
- *     after listed_at and outside registration/renewal windows.
+ *      Uses priority tiering so .ai (all ~22k) and confirmed .com Atom Premium
+ *      listings are ALWAYS swept daily, while .com unseen baseline and weekly
+ *      LPD re-discovery fill remaining budget without ever starving .ai.
  *
  * Confirmed sales write directly into sale_watch_ledger (verdict 'sold',
  * classification 'listing-closed') and sale_watch_listing_sales.
@@ -60,6 +58,7 @@ const HOUR = 3600000;
 const DAY = 86400000;
 
 const VERIFICATION_NS_PATTERN = /(?:^|\.)(?:verify\.hn|verify-domain\.com)$/i;
+const SPACESHIP_REGISTRAR_PATTERN = /\bspaceship\b/i;
 
 const PROVIDERS = Object.freeze({
   spaceship: Object.freeze({
@@ -98,12 +97,15 @@ const DEFAULT_ATOM_FRONT_IP = '52.20.84.62';
 
 const DEFAULTS = Object.freeze({
   budgetMs: 6 * 60000,
-  spaceshipConcurrency: 40,
+  spaceshipConcurrency: 80,
   atomConcurrency: 1,
   atomPaceMs: 350,
-  batch: 200,
+  batch: 400,
   atomBatch: 25,
   httpTimeoutMs: 5000,
+  dailyRecheckMs: 20 * HOUR,
+  spaceshipUnlistedRecheckMs: 3 * DAY,
+  atomUnlistedRecheckMs: 7 * DAY,
   confirmGapMs: 1 * HOUR,
   registryBeforeDays: 10,
   registryAfterDays: 3,
@@ -111,20 +113,34 @@ const DEFAULTS = Object.freeze({
   registryRecheckMs: 12 * HOUR,
   registryRetryMs: 1 * HOUR,
   renewalDays: 2,
-  maxFlipsPerRun: 400,
-  flipConcurrency: 4,
+  maxFlipsPerRun: 600,
+  flipConcurrency: 6,
   blockedShare: 0.5,
   blockedMinBatch: 20,
 });
 
 const isoDay = ms => new Date(ms).toISOString().slice(0, 10);
 const dayNumber = day => Math.floor(Date.parse(`${day}T00:00:00Z`) / DAY);
+const tldOf = domain => {
+  const clean = String(domain || '').toLowerCase().replace(/\.$/, '');
+  const idx = clean.lastIndexOf('.');
+  return idx >= 0 ? clean.slice(idx + 1) : '';
+};
+
+function marketZones(env = process.env) {
+  const raw = env.DOMAINSCOUT_SALE_WATCH_AI_MARKET_ZONES === undefined
+    ? 'ai,com'
+    : String(env.DOMAINSCOUT_SALE_WATCH_AI_MARKET_ZONES);
+  const zones = raw.split(',').map(z => z.trim().toLowerCase().replace(/^\./, '')).filter(Boolean);
+  return zones.length ? [...new Set(zones)] : ['ai', 'com'];
+}
 
 function ensureAiMarketSchema(db) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS ${TABLE} (
       provider TEXT NOT NULL,
       domain TEXT NOT NULL,
+      tld TEXT NOT NULL DEFAULT 'ai',
       uday INTEGER NOT NULL,
       state INTEGER NOT NULL DEFAULT 0,
       code TEXT,
@@ -133,7 +149,6 @@ function ensureAiMarketSchema(db) {
       listed_code TEXT,
       PRIMARY KEY (provider, domain)
     ) WITHOUT ROWID;
-    CREATE INDEX IF NOT EXISTS idx_${TABLE}_uday ON ${TABLE}(provider, uday, domain);
     CREATE TABLE IF NOT EXISTS ${FLIPS_TABLE} (
       provider TEXT NOT NULL,
       domain TEXT NOT NULL,
@@ -151,6 +166,15 @@ function ensureAiMarketSchema(db) {
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS idx_${FLIPS_TABLE}_due ON ${FLIPS_TABLE}(status, registry_checked_at, first_unlisted_at);
     CREATE TABLE IF NOT EXISTS ${META_TABLE} (key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
+  `);
+  // Non-destructive upgrade for databases created before the tld column was added.
+  const cols = db.prepare(`PRAGMA table_info(${TABLE})`).all().map(c => c.name);
+  if (!cols.includes('tld')) {
+    db.exec(`ALTER TABLE ${TABLE} ADD COLUMN tld TEXT NOT NULL DEFAULT 'ai'`);
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_${TABLE}_uday ON ${TABLE}(provider, uday, domain);
+    CREATE INDEX IF NOT EXISTS idx_${TABLE}_due ON ${TABLE}(provider, tld, state, checked_at, domain);
   `);
 }
 
@@ -240,15 +264,12 @@ function parseAtomRedirect(status, location) {
     try { url = new URL(location); } catch { return { state: 'unknown', code: 'BAD_LOC' }; }
     const host = url.hostname.toLowerCase();
     const pathname = url.pathname || '';
-    // Generic fallback returned by 52.20.84.62 for unlisted / standard / unrouted names.
     if (host === 'domains.atom.com' && /^\/lpd\/name\//i.test(pathname)) {
       return { state: 'unlisted', code: 'ATOM_LPD_FALLBACK' };
     }
-    // Atom Premium listing route (e.g. https://www.atom.com/name/AeroFlow.ai).
     if ((host === 'www.atom.com' || host === 'atom.com' || host === 'www.squadhelp.com' || host === 'squadhelp.com') && /^\/name\/[^/]+/i.test(pathname)) {
       return { state: 'listed', code: 'ATOM_PREMIUM' };
     }
-    // Atom White-Label marketplace route (e.g. https://www.okrventures.com/name/foo.ai).
     if (host !== 'domains.atom.com' && /^\/name\/[^/]+/i.test(pathname)) {
       return { state: 'listed', code: 'ATOM_WHITELABEL' };
     }
@@ -282,7 +303,7 @@ function httpHead(ip, host, timeoutMs = DEFAULTS.httpTimeoutMs, agent = null) {
       port: 80,
       path: '/',
       method: 'HEAD',
-      agent: agent || undefined,
+      agent: agent === false ? false : (agent || undefined),
       headers: { Host: host, 'User-Agent': 'DomainScout/1.0' },
     }, res => {
       res.resume();
@@ -321,134 +342,277 @@ function httpGetSmall(ip, host, timeoutMs = DEFAULTS.httpTimeoutMs) {
 }
 
 /**
- * Refreshes the .ai Spaceship SellerHub + Atom universe from the newest
- * observed-zone snapshot (S3 or local /data/universe/observed/ai.*.answers.jsonl).
- * When reading an in-progress local answers file (partial: true), names are
- * added/refreshed without advancing the eviction floor, so unqueried names
- * stay in the universe until a complete day publishes.
+ * Refreshes the Spaceship SellerHub + Atom universe across configured zones
+ * (default: ['ai', 'com']) from:
+ *   - .ai: S3 observed-zone snapshot AND/OR local /data/universe/observed/ai.<day>.answers.jsonl
+ *   - .com (and any CZDS zone): S3 daily zone capture (${prefix}/latest.json)
+ * Each zone tracks its own last-loaded run key independently.
  */
 async function refreshAiMarketUniverse(db, options = {}) {
   const clock = typeof options.clock === 'function' ? options.clock : Date.now;
+  const pause = options.pause || (() => new Promise(resolve => setImmediate(resolve)));
   ensureAiMarketSchema(db);
   const metaGet = metaReader(db);
   const metaSet = metaWriter(db);
   const dataDir = options.dataDir || process.env.DOMAINSCOUT_DATA_DIR || '/data';
   const store = options.store || null;
+  const zones = Array.isArray(options.zones) ? options.zones : marketZones(options.env || process.env);
 
   const upsert = db.prepare(`
-    INSERT INTO ${TABLE}(provider, domain, uday) VALUES (?, ?, ?)
+    INSERT INTO ${TABLE}(provider, domain, tld, uday) VALUES (?, ?, ?, ?)
     ON CONFLICT(provider, domain) DO UPDATE SET uday = excluded.uday WHERE ${TABLE}.uday < excluded.uday
   `);
   const writeBatch = db.transaction((rows, uday) => {
-    for (const [provider, domain] of rows) upsert.run(provider, domain, uday);
+    for (const [provider, domain, tld] of rows) upsert.run(provider, domain, tld, uday);
   });
 
-  let buffer = [];
-  const counts = { spaceship: 0, atom: 0 };
-  const flush = uday => {
-    if (!buffer.length) return;
-    const rows = buffer;
-    buffer = [];
-    lockRetrySync(() => writeBatch.immediate(rows, uday));
-  };
-  const consider = (domain, hosts, uday) => {
-    if (!domain || !domain.endsWith('.ai') || !Array.isArray(hosts) || !hosts.length) return;
-    for (const providerId of ['spaceship', 'atom']) {
-      if (onMarketNameservers(hosts, providerId)) {
-        counts[providerId] += 1;
-        buffer.push([providerId, domain]);
-        if (buffer.length >= 2000) flush(uday);
-        return;
-      }
-    }
-  };
+  const totals = { spaceship: 0, atom: 0 };
+  const zoneResults = {};
+  let anyRefreshed = false;
 
-  // Source 1: S3 latest complete observed .ai capture (canonical complete day).
-  let completeDay = null;
-  if (store) {
-    try {
-      const snapshots = require('./universe-snapshots');
-      const prefix = options.prefix || snapshots.PREFIX;
-      const run = await snapshots.getJson(store, `${prefix}/observed/ai/latest.json`);
-      const shortfall = run && run.complete && run.stats ? require('./observed-zones').captureShortfall(run.stats) : null;
-      const snapshot = !shortfall && run && run.complete && run.receipt && run.receipt.snapshot;
-      if (snapshot && /^\d{4}-\d{2}-\d{2}$/.test(run.day || '')) {
-        const haveDay = metaGet('universe_complete_day');
-        const haveRun = metaGet('universe_complete_run');
-        const runKey = String(snapshot.key || snapshot.sha256 || run.runId || run.day);
-        if (haveDay !== run.day || haveRun !== runKey) {
-          const { delegations } = require('./zone-ns-movement');
-          const uday = dayNumber(run.day);
-          const source = await snapshots.verifiedObjectStream(store, snapshot, options.signal);
-          for await (const entry of delegations(source, { zone: 'ai', signal: options.signal })) {
-            consider(entry.name, entry.ns, uday);
-          }
-          flush(uday);
-          completeDay = run.day;
-          metaSet('universe_complete_day', run.day);
-          metaSet('universe_complete_run', runKey);
-          metaSet('universe_day', run.day);
-          metaSet('universe_source', 's3-observed-ai');
-          metaSet('universe_counts', JSON.stringify(counts));
-          metaSet('universe_refreshed_at', new Date(clock()).toISOString());
-          return { refreshed: true, source: 's3-observed-ai', day: run.day, partial: false, counts };
+  const createCollector = (targetTld, uday) => {
+    let buffer = [];
+    const counts = { spaceship: 0, atom: 0 };
+    const flush = async () => {
+      if (!buffer.length) return;
+      const rows = buffer;
+      buffer = [];
+      lockRetrySync(() => writeBatch.immediate(rows, uday));
+      await pause();
+    };
+    const consider = async (domain, hosts) => {
+      if (!domain || !Array.isArray(hosts) || !hosts.length) return;
+      if (tldOf(domain) !== targetTld) return;
+      for (const providerId of ['spaceship', 'atom']) {
+        if (onMarketNameservers(hosts, providerId)) {
+          counts[providerId] += 1;
+          totals[providerId] += 1;
+          buffer.push([providerId, domain, targetTld]);
+          if (buffer.length >= 2000) await flush();
+          return;
         }
-        completeDay = run.day;
       }
-    } catch (err) {
-      metaSet('universe_s3_error', String(err && err.message || err).slice(0, 200));
+    };
+    return { consider, flush, counts };
+  };
+
+  // Load S3 daily CZDS manifest once if we need any CZDS zone (e.g. 'com').
+  let czdsManifest = null;
+  let snapshots = null;
+  let prefix = options.prefix || null;
+  if (store) {
+    snapshots = require('./universe-snapshots');
+    prefix = prefix || snapshots.PREFIX;
+    if (zones.some(z => z !== 'ai')) {
+      try {
+        let latest = await snapshots.getJson(store, `${prefix}/latest.json`);
+        if (latest && latest.complete && !Array.isArray(latest.zones) && latest.runId) {
+          latest = await snapshots.getJson(store, `${prefix}/runs/${latest.day}/${latest.runId}/manifest.json`);
+        }
+        if (latest && latest.complete && Array.isArray(latest.zones) && /^\d{4}-\d{2}-\d{2}$/.test(latest.day || '')) {
+          czdsManifest = latest;
+        }
+      } catch (err) {
+        metaSet('universe_s3_error', String(err && err.message || err).slice(0, 200));
+      }
     }
   }
 
-  // Source 2: Local observed-zone answers file (/data/universe/observed/ai.<day>.answers.jsonl)
-  // so .ai Spaceship + Atom tracking can seed/grow immediately on Hetzner even
-  // before today's capture uploads to S3.
-  const observedDir = path.join(dataDir, 'universe', 'observed');
-  let newestLocal = null;
-  try {
-    const files = await fsp.readdir(observedDir);
-    const candidates = files
-      .map(name => ({ name, m: name.match(/^ai\.(\d{4}-\d{2}-\d{2})\.answers\.jsonl$/) }))
-      .filter(x => x.m)
-      .sort((a, b) => b.m[1].localeCompare(a.m[1]));
-    if (candidates.length) {
-      const fullPath = path.join(observedDir, candidates[0].name);
-      const st = await fsp.stat(fullPath);
-      newestLocal = { day: candidates[0].m[1], file: fullPath, size: st.size, mtimeMs: Math.floor(st.mtimeMs) };
-    }
-  } catch { /* no local observed dir */ }
-
-  if (newestLocal && newestLocal.size > 0) {
-    const prevSig = metaGet('universe_local_sig');
-    const sig = `${newestLocal.day}:${newestLocal.size}`;
-    if (prevSig !== sig) {
-      const uday = dayNumber(newestLocal.day);
-      const rl = readline.createInterface({ input: fs.createReadStream(newestLocal.file), crlfDelay: Infinity });
-      for await (const line of rl) {
-        if (!line) continue;
+  for (const tld of zones) {
+    if (tld === 'ai') {
+      let s3Loaded = false;
+      if (store && snapshots) {
         try {
-          const row = JSON.parse(line);
-          if (Array.isArray(row) && row[1] === 1 && typeof row[0] === 'string' && Array.isArray(row[2])) {
-            consider(row[0].toLowerCase(), row[2], uday);
+          const run = await snapshots.getJson(store, `${prefix}/observed/ai/latest.json`);
+          const shortfall = run && run.complete && run.stats ? require('./observed-zones').captureShortfall(run.stats) : null;
+          const snapshot = !shortfall && run && run.complete && run.receipt && run.receipt.snapshot;
+          if (snapshot && /^\d{4}-\d{2}-\d{2}$/.test(run.day || '')) {
+            const runKey = String(snapshot.key || snapshot.sha256 || run.runId || run.day);
+            if (metaGet('universe_complete_day_ai') !== run.day || metaGet('universe_complete_run_ai') !== runKey) {
+              const { delegations } = require('./zone-ns-movement');
+              const collector = createCollector('ai', dayNumber(run.day));
+              const source = await snapshots.verifiedObjectStream(store, snapshot, options.signal);
+              for await (const entry of delegations(source, { zone: 'ai', signal: options.signal })) {
+                await collector.consider(entry.name, entry.ns);
+              }
+              await collector.flush();
+              metaSet('universe_complete_day_ai', run.day);
+              metaSet('universe_complete_run_ai', runKey);
+              metaSet('universe_day_ai', run.day);
+              zoneResults.ai = { refreshed: true, source: 's3-observed-ai', day: run.day, partial: false, counts: collector.counts };
+              anyRefreshed = true;
+              s3Loaded = true;
+            }
           }
-        } catch { /* truncated line while writing */ }
+        } catch (err) {
+          metaSet('universe_s3_error_ai', String(err && err.message || err).slice(0, 200));
+        }
       }
-      flush(uday);
-      metaSet('universe_local_sig', sig);
-      if (!completeDay || newestLocal.day > completeDay) metaSet('universe_day', newestLocal.day);
-      metaSet('universe_source', 'local-observed-ai');
-      metaSet('universe_counts', JSON.stringify(counts));
-      metaSet('universe_refreshed_at', new Date(clock()).toISOString());
-      return { refreshed: true, source: 'local-observed-ai', day: newestLocal.day, partial: true, counts };
+
+      if (!s3Loaded) {
+        const observedDir = path.join(dataDir, 'universe', 'observed');
+        let newestLocal = null;
+        try {
+          const files = await fsp.readdir(observedDir);
+          const candidates = files
+            .map(name => ({ name, m: name.match(/^ai\.(\d{4}-\d{2}-\d{2})\.answers\.jsonl$/) }))
+            .filter(x => x.m)
+            .sort((a, b) => b.m[1].localeCompare(a.m[1]));
+          if (candidates.length) {
+            const fullPath = path.join(observedDir, candidates[0].name);
+            const st = await fsp.stat(fullPath);
+            newestLocal = { day: candidates[0].m[1], file: fullPath, size: st.size };
+          }
+        } catch { /* no local observed dir */ }
+
+        if (newestLocal && newestLocal.size > 0) {
+          const sig = `${newestLocal.day}:${newestLocal.size}`;
+          if (metaGet('universe_local_sig_ai') !== sig) {
+            const collector = createCollector('ai', dayNumber(newestLocal.day));
+            const rl = readline.createInterface({ input: fs.createReadStream(newestLocal.file), crlfDelay: Infinity });
+            for await (const line of rl) {
+              if (!line) continue;
+              try {
+                const row = JSON.parse(line);
+                if (Array.isArray(row) && row[1] === 1 && typeof row[0] === 'string' && Array.isArray(row[2])) {
+                  await collector.consider(row[0].toLowerCase(), row[2]);
+                }
+              } catch { /* truncated line while writing */ }
+            }
+            await collector.flush();
+            metaSet('universe_local_sig_ai', sig);
+            metaSet('universe_day_ai', newestLocal.day);
+            zoneResults.ai = { refreshed: true, source: 'local-observed-ai', day: newestLocal.day, partial: true, counts: collector.counts };
+            anyRefreshed = true;
+          } else {
+            zoneResults.ai = { refreshed: false, reason: 'current', day: metaGet('universe_day_ai') };
+          }
+        } else {
+          zoneResults.ai = { refreshed: false, reason: 'current', day: metaGet('universe_day_ai') };
+        }
+      }
+      continue;
+    }
+
+    // CZDS zone (e.g. 'com') from S3 daily zone capture.
+    const zoneEntry = czdsManifest && czdsManifest.zones.find(z => z && z.tld === tld && z.snapshot);
+    if (!zoneEntry || !snapshots) {
+      zoneResults[tld] = { refreshed: false, reason: store ? 'no-snapshot' : 'no-store', day: metaGet(`universe_day_${tld}`) };
+      continue;
+    }
+    const runKey = String(zoneEntry.snapshot.key || zoneEntry.snapshot.sha256 || czdsManifest.runId || czdsManifest.day);
+    if (metaGet(`universe_complete_day_${tld}`) === czdsManifest.day && metaGet(`universe_complete_run_${tld}`) === runKey) {
+      zoneResults[tld] = { refreshed: false, reason: 'current', day: czdsManifest.day };
+      continue;
+    }
+    try {
+      const { delegations } = require('./zone-ns-movement');
+      const collector = createCollector(tld, dayNumber(czdsManifest.day));
+      const source = await snapshots.verifiedObjectStream(store, zoneEntry.snapshot, options.signal);
+      for await (const entry of delegations(source, { zone: tld, signal: options.signal })) {
+        await collector.consider(entry.name, entry.ns);
+      }
+      await collector.flush();
+      metaSet(`universe_complete_day_${tld}`, czdsManifest.day);
+      metaSet(`universe_complete_run_${tld}`, runKey);
+      metaSet(`universe_day_${tld}`, czdsManifest.day);
+      zoneResults[tld] = { refreshed: true, source: 's3-czds', day: czdsManifest.day, partial: false, counts: collector.counts };
+      anyRefreshed = true;
+    } catch (err) {
+      zoneResults[tld] = { refreshed: false, error: String(err && err.message || err).slice(0, 200) };
     }
   }
 
-  return { refreshed: false, reason: 'current', day: metaGet('universe_day') };
+  if (anyRefreshed) {
+    const newestDay = zones.map(z => metaGet(`universe_day_${z}`)).filter(Boolean).sort().at(-1) || null;
+    if (newestDay) metaSet('universe_day', newestDay);
+    metaSet('universe_zones', JSON.stringify(zones));
+    metaSet('universe_refreshed_at', new Date(clock()).toISOString());
+  }
+
+  return {
+    refreshed: anyRefreshed,
+    day: metaGet('universe_day'),
+    counts: totals,
+    zones: zoneResults,
+  };
 }
 
 /**
- * Evaluates a single market flip using the exact same registry-change proof bar
- * as the Afternic listing sweep.
+ * Priority-tiered selection for the next batch of domains to sweep.
+ * Uses idx_sale_watch_market_sweep_due(provider, tld, state, checked_at, domain).
+ *
+ *   Atom (2.8 req/s ≈ 240k/day):
+ *     1. ALL .ai due (> dailyRecheckMs)             — .ai ALWAYS runs daily
+ *     2. ALL .com listed (Atom Premium) due (>20h)  — every flippable .com Premium runs daily
+ *     3. .com unseen (initial baseline)             — fills remaining budget
+ *     4. .com unlisted (LPD fallback) due (> 7d)    — weekly discovery of new Premiums
+ *
+ *   Spaceship SellerHub (DNS A-records, ~10k/min):
+ *     1. ALL .ai due (> dailyRecheckMs)
+ *     2. ALL .com listed due (> dailyRecheckMs)
+ *     3. .com unseen (initial baseline)
+ *     4. .com unlisted due (> spaceshipUnlistedRecheckMs)
+ */
+function selectNextMarketBatch(db, providerId, limit, nowMs, o) {
+  const dailyCutoff = nowMs - o.dailyRecheckMs;
+  const unlistedCutoff = nowMs - (providerId === 'atom' ? o.atomUnlistedRecheckMs : o.spaceshipUnlistedRecheckMs);
+
+  const qByTldAnyState = db.prepare(`
+    SELECT domain, tld, state, listed_at, listed_code FROM ${TABLE}
+    WHERE provider = ? AND tld = ? AND checked_at <= ?
+    ORDER BY checked_at ASC, domain ASC
+    LIMIT ?
+  `);
+  const qByTldState = db.prepare(`
+    SELECT domain, tld, state, listed_at, listed_code FROM ${TABLE}
+    WHERE provider = ? AND tld = ? AND state = ? AND checked_at <= ?
+    ORDER BY checked_at ASC, domain ASC
+    LIMIT ?
+  `);
+  const qUnseen = db.prepare(`
+    SELECT domain, tld, state, listed_at, listed_code FROM ${TABLE}
+    WHERE provider = ? AND tld = ? AND state = ${S_UNSEEN}
+    ORDER BY checked_at ASC, domain ASC
+    LIMIT ?
+  `);
+
+  const out = [];
+  const seen = new Set();
+  const add = rows => {
+    for (const r of rows) {
+      if (out.length >= limit) return;
+      if (seen.has(r.domain)) continue;
+      seen.add(r.domain);
+      out.push(r);
+    }
+  };
+
+  // Tier 1: .ai daily (all states)
+  add(qByTldAnyState.all(providerId, 'ai', dailyCutoff, limit));
+  if (out.length >= limit) return { tier: 'ai-daily', rows: out };
+
+  // Tier 2: .com confirmed listed daily
+  add(qByTldState.all(providerId, 'com', S_LISTED, dailyCutoff, limit - out.length));
+  if (out.length >= limit) return { tier: 'com-listed-daily', rows: out };
+
+  // Tier 3: .com unseen initial baseline
+  add(qUnseen.all(providerId, 'com', limit - out.length));
+  if (out.length >= limit) return { tier: 'com-baseline', rows: out };
+
+  // Tier 4: .com unlisted weekly/periodic re-discovery
+  add(qByTldState.all(providerId, 'com', S_UNLISTED, unlistedCutoff, limit - out.length));
+  return { tier: out.length ? 'com-rediscover' : 'idle', rows: out };
+}
+
+/**
+ * Evaluates a single market flip with strict end-user precision:
+ *   - Requires double-checked unlisted state, provider NS retained, and
+ *     registryChange() after listed_at (rejecting renewals & new regs).
+ *   - For Spaceship SellerHub specifically: if the domain stayed at Spaceship
+ *     registrar with NO transfer event and only moved to Spaceship Parking or
+ *     ENODATA (no buyer host IP), wait rather than calling a potential seller
+ *     delist + lock toggle a sale.
  */
 function marketSaleDecision({ providerId, flip, check, nameservers = null, rdap = null, nowMs }, options = {}) {
   const o = { ...DEFAULTS, ...options };
@@ -498,6 +662,23 @@ function marketSaleDecision({ providerId, flip, check, nameservers = null, rdap 
       registry: summary,
       note: watchOver ? 'no registry change in 14 days' : registry.reason,
     };
+  }
+  // End-user precision guard for Spaceship SellerHub: require either a buyer
+  // host IP (SPACESHIP_OTHER_IP), an explicit registry transfer event, or a
+  // registrar outside Spaceship. Avoids false positives if a Spaceship seller
+  // delists to Spaceship Parking / ENODATA and toggles transfer lock.
+  if (providerId === 'spaceship') {
+    const isTransfer = registry.event === 'transfer';
+    const leftSpaceshipRegistrar = Boolean(rdap.registrar && !SPACESHIP_REGISTRAR_PATTERN.test(rdap.registrar));
+    const buyerHostIp = check.code === 'SPACESHIP_OTHER_IP';
+    if (!isTransfer && !leftSpaceshipRegistrar && !buyerHostIp) {
+      return {
+        status: watchOver ? 'closed' : 'pending-registry',
+        confirmed: true,
+        registry: summary,
+        note: watchOver ? 'no buyer transfer or host in 14 days' : 'still at Spaceship registrar without transfer or buyer host',
+      };
+    }
   }
   const confirmedAt = flip.confirmed_at || nowMs;
   return {
@@ -622,15 +803,14 @@ async function processMarketFlips(db, deps, options = {}) {
 }
 
 /**
- * Runs one bounded sweep pass across Spaceship SellerHub + Atom .ai domains,
- * then processes due flips.
+ * Runs one bounded priority-tiered sweep pass across Spaceship SellerHub + Atom
+ * (.ai + .com), then processes due flips.
  */
 async function runAiMarketSweep(db, options = {}) {
   const o = { ...DEFAULTS, ...options };
   const clock = typeof o.clock === 'function' ? o.clock : Date.now;
   const startedAt = clock();
   ensureAiMarketSchema(db);
-  const metaGet = metaReader(db);
   const metaSet = metaWriter(db);
 
   const resolve4 = options.resolve4 || (domain => dnsPromises.resolve4(domain));
@@ -662,8 +842,6 @@ async function runAiMarketSweep(db, options = {}) {
   const confirmSpaceship = async domain => {
     const fast = await checkSpaceshipFast(domain);
     if (fast.state !== 'unlisted' || !fast.ips || !fast.ips.length) return fast;
-    // Self-healing IP-rotation guard: if the domain has an IP, double-check
-    // plain HTTP to ensure Spaceship did not simply move SellerHub to a new IP.
     const res = await httpGet(fast.ips[0], domain, o.httpTimeoutMs);
     if (res && !res.error) {
       const parsed = parseSpaceshipHtml(res.status, res.html);
@@ -684,17 +862,14 @@ async function runAiMarketSweep(db, options = {}) {
     providerId === 'spaceship' ? confirmSpaceship(domain) : checkAtomFast(domain)
   );
 
-  const selectBatch = db.prepare(`
-    SELECT domain, state, listed_at, listed_code FROM ${TABLE}
-    WHERE provider = ? AND domain > ?
-    ORDER BY domain ASC
-    LIMIT ?
-  `);
   const updateRow = db.prepare(`
     UPDATE ${TABLE}
     SET state = @state, code = @code, checked_at = @checked_at,
         listed_at = @listed_at, listed_code = @listed_code
     WHERE provider = @provider AND domain = @domain
+  `);
+  const stampUnknown = db.prepare(`
+    UPDATE ${TABLE} SET checked_at = @checked_at WHERE provider = @provider AND domain = @domain AND checked_at = 0
   `);
   const openFlip = db.prepare(`
     INSERT INTO ${FLIPS_TABLE}(provider, domain, status, listed_code, listed_at, first_unlisted_at, updated_at)
@@ -718,70 +893,79 @@ async function runAiMarketSweep(db, options = {}) {
   const perProviderBudgetMs = Math.max(15000, Math.floor(o.budgetMs / Math.max(1, providerList.length)));
 
   for (const providerId of providerList) {
-      const pStart = clock();
-      const total = db.prepare(`SELECT COUNT(*) AS n FROM ${TABLE} WHERE provider = ?`).get(providerId).n;
-      const stats = { total, examined: 0, checked: 0, listed: 0, unlisted: 0, unknown: 0, opened: 0, cancelled: 0, blocked: false, passCompleted: false, cursor: metaGet(`cursor_${providerId}`) || '' };
-      if (!total) { summary.providers[providerId] = stats; continue; }
+    const pStart = clock();
+    const total = db.prepare(`SELECT COUNT(*) AS n FROM ${TABLE} WHERE provider = ?`).get(providerId).n;
+    const stats = { total, examined: 0, checked: 0, listed: 0, unlisted: 0, unknown: 0, opened: 0, cancelled: 0, blocked: false, passCompleted: false, tier: null };
+    if (!total) { summary.providers[providerId] = stats; continue; }
 
-      const conc = providerId === 'spaceship' ? o.spaceshipConcurrency : o.atomConcurrency;
-      const batchSize = providerId === 'atom' ? o.atomBatch : o.batch;
-      while (clock() - pStart < perProviderBudgetMs) {
-        const rows = selectBatch.all(providerId, stats.cursor, batchSize);
-        if (!rows.length) {
-          stats.cursor = '';
-          stats.passCompleted = true;
-          metaSet(`cursor_${providerId}`, '');
-          metaSet(`pass_completed_${providerId}`, new Date(clock()).toISOString());
-          break;
-        }
-        const results = await mapLimit(rows, conc, row => checkDomain(providerId, row.domain));
-        const unknownCount = results.filter(r => !r || r.state === 'unknown').length;
-        if (rows.length >= o.blockedMinBatch && unknownCount / rows.length > o.blockedShare) {
-          stats.blocked = true;
-          break;
-        }
-        const nowMs = clock();
-        lockRetrySync(() => db.transaction(() => {
-          for (let i = 0; i < rows.length; i += 1) {
-            const row = rows[i];
-            const res = results[i] || { state: 'unknown', code: 'UNKNOWN' };
-            stats.examined += 1;
-            if (res.state === 'unknown') { stats.unknown += 1; continue; }
-            stats.checked += 1;
-            if (res.state === 'listed') {
-              stats.listed += 1;
-              updateRow.run({
-                provider: providerId, domain: row.domain, state: S_LISTED, code: res.code || null,
-                checked_at: nowMs, listed_at: nowMs, listed_code: res.code || null,
+    const conc = providerId === 'spaceship' ? o.spaceshipConcurrency : o.atomConcurrency;
+    const batchSize = providerId === 'atom' ? o.atomBatch : o.batch;
+    const visitedInRun = new Set();
+
+    while (clock() - pStart < perProviderBudgetMs) {
+      const picked = selectNextMarketBatch(db, providerId, batchSize, clock(), o);
+      const rows = picked.rows.filter(r => !visitedInRun.has(r.domain));
+      if (!rows.length) {
+        stats.passCompleted = true;
+        stats.tier = 'idle';
+        metaSet(`pass_completed_${providerId}`, new Date(clock()).toISOString());
+        break;
+      }
+      stats.tier = picked.tier;
+      for (const r of rows) visitedInRun.add(r.domain);
+
+      const results = await mapLimit(rows, conc, row => checkDomain(providerId, row.domain));
+      const unknownCount = results.filter(r => !r || r.state === 'unknown').length;
+      if (rows.length >= o.blockedMinBatch && unknownCount / rows.length > o.blockedShare) {
+        stats.blocked = true;
+        break;
+      }
+      const nowMs = clock();
+      lockRetrySync(() => db.transaction(() => {
+        for (let i = 0; i < rows.length; i += 1) {
+          const row = rows[i];
+          const res = results[i] || { state: 'unknown', code: 'UNKNOWN' };
+          stats.examined += 1;
+          if (res.state === 'unknown') {
+            stats.unknown += 1;
+            // Stamp a brief retry timestamp on unseen unknowns so one dead domain
+            // never pins the head of the checked_at=0 queue.
+            stampUnknown.run({ provider: providerId, domain: row.domain, checked_at: nowMs - o.dailyRecheckMs + HOUR });
+            continue;
+          }
+          stats.checked += 1;
+          if (res.state === 'listed') {
+            stats.listed += 1;
+            updateRow.run({
+              provider: providerId, domain: row.domain, state: S_LISTED, code: res.code || null,
+              checked_at: nowMs, listed_at: nowMs, listed_code: res.code || null,
+            });
+            const c = cancelFlip.run(nowMs, providerId, row.domain);
+            if (c.changes) stats.cancelled += 1;
+          } else if (res.state === 'unlisted') {
+            stats.unlisted += 1;
+            const wasListed = row.state === S_LISTED && row.listed_at;
+            updateRow.run({
+              provider: providerId, domain: row.domain, state: S_UNLISTED, code: res.code || null,
+              checked_at: nowMs, listed_at: row.listed_at, listed_code: row.listed_code,
+            });
+            if (wasListed) {
+              openFlip.run({
+                provider: providerId, domain: row.domain,
+                listed_code: row.listed_code, listed_at: row.listed_at, now: nowMs,
               });
-              const c = cancelFlip.run(nowMs, providerId, row.domain);
-              if (c.changes) stats.cancelled += 1;
-            } else if (res.state === 'unlisted') {
-              stats.unlisted += 1;
-              const wasListed = row.state === S_LISTED && row.listed_at;
-              updateRow.run({
-                provider: providerId, domain: row.domain, state: S_UNLISTED, code: res.code || null,
-                checked_at: nowMs, listed_at: row.listed_at, listed_code: row.listed_code,
-              });
-              if (wasListed) {
-                openFlip.run({
-                  provider: providerId, domain: row.domain,
-                  listed_code: row.listed_code, listed_at: row.listed_at, now: nowMs,
-                });
-                stats.opened += 1;
-              }
+              stats.opened += 1;
             }
           }
-        }).immediate());
-        stats.cursor = rows[rows.length - 1].domain;
-        metaSet(`cursor_${providerId}`, stats.cursor);
-      }
-      summary.providers[providerId] = stats;
+        }
+      }).immediate());
     }
+    summary.providers[providerId] = stats;
+  }
 
-    summary.flips = await processMarketFlips(db, { confirmDomain, resolveNs, inspectRdap }, o);
-    summary.ms = clock() - startedAt;
-    metaSet('last_run', JSON.stringify({ ...summary, at: new Date(clock()).toISOString() }));
+  summary.flips = await processMarketFlips(db, { confirmDomain, resolveNs, inspectRdap }, o);
+  summary.ms = clock() - startedAt;
+  metaSet('last_run', JSON.stringify({ ...summary, at: new Date(clock()).toISOString() }));
   return summary;
 }
 
@@ -810,13 +994,22 @@ function aiMarketSweepStatus(dbOrPath) {
     const has = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?").get(TABLE);
     if (!has) return null;
     const metaGet = metaReader(db);
+    const cols = db.prepare(`PRAGMA table_info(${TABLE})`).all().map(c => c.name);
+    const hasTld = cols.includes('tld');
     const byProvider = {};
-    for (const row of db.prepare(`SELECT provider, state, COUNT(*) AS cnt FROM ${TABLE} GROUP BY provider, state`).all()) {
-      if (!byProvider[row.provider]) byProvider[row.provider] = { total: 0, unseen: 0, listed: 0, unlisted: 0 };
-      byProvider[row.provider].total += row.cnt;
-      if (row.state === S_UNSEEN) byProvider[row.provider].unseen += row.cnt;
-      else if (row.state === S_LISTED) byProvider[row.provider].listed += row.cnt;
-      else if (row.state === S_UNLISTED) byProvider[row.provider].unlisted += row.cnt;
+    const rows = hasTld
+      ? db.prepare(`SELECT provider, tld, state, COUNT(*) AS cnt FROM ${TABLE} GROUP BY provider, tld, state`).all()
+      : db.prepare(`SELECT provider, 'ai' AS tld, state, COUNT(*) AS cnt FROM ${TABLE} GROUP BY provider, state`).all();
+    for (const row of rows) {
+      if (!byProvider[row.provider]) byProvider[row.provider] = { total: 0, unseen: 0, listed: 0, unlisted: 0, byTld: {} };
+      const p = byProvider[row.provider];
+      if (!p.byTld[row.tld]) p.byTld[row.tld] = { total: 0, unseen: 0, listed: 0, unlisted: 0 };
+      const t = p.byTld[row.tld];
+      p.total += row.cnt;
+      t.total += row.cnt;
+      if (row.state === S_UNSEEN) { p.unseen += row.cnt; t.unseen += row.cnt; }
+      else if (row.state === S_LISTED) { p.listed += row.cnt; t.listed += row.cnt; }
+      else if (row.state === S_UNLISTED) { p.unlisted += row.cnt; t.unlisted += row.cnt; }
     }
     const flips = {};
     for (const row of db.prepare(`SELECT provider, status, COUNT(*) AS cnt FROM ${FLIPS_TABLE} GROUP BY provider, status`).all()) {
@@ -825,7 +1018,7 @@ function aiMarketSweepStatus(dbOrPath) {
     }
     return {
       universeDay: metaGet('universe_day'),
-      universeSource: metaGet('universe_source'),
+      universeZones: parseJson(metaGet('universe_zones'), ['ai']),
       universeRefreshedAt: metaGet('universe_refreshed_at'),
       providers: byProvider,
       flips,
@@ -850,12 +1043,14 @@ module.exports = {
   S_UNSEEN,
   S_LISTED,
   S_UNLISTED,
+  marketZones,
   ensureAiMarketSchema,
   onMarketNameservers,
   classifySpaceshipIps,
   parseSpaceshipHtml,
   parseAtomRedirect,
   refreshAiMarketUniverse,
+  selectNextMarketBatch,
   marketSaleDecision,
   processMarketFlips,
   runAiMarketSweep,
