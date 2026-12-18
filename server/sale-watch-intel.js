@@ -463,146 +463,6 @@ function readEmergentKeywords(db, params = {}) {
   };
 }
 
-/**
- * Pure scoring function for one sold .com/.ai domain (used by Top Sales).
- */
-function scoreEndUserSale(row, { dictionary, trackedTerms, allowTld = '' }) {
-  const domain = String(row.domain || '').toLowerCase();
-  const dot = domain.lastIndexOf('.');
-  if (dot <= 0) return null;
-  const label = domain.slice(0, dot);
-  const tld = domain.slice(dot + 1);
-  if (allowTld ? tld !== allowTld : (tld !== 'com' && tld !== 'ai')) return null;
-
-  const hasHyphen = label.includes('-');
-  const hasDigit = /\d/.test(label);
-  const words = String(row.words || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
-  const dest = String(row.dest || '');
-  const lane = String(row.lane || '');
-  const listedCode = String(row.listedCode || '');
-
-  let score = 0;
-  const badges = [];
-
-  const isExactDictWord = !hasHyphen && !hasDigit && label.length >= 3 && dictionary.has(label);
-  const isShortClean = !hasHyphen && !hasDigit && label.length <= 6;
-  const isCleanTwoWord = !hasHyphen && !hasDigit && words.length === 2 && label.length <= 16 && words.every(w => w.length >= 2 && dictionary.has(w));
-
-  if (isExactDictWord) {
-    score += label.length <= 9 ? 42 : 24;
-    badges.push({ tag: '1-WORD', tone: 'gold' });
-  }
-  else if (isShortClean) { score += 28; badges.push({ tag: `${label.length}L SHORT`, tone: 'gold' }); }
-  else if (isCleanTwoWord) { score += 14; badges.push({ tag: '2-WORD', tone: 'neutral' }); }
-
-  if (tld === 'ai') { score += 18; badges.push({ tag: '.AI', tone: 'ai' }); }
-
-  if (ENTERPRISE_DEST_RE.test(dest)) { score += 45; badges.push({ tag: 'ENTERPRISE', tone: 'whale' }); }
-  else if (TECH_STACK_DEST_RE.test(dest)) { score += 22; badges.push({ tag: dest, tone: 'tech' }); }
-  else if (SMB_BUILDER_DEST_RE.test(dest)) { score -= 12; }
-
-  if (lane === 'atom-listing') { score += 24; badges.push({ tag: 'ATOM PREMIUM', tone: 'venue' }); }
-  else if (lane === 'spaceship-listing') { score += 14; badges.push({ tag: 'SPACESHIP', tone: 'venue' }); }
-  else if (lane === 'afternic-listing' && listedCode === 'TDFS_BINNS2') { score += 18; badges.push({ tag: 'MAKE OFFER', tone: 'venue' }); }
-  else if (lane === 'afternic-listing' && listedCode === 'TDFS_BINNS') { score += 8; badges.push({ tag: 'BUY NOW', tone: 'neutral' }); }
-
-  const matchedThesis = words.find(w => trackedTerms.has(w)) || (trackedTerms.has(label) ? label : null);
-  if (matchedThesis) { score += 26; badges.push({ tag: matchedThesis.toUpperCase(), tone: 'thesis' }); }
-
-  // Demote local-SMB / geo-service clutter and ugly strings.
-  const smbHit = words.some(w => SMB_NOISE_WORDS.has(w));
-  if (smbHit) score -= 45;
-  if (hasHyphen) score -= 22;
-  if (hasDigit) score -= 16;
-  if (label.length > 18) score -= 20;
-  else if (label.length > 14) score -= 8;
-  if (words.length >= 3) score -= 18;
-
-  return {
-    domain,
-    tld,
-    day: row.day || daynToIso(row.dayn),
-    score,
-    badges,
-    dest: dest || null,
-    lane: lane || (row.cls === 13 ? 'listing-closed' : 'departure'),
-    matchedThesis,
-    length: label.length,
-  };
-}
-
-/**
- * 3. Top Sales: highest-signal .com + .ai end-user sales over the window,
- *    read via contiguous primary-key day/verdict ranges (sub-25ms).
- */
-function readTopSales(db, params = {}) {
-  const days = [7, 14, 30].includes(Number(params.days)) ? Number(params.days) : 7;
-  const limit = Math.min(100, Math.max(10, Number(params.limit) || 50));
-  const tld = normalizeTld(params.tld);
-  const trackedTerms = new Set(
-    (Array.isArray(params.trackedTerms) ? params.trackedTerms : readThesisTerms(params.dataDir))
-      .map(normalizeThesisWord).filter(Boolean)
-  );
-
-  const maxRow = db.prepare('SELECT MAX(dayn) AS m FROM sale_watch_ledger_days').get();
-  const maxDayn = Number(maxRow && maxRow.m);
-  if (!Number.isFinite(maxDayn)) {
-    return { schema: 'domainscout.sale-watch-top-sales/v1', latestDay: null, days, sales: [] };
-  }
-
-  const dictionary = loadDictionary();
-  const tldFilter = tld
-    ? `AND l.domain LIKE '%.${tld}'`
-    : "AND (l.domain LIKE '%.com' OR l.domain LIKE '%.ai')";
-
-  const listingDbPath = params.listingDbPath || (db.name && db.name !== ':memory:' ? path.join(path.dirname(db.name), 'sale_watch_listing.db') : null);
-  const sinceMs = Date.now() - (days + 5) * DAY_MS;
-  const venueMap = loadListingSaleVenueMap(listingDbPath, sinceMs);
-
-  const hasLocalListingSales = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sale_watch_listing_sales'").get());
-  const rangeSql = hasLocalListingSales
-    ? `SELECT l.domain, l.dayn, l.cls, l.dest, l.words,
-              json_extract(s.evidence_json, '$.lane') AS lane,
-              json_extract(s.evidence_json, '$.listed.code') AS listedCode
-       FROM sale_watch_ledger l
-       LEFT JOIN sale_watch_listing_sales s ON s.domain = l.domain
-       WHERE l.id >= ? AND l.id < ? ${tldFilter}`
-    : `SELECT l.domain, l.dayn, l.cls, l.dest, l.words, NULL AS lane, NULL AS listedCode
-       FROM sale_watch_ledger l
-       WHERE l.id >= ? AND l.id < ? ${tldFilter}`;
-  const rangeStmt = db.prepare(rangeSql);
-
-  const seen = new Set();
-  const scored = [];
-  let examined = 0;
-
-  for (let d = maxDayn; d >= maxDayn - days + 1; d -= 1) {
-    const lo = bucketLo(d, 0);
-    const hi = bucketLo(d, 1);
-    for (const row of rangeStmt.iterate(lo, hi)) {
-      examined += 1;
-      const domLower = String(row.domain || '').toLowerCase();
-      if (seen.has(domLower)) continue;
-      seen.add(domLower);
-      const venue = venueMap.get(domLower);
-      const enriched = venue ? { ...row, lane: row.lane || venue.lane, listedCode: row.listedCode || venue.listedCode } : row;
-      const s = scoreEndUserSale(enriched, { dictionary, trackedTerms, allowTld: tld });
-      if (s && s.score >= 12) scored.push(s);
-    }
-  }
-
-  scored.sort((a, b) => b.score - a.score || b.day.localeCompare(a.day) || a.length - b.length);
-
-  return {
-    schema: 'domainscout.sale-watch-top-sales/v1',
-    latestDay: daynToIso(maxDayn),
-    days,
-    tld: tld || 'com,ai',
-    examined,
-    sales: scored.slice(0, limit),
-  };
-}
-
 function sendIntelError(res, err) {
   const status = (err && (err.statusCode === 503 || err.code === 'SALE_WATCH_MIGRATION_PENDING')) ? 503 : 500;
   if (status === 503 && typeof res.set === 'function') res.set('Retry-After', '3');
@@ -650,19 +510,6 @@ function registerSaleWatchIntelRoutes(app, { dataDir, runRead, listingDbPath } =
       return sendIntelError(res, err);
     }
   });
-
-  app.get('/api/sale-watch/top-sales', async (req, res) => {
-    try {
-      const days = [7, 14, 30].includes(Number(req.query.days)) ? Number(req.query.days) : 7;
-      const limit = Math.min(100, Math.max(10, Number(req.query.limit) || 50));
-      const tld = normalizeTld(req.query.tld);
-      const trackedTerms = readThesisTerms(dataDir);
-      const data = await runRead('sale-watch.intel-top-sales', { days, limit, tld, trackedTerms, dataDir, listingDbPath });
-      return res.json(data);
-    } catch (err) {
-      return sendIntelError(res, err);
-    }
-  });
 }
 
 module.exports = {
@@ -672,7 +519,5 @@ module.exports = {
   writeThesisTerms,
   readThesisScoreboard,
   readEmergentKeywords,
-  readTopSales,
-  scoreEndUserSale,
   registerSaleWatchIntelRoutes,
 };

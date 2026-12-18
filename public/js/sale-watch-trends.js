@@ -1,7 +1,7 @@
 'use strict';
 
 (() => {
-  const VALID_VIEWS = ['thesis', 'emergent', 'top', 'all'];
+  const VALID_VIEWS = ['thesis', 'emergent', 'all'];
   const trends = {
     view: 'thesis',
     days: 7,
@@ -51,7 +51,7 @@
       if (trends.allDays !== 30) p.set('days', trends.allDays);
       if (trends.scope !== 'sellers') p.set('scope', trends.scope);
       if (trends.sort !== 'score') p.set('sort', trends.sort);
-    } else if (trends.view === 'emergent' || trends.view === 'top') {
+    } else if (trends.view === 'emergent') {
       if (trends.days !== 7) p.set('days', trends.days);
     }
     if (trends.tld) p.set('tld', trends.tld);
@@ -92,7 +92,7 @@
     const q = document.getElementById('sale-trends-filter');
     if (q) {
       q.style.display = trends.view === 'thesis' ? 'none' : '';
-      q.placeholder = trends.view === 'top' ? 'Filter domain, badge, or stack…' : 'Filter keywords…';
+      q.placeholder = 'Filter keywords…';
       if (q.value !== trends.q) q.value = trends.q;
     }
   }
@@ -199,40 +199,6 @@
     }).join('');
   }
 
-  function renderTopSales(host, status, data) {
-    let rows = Array.isArray(data.sales) ? data.sales : [];
-    if (trends.q) {
-      rows = rows.filter(r =>
-        r.domain.includes(trends.q)
-        || (r.dest && r.dest.toLowerCase().includes(trends.q))
-        || (r.badges || []).some(b => b.tag.toLowerCase().includes(trends.q))
-      );
-    }
-    if (status) {
-      status.textContent = `Top ${rows.length} of ${fmt(data.examined)} ${data.tld === 'com,ai' ? '.com + .ai' : `.${data.tld}`} end-user sales · last ${data.days || trends.days}d through ${data.latestDay || '—'}`;
-    }
-    if (!rows.length) {
-      host.innerHTML = '<div class="sale-trends-empty">No high-signal sales match this filter.</div>';
-      return;
-    }
-    host.innerHTML = rows.map(row => {
-      const dom = esc(row.domain);
-      const swHref = `/?stream=_salewatch&q=${encodeURIComponent(row.domain)}`;
-      const badges = (row.badges || []).map(b => `<span class="sale-badge tone-${esc(b.tone || 'neutral')}">${esc(b.tag)}</span>`).join('');
-      return `<article class="sale-trends-row sale-trends-row-top">
-        <div class="sale-trends-top-domain">
-          <div class="sale-trends-kw-head">
-            <a href="https://${dom}/" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">${dom}</a>
-            <a class="sale-trends-evidence-link" href="${swHref}" onclick="return app.openSaleTrendKeyword(event,'${dom}')" title="Inspect in Sale Watch">Sale Watch ↗</a>
-          </div>
-          <small>${esc(row.day)} · ${row.length} chars${row.dest ? ` · moved to ${esc(row.dest)}` : ''}</small>
-        </div>
-        <div class="sale-trends-badges">${badges}</div>
-        <div class="sale-trends-score"><strong>${fmt(row.score)}</strong><span>signal</span></div>
-      </article>`;
-    }).join('');
-  }
-
   function renderAllTrends(host, status, data) {
     const meta = data.meta || {};
     if (status) status.textContent = `${fmt(meta.indexedRowsInWindow)} matched sales through ${meta.latestIndexedDay || '—'} · ${meta.coverage || 'partial'} ${meta.windowDays || trends.allDays}-day snapshot coverage`;
@@ -262,7 +228,6 @@
     if (!data) { host.innerHTML = '<div class="sale-trends-empty">Loading…</div>'; return; }
     if (trends.view === 'thesis') return renderThesis(host, status, data);
     if (trends.view === 'emergent') return renderEmergent(host, status, data);
-    if (trends.view === 'top') return renderTopSales(host, status, data);
     return renderAllTrends(host, status, data);
   }
 
@@ -277,12 +242,6 @@
       p.set('limit', '40');
       if (trends.tld) p.set('tld', trends.tld);
       return `/api/sale-watch/emergent?${p}`;
-    }
-    if (trends.view === 'top') {
-      p.set('days', String(trends.days));
-      p.set('limit', '60');
-      if (trends.tld) p.set('tld', trends.tld);
-      return `/api/sale-watch/top-sales?${p}`;
     }
     p.set('days', String(trends.allDays));
     p.set('scope', trends.scope);
@@ -341,7 +300,7 @@
     filterSaleTrends(value) {
       trends.q = String(value || '').trim().toLowerCase();
       clearTimeout(trends.timer);
-      if (trends.view === 'emergent' || trends.view === 'top') {
+      if (trends.view === 'emergent') {
         trends.timer = setTimeout(() => { syncUrl(true); render(); }, 100);
         return;
       }

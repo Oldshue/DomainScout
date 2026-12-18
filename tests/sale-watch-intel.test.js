@@ -129,44 +129,7 @@ test('readEmergentKeywords surfaces multi-day breakouts and rejects single-day b
   db.close();
 });
 
-test('readTopSales ranks enterprise, 1-word, .ai, Atom/Spaceship, and thesis sales above local-SMB noise', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ds-top-sales-'));
-  const listingDbPath = path.join(tmpDir, 'sale_watch_listing.db');
-  try {
-    const ldb = new Database(listingDbPath);
-    listingSweep.ensureListingSchema(ldb);
-    ldb.prepare(`INSERT INTO sale_watch_listing_sales (domain, day, found_at, evidence_json) VALUES (?, '2026-12-18', ?, ?)`)
-      .run('spark.ai', Date.now(), JSON.stringify({ lane: 'atom-listing', listed: { code: 'ATOM_LISTED' } }));
-    ldb.prepare(`INSERT INTO sale_watch_listing_sales (domain, day, found_at, evidence_json) VALUES (?, '2026-12-18', ?, ?)`)
-      .run('bossrobotics.com', Date.now(), JSON.stringify({ lane: 'spaceship-listing', listed: { code: 'SPACESHIP_LISTED' } }));
-    ldb.close();
-
-    const db = seedLedgerDb([
-      { domain: 'spark.ai', day: '2026-12-18', words: 'spark', dest: 'MarkMonitor' },
-      { domain: 'bossrobotics.com', day: '2026-12-18', words: 'boss robotics', dest: 'Vercel' },
-      { domain: 'dallasmobilemechanics.com', day: '2026-12-18', words: 'dallas mobile mechanics', dest: 'Wix' },
-    ]);
-
-    const top = intel.readTopSales(db, { days: 7, trackedTerms: ['robotics'], listingDbPath });
-    assert.equal(top.sales[0].domain, 'spark.ai');
-    assert.ok(top.sales[0].badges.some(b => b.tag === 'ENTERPRISE'));
-    assert.ok(top.sales[0].badges.some(b => b.tag === 'ATOM PREMIUM'));
-    assert.ok(top.sales[0].badges.some(b => b.tag === '.AI'));
-
-    const boss = top.sales.find(s => s.domain === 'bossrobotics.com');
-    assert.ok(boss);
-    assert.ok(boss.badges.some(b => b.tag === 'ROBOTICS'));
-    assert.ok(boss.badges.some(b => b.tag === 'SPACESHIP'));
-    assert.ok(boss.badges.some(b => b.tag === 'Vercel'));
-
-    assert.ok(!top.sales.some(s => s.domain === 'dallasmobilemechanics.com'), 'SMB clutter should be excluded');
-    db.close();
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  }
-});
-
-test('registerSaleWatchIntelRoutes handles GET/POST/DELETE thesis + emergent + top-sales', async () => {
+test('registerSaleWatchIntelRoutes handles GET/POST/DELETE thesis + emergent', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ds-intel-routes-'));
   try {
     const routes = new Map();
@@ -208,10 +171,6 @@ test('registerSaleWatchIntelRoutes handles GET/POST/DELETE thesis + emergent + t
     const getEmergent = await invoke('GET /api/sale-watch/emergent', { query: { days: '14' } });
     assert.equal(getEmergent.code, 200);
     assert.equal(calls.at(-1).op, 'sale-watch.intel-emergent');
-
-    const getTop = await invoke('GET /api/sale-watch/top-sales', { query: { days: '7', tld: 'com' } });
-    assert.equal(getTop.code, 200);
-    assert.equal(calls.at(-1).op, 'sale-watch.intel-top-sales');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

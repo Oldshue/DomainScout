@@ -62,8 +62,8 @@ parentPort.on('message', (msg) => {
       methods['sale-watch.insight-queue']=['./sale-watch-insights','readPendingQueue'];methods['sale-watch.daily']=['./sale-watch-insights','readDaily'];methods['sale-watch.daily-snapshot']=['./sale-watch-insights','buildDailySnapshot'];methods['sale-watch.daily-evidence']=['./sale-watch-insights','readDailyEvidence'];
       // Sale Watch ledger (server/sale-watch-ledger.js): primary-key range reads.
       methods['sale-watch.ledger']=['./sale-watch-ledger','readLedgerDaily'];methods['sale-watch.ledger-trend']=['./sale-watch-ledger','readLedgerTrend'];methods['sale-watch.ledger-rising']=['./sale-watch-ledger','readLedgerRising'];
-      // Sale Watch intelligence (server/sale-watch-intel.js): thesis scoreboard, emergent radar, top sales.
-      methods['sale-watch.intel-thesis']=['./sale-watch-intel','readThesisScoreboard'];methods['sale-watch.intel-emergent']=['./sale-watch-intel','readEmergentKeywords'];methods['sale-watch.intel-top-sales']=['./sale-watch-intel','readTopSales'];
+      // Sale Watch intelligence (server/sale-watch-intel.js): thesis scoreboard & emergent radar.
+      methods['sale-watch.intel-thesis']=['./sale-watch-intel','readThesisScoreboard'];methods['sale-watch.intel-emergent']=['./sale-watch-intel','readEmergentKeywords'];
       // Verified whole-root extension counts (domains.db lanes only).
       methods['tld.verified-counts']=['./sale-watch-extension-counts','readVerifiedExtensionCounts'];
       // One page's extension evidence for the list columns (domains.db lanes only).
