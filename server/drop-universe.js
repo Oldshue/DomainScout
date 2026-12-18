@@ -99,7 +99,7 @@ function eventCoverageCounts(tlds, dates) {
   }]));
 }
 
-const COVERAGE_CACHE_TTL_MS = 30_000;
+const COVERAGE_CACHE_TTL_MS = 180_000;
 const _coverageCache = new Map();
 
 function invalidateExpiredUniverseCoverageCache() {

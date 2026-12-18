@@ -1258,6 +1258,24 @@ const GODADDY_BACKGROUND_REFRESH_MAX_AGE_MS = Math.min(
 // so a refresh that outgrows it fails alone (V8 out of memory, exit code)
 // instead of the kernel killing it, the Sale Watch scan or the whole container.
 const { heavyJobGate, runWithHeavyJobGate, runWithMaintenanceJobGate, containerMemoryLimitBytes, childHeapCeilingMb, failureBackoffMs } = require('./heavy-job-gate');
+
+function scheduleWhenHeavyGateFree(label, delayMs, runFn, maxAttempts = 15) {
+  let attempts = 0;
+  const attempt = () => {
+    const activeHeavy = heavyJobGate.current();
+    if (activeHeavy && attempts < maxAttempts) {
+      attempts += 1;
+      console.log(`[Startup] Deferring ${label} while heavy job "${activeHeavy.name}" is active (retry ${attempts}/${maxAttempts} in 60s)`);
+      const retry = setTimeout(attempt, 60_000);
+      retry.unref?.();
+      return;
+    }
+    runFn();
+  };
+  const timer = setTimeout(attempt, delayMs);
+  timer.unref?.();
+  return timer;
+}
 const { startFileCacheBudget, cleanupAfterResponse } = require('./file-cache-budget');
 const { startPhasedHeavyChild } = require('./phased-heavy-child');
 const CT_LAUNCH_STORE_FILES = new Set(['launches.db', 'launches.db-wal'].map(name => path.join(DATA_BASE_PATH, 'universe', 'ct', name)));
@@ -1561,6 +1579,7 @@ const _cctldIdxState = new Map();
 let _cctldIndexChild = null;
 function startCctldIndexWorker(reason = 'scheduled') {
   if (process.env.DOMAINSCOUT_CCTLD_INDEX_WORKER === '0') return { started: false, disabled: true };
+  if (reason === 'scheduled' && heavyJobGate.current()) return { started: false, deferred: true };
   if (_cctldIndexChild) return { started: false, running: true };
   const child = spawn(process.execPath, [path.join(__dirname, 'cctld-index-worker.js')], {
     cwd: path.join(__dirname, '..'),
@@ -6969,63 +6988,72 @@ app.get('/api/agentforge/streams', async (_req, res) => {
     if (_agentforgeStreamsCache && (Date.now() - _agentforgeStreamsCache.at) < AGENTFORGE_STREAMS_CACHE_TTL_MS) {
       return res.json(_agentforgeStreamsCache.payload);
     }
-    const streamSql = `
-      SELECT
-        stream,
-        COUNT(*) AS total,
-        MIN(auction_price) AS minPrice,
-        AVG(auction_price) AS avgPrice,
-        MIN(COALESCE(auction_end, expiry_date, drop_date)) AS firstDate,
-        MAX(COALESCE(auction_end, expiry_date, drop_date)) AS lastDate
-      FROM domains
-      WHERE ${activeAuctionWhere()}
-      GROUP BY stream
-      ORDER BY total DESC
-    `;
-    const rows = DB_READ_WORKER_ENABLED
-      ? await dbReadQuery(streamSql, {}, 30_000, 'analytics')
-      : db.prepare(streamSql).all();
+    const reader = DB_READ_WORKER_ENABLED ? (sql => dbReadQuery(sql, {}, 20_000, 'interactive')) : null;
+    const [counts, known, scrapeRows] = await Promise.all([
+      streamCountsAsync(db, reader),
+      knownStreamsAsync(db, reader),
+      DB_READ_WORKER_ENABLED
+        ? dbReadQuery(
+          `SELECT stream, ran_at, domains_found, domains_new, error FROM scrape_log ORDER BY ran_at DESC LIMIT 200`,
+          {},
+          10_000,
+          'interactive',
+        ).catch(() => [])
+        : Promise.resolve([]),
+    ]);
     const scrapeByStream = new Map();
-    if (DB_READ_WORKER_ENABLED) {
-      const scrapeRows = await dbReadQuery(
-        `SELECT stream, ran_at, domains_found, domains_new, error FROM scrape_log ORDER BY ran_at DESC LIMIT 200`,
-        {},
-        10_000,
-        'analytics',
-      ).catch(() => []);
-      for (const s of scrapeRows) {
-        if (s?.stream && !scrapeByStream.has(s.stream)) scrapeByStream.set(s.stream, s);
-      }
+    for (const s of scrapeRows) {
+      if (s?.stream && !scrapeByStream.has(s.stream)) scrapeByStream.set(s.stream, s);
     }
-    const payload = {
-      source: 'DomainScout stream inventory',
-      generatedAt: new Date().toISOString(),
-      streams: rows.map(row => {
-        const scrapeInfo = DB_READ_WORKER_ENABLED
-          ? (scrapeByStream.get(row.stream) || null)
-          : latestScrapeForStream(row.stream);
-        const closeout = isGoDaddyCloseoutStream(row.stream);
-        return {
-          stream: row.stream,
-          category: agentStreamLabel(row.stream),
-          total: row.total,
-          minPrice: row.minPrice,
-          avgPrice: row.avgPrice ? Number(row.avgPrice.toFixed(2)) : null,
-          firstDate: row.firstDate,
-          lastDate: row.lastDate,
-          dateFieldMeaning: closeout
-            ? closeoutInventoryMetadata().dateFieldMeaning
-            : 'listing date range from auctionEnd, expiryDate, or dropDate',
-          inventory: scrapeInfo ? {
+    const providerSet = new Set(listLargeProviderStreams());
+    const allStreams = new Set([...known, ...providerSet]);
+    const streams = Array.from(allStreams).map(stream => {
+      const closeout = isGoDaddyCloseoutStream(stream);
+      const isProvider = providerSet.has(stream);
+      const providerMeta = isProvider ? readLargeProviderSnapshotMeta(stream) : null;
+      const providerHealth = isProvider ? largeProviderSnapshotHealth(stream) : null;
+      const scrapeInfo = DB_READ_WORKER_ENABLED
+        ? (scrapeByStream.get(stream) || null)
+        : latestScrapeForStream(stream);
+      const total = isProvider
+        ? (Number(providerMeta?.count) || 0)
+        : (Number(counts.get(stream)) || 0);
+      const inventory = isProvider
+        ? {
+            ...(closeout ? closeoutInventoryMetadata() : { status: providerHealth?.current ? 'current active listing dataset' : (providerHealth?.status || 'unavailable') }),
+            latestScrapeAt: providerMeta?.verifiedAt || providerMeta?.generatedAt || scrapeInfo?.ran_at || null,
+            domainsFoundInLatestScrape: Number(providerMeta?.count) || scrapeInfo?.domains_found || 0,
+            domainsNewInLatestScrape: scrapeInfo?.domains_new ?? 0,
+            error: providerHealth?.lastFailure?.error || scrapeInfo?.error || null,
+          }
+        : (scrapeInfo ? {
             ...(closeout ? closeoutInventoryMetadata() : { status: 'current active listing dataset' }),
             latestScrapeAt: scrapeInfo.ran_at,
             domainsFoundInLatestScrape: scrapeInfo.domains_found,
             domainsNewInLatestScrape: scrapeInfo.domains_new,
             error: scrapeInfo.error || null,
-          } : (closeout ? closeoutInventoryMetadata() : null),
-          queryUrl: `/api/agentforge/domain-candidates?stream=${encodeURIComponent(row.stream)}&limit=100000`,
-        };
-      }),
+          } : (closeout ? closeoutInventoryMetadata() : null));
+      return {
+        stream,
+        category: agentStreamLabel(stream),
+        total,
+        minPrice: null,
+        avgPrice: null,
+        firstDate: null,
+        lastDate: null,
+        dateFieldMeaning: closeout
+          ? closeoutInventoryMetadata().dateFieldMeaning
+          : 'listing date range from auctionEnd, expiryDate, or dropDate',
+        inventory,
+        queryUrl: `/api/agentforge/domain-candidates?stream=${encodeURIComponent(stream)}&limit=100000`,
+      };
+    }).filter(entry => entry.total > 0 || providerSet.has(entry.stream))
+      .sort((a, b) => (b.total - a.total) || a.stream.localeCompare(b.stream));
+
+    const payload = {
+      source: 'DomainScout stream inventory',
+      generatedAt: new Date().toISOString(),
+      streams,
       aliases: Object.fromEntries(AGENTFORGE_STREAM_ALIASES),
     };
     _agentforgeStreamsCache = { at: Date.now(), payload };
@@ -10149,15 +10177,18 @@ if (ownerNamesDns.enabled) {
   cron.schedule(process.env.DOMAINSCOUT_OWNER_NAMES_DNS_CRON || '40 8 * * *', () => startOwnerNamesDns('scheduled'), { timezone: 'UTC' });
   // Resumes an interrupted or failed sweep; start() skips a day already complete or running.
   cron.schedule(process.env.DOMAINSCOUT_OWNER_NAMES_DNS_RETRY_CRON || '10 */2 * * *', () => startOwnerNamesDns('retry'), { timezone: 'UTC' });
-  setTimeout(() => startOwnerNamesDns('boot-recovery'), 120_000).unref();
+  scheduleWhenHeavyGateFree('owner-names-dns-boot', 180_000, () => startOwnerNamesDns('boot-recovery'));
 } else {
   console.log('[OwnerNamesDns] disabled (DOMAINSCOUT_OWNER_NAMES_DNS_ENABLED=0 or DOMAINSCOUT_OWNER_NAMES_ENABLED=0)');
 }
 if (ownerNamesLane.enabled) {
   // Catches observed-zone days (published by a child worker), CT journal growth,
   // missed hooks and retries of failed stages.
-  cron.schedule(process.env.DOMAINSCOUT_OWNER_NAMES_CRON || '*/30 * * * *', () => scheduleOwnerNames('scheduled'), { timezone: 'UTC' });
-  setTimeout(() => scheduleOwnerNames('boot'), 30_000).unref();
+  cron.schedule(process.env.DOMAINSCOUT_OWNER_NAMES_CRON || '*/30 * * * *', () => {
+    if (heavyJobGate.current()) return;
+    scheduleOwnerNames('scheduled');
+  }, { timezone: 'UTC' });
+  scheduleWhenHeavyGateFree('owner-names-boot', 120_000, () => scheduleOwnerNames('boot'));
 } else {
   console.log('[OwnerNames] disabled (DOMAINSCOUT_OWNER_NAMES_ENABLED=0)');
 }
@@ -10525,7 +10556,7 @@ app.get('/api/drop-watch/status', (_req, res) => {
 if (registryDropWatch.zones.length && process.env.DOMAINSCOUT_DROP_WATCH_ENABLED !== '0') {
   let dropWatchBusy = false;
   const dropWatchTick = () => {
-    if (dropWatchBusy) return;
+    if (dropWatchBusy || heavyJobGate.current()) return;
     dropWatchBusy = true;
     registryDropWatch.tick()
       .catch(error => console.error('[DropWatch] tick failed:', error.message))
@@ -10562,7 +10593,7 @@ if (process.env.DOMAINSCOUT_UNIVERSE_PULL_ENABLED === '1' && observedZoneSupervi
   // or whose worker is still running.
   cron.schedule(process.env.DOMAINSCOUT_OBSERVED_ZONES_RETRY_CRON || '50 */2 * * *', () => runObserved('retry'), { timezone: 'UTC' });
   const bootRecoveryDelayMs = Math.max(45_000, parseInt(process.env.DOMAINSCOUT_OBSERVED_ZONES_BOOT_DELAY_MS || '180000', 10) || 180_000);
-  setTimeout(() => runObserved('boot-recovery'), bootRecoveryDelayMs).unref();
+  scheduleWhenHeavyGateFree('observed-zones-boot', bootRecoveryDelayMs, () => runObserved('boot-recovery'));
 } else {
   console.log('[ObservedZones] schedule disabled (requires DOMAINSCOUT_UNIVERSE_PULL_ENABLED=1 and a non-empty DOMAINSCOUT_OBSERVED_ZONES)');
 }
@@ -11447,7 +11478,7 @@ app.listen(PORT, () => {
   // discovery (~0.9 GB) on top of GoDaddy (~2 GB).
   const probableBootDelayMs = Math.max(0, parseInt(process.env.DOMAINSCOUT_PROBABLE_BOOT_DELAY_MS || '150000', 10) || 150_000);
   const discoveryBootDelayMs = Math.max(0, parseInt(process.env.DOMAINSCOUT_DISCOVERY_BOOT_DELAY_MS || '210000', 10) || 210_000);
-  setTimeout(() => buildProbableProjection('startup'), probableBootDelayMs).unref?.();
+  scheduleWhenHeavyGateFree('sale-watch-probable-startup', probableBootDelayMs, () => buildProbableProjection('startup'));
   setTimeout(() => startSaleWatchDiscoveryScheduler({
     gate: heavyJobGate,
     onSeeded: () => buildProbableProjection('baseline-seed'),
@@ -11457,19 +11488,20 @@ app.listen(PORT, () => {
   // Maintain the generic known-positive sibling-TLD projection out of process. A
   // request never falls back to a multi-million-row JSON scan while this projection
   // warms; it receives a retryable 503 and the desktop remains responsive.
-  setTimeout(() => startCctldIndexWorker('startup'), 2_000);
+  scheduleWhenHeavyGateFree('cctld-index-startup', 60_000, () => startCctldIndexWorker('startup'));
   setInterval(() => startCctldIndexWorker('scheduled'), 5 * 60_000);
   marketSiblingScanSupervisor.watch({ stream: 'godaddy-auction', sourceTlds: '.com', targetTlds: '.ai' });
-  setTimeout(() => startMarketSiblingScan({
+  scheduleWhenHeavyGateFree('market-sibling-startup', 60_000, () => startMarketSiblingScan({
     stream: 'godaddy-auction',
     sourceTlds: '.com',
     targetTlds: '.ai',
     meta: getGoDaddyInventoryCacheMeta('godaddy-auction'),
     reason: 'startup-com-ai',
-  }), 10_000);
+  }));
   // Every minute: start any tracked scan that is incomplete for the current
   // snapshot, idle and past its failure backoff. One primary-key read per scan.
   setInterval(() => {
+    if (heavyJobGate.current()) return;
     try { marketSiblingScanSupervisor.tick(); } catch (error) { console.warn(`[MarketSibling] supervisor tick failed: ${error.message}`); }
   }, 60_000).unref();
 
@@ -11576,17 +11608,17 @@ app.listen(PORT, () => {
     }, 5_000);
   }
 
-  setTimeout(() => {
+  scheduleWhenHeavyGateFree('expired-dogfood-startup', 120_000, () => {
     startExpiredDogfood('startup');
-  }, 45_000);
+  });
 
   setTimeout(() => {
     scheduleExpiredAvailabilityCooldownRetry('startup');
   }, 50_000);
 
-  setTimeout(() => {
+  scheduleWhenHeavyGateFree('stats-cache-startup', 60_000, () => {
     refreshStatsCache({ force: true });
-  }, 60_000);
+  });
 
   setTimeout(() => {
     if (!NRD_IMPORT_ENABLED) return;
@@ -11681,12 +11713,15 @@ app.listen(PORT, () => {
   // lag before a freshly-scraped name is searchable is fine for a discovery tool.
   if (db.domainFtsReady && DOMAIN_FTS_SYNC_ENABLED) {
     // In its own process: the insert is a write on the largest table (see server/db-jobs.js).
-    const syncFts = () => require('./db-jobs').runDbJob('fts-sync').then(done => {
-      if (!done.ok) console.warn(`[FTS] sync failed: ${done.error}`);
-      else if (done.result?.indexed) console.log(`[FTS] indexed ${done.result.indexed} new domains in ${Math.round(done.durationMs / 1000)}s`);
-    });
-    setTimeout(syncFts, 20_000);
-    setInterval(syncFts, 180_000).unref?.();
+    const syncFts = () => {
+      if (heavyJobGate.current()) return Promise.resolve();
+      return require('./db-jobs').runDbJob('fts-sync').then(done => {
+        if (!done.ok) console.warn(`[FTS] sync failed: ${done.error}`);
+        else if (done.result?.indexed) console.log(`[FTS] indexed ${done.result.indexed} new domains in ${Math.round(done.durationMs / 1000)}s`);
+      });
+    };
+    scheduleWhenHeavyGateFree('fts-sync-startup', 90_000, () => { void syncFts(); });
+    setInterval(() => { void syncFts(); }, 180_000).unref?.();
   } else if (db.domainFtsReady) {
     console.log('[FTS] Background sync disabled; run index maintenance outside the desktop web process');
   }
@@ -11694,7 +11729,7 @@ app.listen(PORT, () => {
   // Accurate TLD counts are produced by a separate background process. The UI
   // reads only full-universe tld_check_cache results as final counts.
   if (process.env.DOMAINSCOUT_TLD_ACCURACY_WORKER === '1') {
-    startTldAccuracyWorkerProcess('startup');
+    scheduleWhenHeavyGateFree('tld-accuracy-startup', 90_000, () => startTldAccuracyWorkerProcess('startup'));
   } else if (process.env.ENABLE_TLDS_WORKER === '1') {
     startWorker();
   } else {
