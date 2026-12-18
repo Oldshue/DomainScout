@@ -4,6 +4,7 @@ const { websitePurpose, destinationIdentity, rdapEvidence, assessSaleEntry } = r
 
 const cheerio = require('cheerio');
 const dns = require('node:dns').promises;
+const net = require('node:net');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 
@@ -422,7 +423,145 @@ const RDAP_BUILTIN_BASES = Object.freeze({
   org: 'https://rdap.publicinterestregistry.org/rdap/',
   // Not in the IANA bootstrap file; rdap.org answers 404 for every .co name.
   co: 'https://rdap.registry.co/co/',
+  // Identity Digital operates .ai and .io behind one RDAP origin.
+  ai: 'https://rdap.identitydigital.services/rdap/',
+  io: 'https://rdap.identitydigital.services/rdap/',
 });
+// Origin-level RDAP pacing. Identity Digital serves 300+ TLDs (.ai, .io, .pro,
+// .live, .digital, etc.) behind rdap.identitydigital.services; unpaced bursts
+// from any of those TLDs trigger a ~24h Cloudflare 1015 IP ban that starves
+// every .ai and .io read. Pacing by origin keeps total traffic across all
+// shared TLDs under the Cloudflare WAF ceiling.
+function rdapOriginPacePolicies(env = process.env) {
+  const raw = env.DOMAINSCOUT_RDAP_ORIGIN_PACE === undefined
+    ? 'rdap.identitydigital.services:1/2'
+    : env.DOMAINSCOUT_RDAP_ORIGIN_PACE;
+  const map = new Map();
+  for (const part of String(raw).split(',')) {
+    const m = part.trim().toLowerCase().match(/^([a-z0-9.-]+):(\d+)\/(\d+(?:\.\d+)?)$/);
+    if (m && Number(m[2]) > 0 && Number(m[3]) > 0) map.set(m[1], { reads: Number(m[2]), windowMs: Number(m[3]) * 1000 });
+  }
+  return map;
+}
+function rdapOriginPaceFor(hostOrOrigin, env = process.env) {
+  let host = String(hostOrOrigin || '').trim().toLowerCase();
+  if (!host) return null;
+  if (host.includes('://')) {
+    try { host = new URL(host).hostname.toLowerCase(); } catch { return null; }
+  }
+  return rdapOriginPacePolicies(env).get(host) || null;
+}
+
+// Port-43 WHOIS fallback for TLDs whose RDAP origin is under Cloudflare WAF
+// rate-limiting (specifically .ai -> whois.nic.ai, which returns full EPP
+// Updated/Creation/Expiry dates, Registrar, and Domain Status cleanly over
+// port 43 even while rdap.identitydigital.services is serving a 24h 429 ban).
+const WHOIS_FALLBACK_HOSTS = Object.freeze({
+  ai: 'whois.nic.ai',
+});
+const WHOIS_TIMEOUT_MS = 8000;
+const WHOIS_MAX_BYTES = 65536;
+const whoisCooldowns = new Map();
+
+function whoisPacePolicy(tld, env = process.env) {
+  const raw = env[`DOMAINSCOUT_WHOIS_${String(tld || '').toUpperCase()}_PACE`] ?? env.DOMAINSCOUT_WHOIS_FALLBACK_PACE ?? '2/1';
+  const m = String(raw).trim().match(/^(\d+)\/(\d+(?:\.\d+)?)$/);
+  if (!m || !(Number(m[1]) > 0) || !(Number(m[2]) > 0)) return { reads: 2, windowMs: 1000 };
+  return { reads: Number(m[1]), windowMs: Number(m[2]) * 1000 };
+}
+
+function queryPort43Whois(host, domain, { timeoutMs = WHOIS_TIMEOUT_MS } = {}) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let output = '';
+    const finish = (err, text) => {
+      if (settled) return;
+      settled = true;
+      try { socket.destroy(); } catch {}
+      if (err) reject(err); else resolve(text);
+    };
+    const socket = net.createConnection({ host, port: 43 });
+    socket.setTimeout(timeoutMs, () => finish(new Error(`WHOIS timeout (${host})`)));
+    socket.on('connect', () => socket.write(`${domain}\r\n`));
+    socket.on('data', chunk => {
+      output += chunk.toString('utf8');
+      if (output.length > WHOIS_MAX_BYTES) finish(null, output.slice(0, WHOIS_MAX_BYTES));
+    });
+    socket.on('end', () => finish(null, output));
+    socket.on('error', err => finish(err));
+  });
+}
+
+function parseWhoisRegistryEvidence(rawText, { checkedAt = new Date().toISOString(), sourceUrl = null } = {}) {
+  const text = String(rawText || '');
+  if (!text.trim()) return { checkedAt, sourceUrl, lastChangedAt: null, statuses: [], registrar: null, error: 'Empty WHOIS response' };
+  if (/^\s*(?:domain not found|no match for|not found|no data found|object does not exist)\b/im.test(text)) {
+    return { checkedAt, sourceUrl, lastChangedAt: null, statuses: [], registrar: null, error: 'HTTP 404' };
+  }
+  if (/(?:rate limit|too many requests|quota exceeded|limit exceeded|queries per|access denied|temporarily blocked)/i.test(text)) {
+    return { checkedAt, sourceUrl, lastChangedAt: null, statuses: [], registrar: null, error: 'WHOIS rate limit; retry scheduled', rateLimited: true };
+  }
+  const events = [];
+  const statuses = [];
+  let registrar = null;
+  let registrarId = null;
+  const pushDate = (eventAction, raw) => {
+    const clean = String(raw || '').trim();
+    if (!clean || !Number.isFinite(Date.parse(clean))) return;
+    events.push({ eventAction, eventDate: new Date(Date.parse(clean)).toISOString() });
+  };
+  for (const line of text.split(/\r?\n/)) {
+    const m = line.match(/^\s*([^:]+?):\s*(.+?)\s*$/);
+    if (!m) continue;
+    const key = m[1].trim().toLowerCase();
+    const val = m[2].trim();
+    if (!val) continue;
+    if (key === 'updated date' || key === 'last updated' || key === 'last modified') pushDate('last changed', val);
+    else if (key === 'creation date' || key === 'created' || key === 'created date') pushDate('registration', val);
+    else if (key === 'registry expiry date' || key === 'registrar registration expiration date' || key === 'expiry date') pushDate('expiration', val);
+    else if (key === 'registrar' && !registrar) registrar = val;
+    else if (key === 'registrar iana id' && !registrarId) registrarId = val;
+    else if (key === 'domain status') {
+      const token = val.split(/\s+/)[0];
+      if (token && !statuses.includes(token)) statuses.push(token);
+    }
+  }
+  if (!events.length && !registrar && !statuses.length) {
+    return { checkedAt, sourceUrl, lastChangedAt: null, statuses: [], registrar: null, error: 'Unparseable WHOIS response' };
+  }
+  const entities = (registrar || registrarId)
+    ? [{
+        roles: ['registrar'],
+        ...(registrar ? { vcardArray: ['vcard', [['fn', {}, 'text', registrar]]] } : {}),
+        ...(registrarId ? { publicIds: [{ type: 'IANA Registrar ID', identifier: registrarId }] } : {}),
+      }]
+    : [];
+  return rdapEvidence({ events, status: statuses, entities }, { checkedAt, sourceUrl });
+}
+
+async function inspectWhoisFallback(domain, { checkedAt = new Date().toISOString(), pacer = defaultRdapPacer, env = process.env, whoisImpl = null } = {}) {
+  const cleanDomain = String(domain || '').toLowerCase().replace(/\.$/, '');
+  const tld = cleanDomain.split('.').at(-1);
+  const host = Object.hasOwn(WHOIS_FALLBACK_HOSTS, tld) ? WHOIS_FALLBACK_HOSTS[tld] : null;
+  if (!host) return null;
+  const sourceUrl = `whois://${host}/${encodeURIComponent(cleanDomain)}`;
+  const coolUntil = whoisCooldowns.get(host);
+  if (coolUntil > Date.now()) return null;
+  try {
+    await pacer(`whois:${host}`, whoisPacePolicy(tld, env));
+    const raw = typeof whoisImpl === 'function'
+      ? await whoisImpl(host, cleanDomain)
+      : await queryPort43Whois(host, cleanDomain);
+    const parsed = parseWhoisRegistryEvidence(raw, { checkedAt: new Date().toISOString(), sourceUrl });
+    if (parsed.rateLimited) {
+      whoisCooldowns.set(host, Date.now() + 5 * 60 * 1000);
+      return null;
+    }
+    return parsed.error ? null : parsed;
+  } catch {
+    return null;
+  }
+}
 const RDAP_BOOTSTRAP_TTL_MS = 86400000;
 const RDAP_BOOTSTRAP_RETRY_MS = 300000;
 async function registryRdapUrl(domain, fetchImpl) {
@@ -472,28 +611,44 @@ function rdapCooling(checkedAt, sourceUrl, retryAtMs) {
   return { checkedAt, sourceUrl, lastChangedAt: null, statuses: [], registrar: null, error: 'Registry rate limit; retry scheduled', cooling: true, retryAt: new Date(retryAtMs).toISOString() };
 }
 /** Forgets every registry cooldown and spacing (tests). */
-function resetRdapRegistryState() { rdapCooldowns.clear(); rdapOriginGates.clear(); }
-async function inspectRdap(domain, fetchImpl = fetch, { pacer = defaultRdapPacer, env = process.env } = {}) {
+function resetRdapRegistryState() { rdapCooldowns.clear(); rdapOriginGates.clear(); whoisCooldowns.clear(); }
+async function inspectRdap(domain, fetchImpl = fetch, { pacer = defaultRdapPacer, env = process.env, whoisImpl = null } = {}) {
   const checkedAt=new Date().toISOString();let sourceUrl;
+  const allowWhoisFallback = typeof whoisImpl === 'function' || fetchImpl === fetch;
+  const fallbackOnRateLimit = async () => (allowWhoisFallback ? inspectWhoisFallback(domain, { checkedAt, pacer, env, whoisImpl }) : null);
   try {
     sourceUrl=await registryRdapUrl(domain,fetchImpl);
     const endpoint=new URL(sourceUrl).origin;
     const retryAt=rdapCooldowns.get(endpoint);
-    if(retryAt>Date.now())return rdapCooling(checkedAt,sourceUrl,retryAt);
+    if(retryAt>Date.now()){
+      const whoisResult=await fallbackOnRateLimit();
+      if(whoisResult)return whoisResult;
+      return rdapCooling(checkedAt,sourceUrl,retryAt);
+    }
     const policy=rdapPaceFor(domain,env);
+    const originPolicy=rdapOriginPaceFor(endpoint,env);
     await pacer(endpoint,policy);
+    if(originPolicy)await pacer(`origin:${endpoint}`,originPolicy);
     const gate=rdapOriginGates.get(endpoint);
     if(gate && gate.intervalMs>0){
       const slot=Math.max(Date.now(),gate.nextAt);
-      if(slot-Date.now()>RDAP_GATE_MAX_WAIT_MS)return rdapCooling(checkedAt,sourceUrl,slot);
+      if(slot-Date.now()>RDAP_GATE_MAX_WAIT_MS){
+        const whoisResult=await fallbackOnRateLimit();
+        if(whoisResult)return whoisResult;
+        return rdapCooling(checkedAt,sourceUrl,slot);
+      }
       gate.nextAt=slot+gate.intervalMs;
       if(slot>Date.now())await new Promise(resolve=>setTimeout(resolve,slot-Date.now()));
       // The origin may have answered 429 to a read ahead of this one in the queue.
       const since=rdapCooldowns.get(endpoint);
-      if(since>Date.now())return rdapCooling(checkedAt,sourceUrl,since);
+      if(since>Date.now()){
+        const whoisResult=await fallbackOnRateLimit();
+        if(whoisResult)return whoisResult;
+        return rdapCooling(checkedAt,sourceUrl,since);
+      }
     }
     // A paced registry gets a single attempt: a connection retry is another read.
-    const { text } = await fetchText(sourceUrl, { fetchImpl, timeoutMs: 15_000, attempts:policy?1:3, headers: { accept: 'application/rdap+json,application/json' } });
+    const { text } = await fetchText(sourceUrl, { fetchImpl, timeoutMs: 15_000, attempts:(policy||originPolicy)?1:3, headers: { accept: 'application/rdap+json,application/json' } });
     const parsed=rdapEvidence(JSON.parse(text), {checkedAt:new Date().toISOString(),sourceUrl});
     if(gate)gate.strikes=0;
     return parsed;
@@ -511,6 +666,8 @@ async function inspectRdap(domain, fetchImpl = fetch, { pacer = defaultRdapPacer
         gate.nextAt=retryAt;
         rdapCooldowns.set(origin,retryAt);
       } else retryAt=rdapCooldowns.get(origin);
+      const whoisResult=await fallbackOnRateLimit();
+      if(whoisResult)return whoisResult;
     }
     return { checkedAt,sourceUrl,lastChangedAt: null, statuses: [], registrar: null, error: error.message,...(retryAt?{retryAt:new Date(retryAt).toISOString(),rateLimited:true}:{}) };
   }
@@ -753,6 +910,10 @@ module.exports = {
   mapLimitPaced,
   createRdapHostPacer,
   rdapPaceFor,
+  rdapOriginPaceFor,
+  rdapOriginPacePolicies,
+  parseWhoisRegistryEvidence,
+  WHOIS_FALLBACK_HOSTS,
   resetRdapRegistryState,
   RDAP_COOLDOWN_STEPS_MS,
   rdapPacePolicies,

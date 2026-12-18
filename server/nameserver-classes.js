@@ -269,6 +269,8 @@ const SELLER_NAMESERVERS = Object.freeze([
   { provider: 'ParkingCrew', nameserver: 'ns2.parkingcrew.net' },
   { provider: 'Efty', nameserver: 'ns1.eftydns.com' },
   { provider: 'Efty', nameserver: 'ns2.eftydns.com' },
+  { provider: 'Efty', nameserver: 'ns1.efty.com' },
+  { provider: 'Efty', nameserver: 'ns2.efty.com' },
   { provider: 'HugeDomains / NameBright', nameserver: 'nsg1.namebrightdns.com' },
   { provider: 'HugeDomains / NameBright', nameserver: 'nsg2.namebrightdns.com' },
   { provider: 'HugeDomains / NameBright', nameserver: 'nsg3.namebrightdns.com' },

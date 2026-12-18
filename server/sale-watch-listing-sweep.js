@@ -117,7 +117,7 @@ const DEFAULTS = Object.freeze({
   registryBeforeDays: 10, registryAfterDays: 3, registryWatchDays: 14, registryRecheckMs: 12 * HOUR, registryRetryMs: HOUR,
   // A last-changed date this close to the registration anniversary, with no transfer, is a renewal.
   renewalDays: 2,
-  maxFlipsPerRun: 400, flipConcurrency: 4,
+  maxFlipsPerRun: 1200, flipConcurrency: 8,
   // A batch with more than this share unreadable is a blocked batch: nothing is written and the cursor stays.
   blockedShare: 0.5, blockedMinBatch: 20, maxBlockedBatches: 5, backoffMs: 2000, maxBackoffMs: 10 * 60000,
   // A lease not reported within this long is dropped: its names are read on the next pass.
@@ -146,6 +146,7 @@ function ensureListingSchema(db) {
       registry_checked_at INTEGER, registry_json TEXT, note TEXT, updated_at INTEGER NOT NULL
     ) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS idx_${FLIPS_TABLE}_status ON ${FLIPS_TABLE}(status, first_unlisted_at);
+    CREATE INDEX IF NOT EXISTS idx_${FLIPS_TABLE}_due ON ${FLIPS_TABLE}(status, registry_checked_at, first_unlisted_at);
     CREATE TABLE IF NOT EXISTS ${SALES_TABLE} (
       domain TEXT PRIMARY KEY, day TEXT NOT NULL, ledger_id INTEGER, found_at INTEGER NOT NULL, evidence_json TEXT NOT NULL
     ) WITHOUT ROWID;
@@ -380,12 +381,21 @@ function registryChange(rdap, firstUnlistedAtMs, options = {}) {
   return { changed: true, event: 'last changed', date: changed, reason: null };
 }
 
-/** True when every resolved nameserver is one of the provider's (nameserver-classes.js). */
+/**
+ * Ownership-verification nameservers (e.g. Afternic's
+ * verification-*.ns101.verify.hn or *.verify-domain.com) often sit alongside
+ * ns1/ns2.afternic.com — especially on .ai listings (~7k domains). They must
+ * not make a still-Afternic-delegated domain look like it "left" Afternic.
+ */
+const VERIFICATION_NS_PATTERN = /(?:^|\.)(?:verify\.hn|verify-domain\.com)$/i;
+
+/** True when every non-verification resolved nameserver is one of the provider's (nameserver-classes.js). */
 function onProviderNameservers(hosts, provider = PROVIDER) {
   const list = (Array.isArray(hosts) ? hosts : []).map(h => String(h || '').toLowerCase().replace(/\.$/, '')).filter(Boolean);
   if (!list.length) return false;
   const own = providerHosts(provider);
-  return list.every(h => own.has(h));
+  const primary = list.filter(h => !VERIFICATION_NS_PATTERN.test(h));
+  return primary.length > 0 && primary.every(h => own.has(h));
 }
 
 const providerHostCache = new Map();
@@ -778,16 +788,21 @@ async function processFlips(db, deps, options = {}) {
   const counts = { flips: 0, checked: 0, cancelled: 0, left: 0, closed: 0, sold: 0, retracted: 0, registryReads: 0, registryFailed: 0 };
   const now0 = clock();
   counts.retracted = retractEarlySales(db, ledgerDb, now0, o);
-  const due = [];
-  for (const status of ACTIVE_FLIPS) {
-    const rows = db.prepare(`SELECT * FROM ${FLIPS_TABLE} WHERE status = ? ORDER BY first_unlisted_at LIMIT ?`).all(status, o.maxFlipsPerRun);
-    counts.flips += rows.length;
-    for (const flip of rows) {
-      if (status === 'pending-confirm' && now0 - flip.first_unlisted_at < o.confirmGapMs) continue;
-      if (status === 'pending-registry' && flip.registry_checked_at && now0 - flip.registry_checked_at < o.registryRecheckMs) continue;
-      due.push(flip);
-    }
-  }
+  // Select ONLY due flips in SQL so a backlog of recently-checked flips at the
+  // head of first_unlisted_at never starves newer or never-checked flips behind
+  // LIMIT maxFlipsPerRun. In SQLite ASC ordering, NULL registry_checked_at sorts
+  // first, so never-checked flips are always read before rechecks.
+  const confirmRows = db.prepare(
+    `SELECT * FROM ${FLIPS_TABLE} WHERE status = 'pending-confirm' AND first_unlisted_at <= ? ORDER BY first_unlisted_at ASC LIMIT ?`
+  ).all(now0 - o.confirmGapMs, o.maxFlipsPerRun);
+  const remaining = Math.max(0, o.maxFlipsPerRun - confirmRows.length);
+  const registryRows = remaining > 0
+    ? db.prepare(
+        `SELECT * FROM ${FLIPS_TABLE} WHERE status = 'pending-registry' AND (registry_checked_at IS NULL OR registry_checked_at <= ?) ORDER BY registry_checked_at ASC, first_unlisted_at ASC LIMIT ?`
+      ).all(now0 - o.registryRecheckMs, remaining)
+    : [];
+  const due = [...confirmRows, ...registryRows];
+  counts.flips = due.length;
   if (!due.length) return counts;
   const update = db.prepare(`UPDATE ${FLIPS_TABLE} SET status = @status, confirmed_at = @confirmed_at, lander_checked_at = @lander_checked_at, registry_checked_at = @registry_checked_at, registry_json = @registry_json, note = @note, updated_at = @updated_at WHERE domain = @domain`);
   const relist = db.prepare(`UPDATE ${TABLE} SET state = ?, checked_at = ?, listed_at = ?, listed_state = ? WHERE domain = ?`);
