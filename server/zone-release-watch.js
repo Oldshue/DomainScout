@@ -79,14 +79,67 @@ function positiveInt(value, fallback, min, max) {
   return Math.min(max, Math.max(min, parsed));
 }
 
+let _wordDict = null;
+function loadWordDict() {
+  if (_wordDict) return _wordDict;
+  _wordDict = new Set();
+  try {
+    const raw = fs.readFileSync(path.join(__dirname, 'assets', 'english-words.txt'), 'utf8');
+    for (const line of raw.split(/\r?\n/)) {
+      const w = line.trim().toLowerCase();
+      if (w.length >= 3 && w.length <= 12 && /^[a-z]+$/.test(w)) _wordDict.add(w);
+    }
+  } catch { /* fallback to heuristic */ }
+  for (const w of ['ai','ml','llm','mcp','api','gpu','db','ops','dev','sec','fin','pay','bot','bots','crm','erp','saas','defi','rwa','ev','cyber','crypto','cloud','vault','trace','ledger','custody','wallet','token','chain','stack','mesh','node','grid','edge','core','pulse','forge','nexus','quantum','tensor','vector','agent','agents','robot','robotics','compute','humanoid','inference','sovereign','intake','beacon','radar','drone','drones']) {
+    _wordDict.add(w);
+  }
+  return _wordDict;
+}
+
+function isCleanEnglishCompound(label) {
+  if (!/^[a-z]{6,14}$/.test(label)) return false;
+  const dict = loadWordDict();
+  for (let i = 3; i <= label.length - 3; i += 1) {
+    if (dict.has(label.slice(0, i)) && dict.has(label.slice(i))) return true;
+  }
+  return false;
+}
+
+function isConsonantGibberish(label) {
+  if (!/^[a-z]{5,8}$/.test(label)) return false;
+  if (!/[aeiouy]/.test(label)) return true;
+  // Triple identical letter (e.g. ahhhwy) or 4+ consonants in a row (e.g. ahwdfz, ahwfps)
+  if (/(.)\1\1/.test(label)) return true;
+  if (/[^aeiouy]{4,}/.test(label)) return true;
+  return false;
+}
+
 /** 0 (checked first) to 99 (checked last), from the label alone. */
 function labelPriority(label) {
-  const length = label.length;
-  let score = length <= 4 ? 95 : length <= 6 ? 85 : length <= 8 ? 75 : length <= 10 ? 60 : length <= 12 ? 50 : length <= 15 ? 35 : 20;
-  if (label.startsWith('xn--')) score -= 40;
+  const clean = String(label || '').toLowerCase();
+  const length = clean.length;
+  const alphaOnly = /^[a-z]+$/.test(clean);
+  const dict = alphaOnly && length >= 3 && length <= 14 ? loadWordDict() : null;
+
+  let score;
+  if (alphaOnly && length <= 4) {
+    score = 95;
+  } else if (alphaOnly && dict && dict.has(clean) && length <= 12) {
+    // Real 1-word English domains always jump to the front of the release queue.
+    score = 94;
+  } else if (alphaOnly && isCleanEnglishCompound(clean)) {
+    // Clean 2-word English compounds (e.g. intakecheck, releasebeacon, switchcontext)
+    // must be checked ahead of random 5-6L consonant strings.
+    score = length <= 11 ? 90 : 86;
+  } else if (alphaOnly && length <= 6) {
+    score = isConsonantGibberish(clean) ? 32 : 76;
+  } else {
+    score = length <= 8 ? 70 : length <= 10 ? 58 : length <= 12 ? 48 : length <= 15 ? 35 : 20;
+  }
+  if (clean.startsWith('xn--')) score -= 40;
   else {
-    if (label.includes('-')) score -= 30;
-    if (/[0-9]/.test(label)) score -= 25;
+    if (clean.includes('-')) score -= 30;
+    if (/[0-9]/.test(clean)) score -= 25;
   }
   return 99 - Math.max(0, score);
 }

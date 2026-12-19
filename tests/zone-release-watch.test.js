@@ -72,6 +72,10 @@ test('queue order and look schedule', () => {
   assert.ok(labelPriority('rare') < labelPriority('a-much-longer-name-here'));
   assert.ok(labelPriority('brand') < labelPriority('brand7'));
   assert.ok(labelPriority('brand') < labelPriority('xn--brnd-loa'));
+  // Real 2-word English drops must beat 5-6L consonant gibberish so they aren't starved.
+  assert.ok(labelPriority('intakecheck') < labelPriority('ahwdfz'));
+  assert.ok(labelPriority('releasebeacon') < labelPriority('ahhhwy'));
+  assert.ok(labelPriority('switchcontext') < labelPriority('xkqjv'));
   // First required look when redemption and pending delete have run out.
   assert.equal(nextLook(LADDERS.tape, '2026-12-13', Date.parse('2026-12-13T12:00:00Z')), Date.parse('2027-01-23T00:00:00Z'));
   // A short clean label is looked at daily around release.
